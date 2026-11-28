@@ -179,6 +179,7 @@ const hex = (bytes) => bytes.map((b) => b.toString(16).padStart(2, '0')).join(''
 // The model ID lists the device's PID on each transport, so it reads the same on the cable and on
 // the receiver; the unit ID tells two of one model apart. No usable unit ID means no proof.
 function identityFromInfo(p) {
+  if (p.length < 13) return null; // a cut-off reply would make the same short key for any device
   const unit = p.slice(1, 5);
   if (unit.every((b) => b === 0x00) || unit.every((b) => b === 0xff)) return null;
   return `logi:${hex(p.slice(7, 13))}:${hex(unit)}`;

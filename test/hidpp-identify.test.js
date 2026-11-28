@@ -69,6 +69,21 @@ test('identify: no usable unit id gives null', async () => {
   }
 });
 
+test('identify: a reply too short to hold the unit ID and the model ID gives null', async () => {
+  // replyTo accepts any frame of 6 bytes or more, so the params can stop anywhere.
+  const fake = async (channel, request, accept) => {
+    const [, device, index, fnSw] = request;
+    if (index === 0) return accept(pad([0x11, device, 0x00, fnSw, 0x02], 20));
+    return accept([0x11, device, index, fnSw, 0x05, 0x01]);
+  };
+  await withExchange(fake, async (hidpp) => {
+    assert.equal(await hidpp.identify(cable), null);
+  });
+  const hidpp = require('../src/main/hid/drivers/hidpp');
+  assert.equal(hidpp.identityFromInfo(G913_INFO.slice(0, 12)), null, 'modelId cut short');
+  assert.equal(hidpp.identityFromInfo(G913_INFO.slice(0, 13)), G913, '13 bytes are enough');
+});
+
 test('identify: no 0x0003 feature gives null', async () => {
   const calls = [];
   await withExchange(keyboard(calls, { featureIndex: 0 }), async (hidpp) => {
