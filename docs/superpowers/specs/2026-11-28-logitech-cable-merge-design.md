@@ -16,7 +16,7 @@ G913 TKL のように、ケーブル（`046d:c343`）でも Lightspeed レシー
   - params: `[0]` entity 数 `05`、`[1..4]` unit ID `71b82111`、`[5..6]` transport `000e`、`[7..12]` modelId `b35f 408e c343`（Bluetooth PID / Lightspeed の無線 PID / USB PID）、`[13]` extended model `04`。
 - ケーブルを挿しているあいだ、キーボードはレシーバーのスロット 1 から消える（返事がない）。2 つの経路が同時に読める状態にはならなかった。
 - ケーブル側は device index `0xFF` でも `1`〜`6` でも答えた（返事の 2 バイト目は問い合わせた index で、残りは同じ）。
-- G502 X（スロット 2）: unit ID `7509ffd9`、modelId `409f c098 0000`。ケーブル側は確かめていない。
+- G502 X（スロット 2）: unit ID は 00000000 / ffffffff でない値が読めた（値は書かない）。modelId `409f c098 0000`。ケーブル側は確かめていない。
 - シリアル番号（0x0003 の function 2）は両方とも空。
 - ほかの機種は確かめていない。
 
