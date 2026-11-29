@@ -20,9 +20,9 @@
 ## Review Focus
 
 1. 時計が戻った（失敗した時刻より `Date.now()` が小さい）とき — ずっと待ち続けず、すぐ聞き直すのが自然。Task 1 のテスト 4 で押さえる。
-2. 時間切れのあと答えた経路 — 時間切れの記録が残って、次に別の理由で答えを捨てたときに誤って待たないこと（成功したら記録を消す）。Task 1 のテスト 1 の後半で押さえる。
+2. 時間切れのあと答えた経路 — 答えは `identities` に入り、それ以後は待ちの記録に関係なくその答えを使う。Task 1 のテスト 1 の後半（5 分たって答え、1 枚にまとまる）で押さえる。成功したときに時間切れの記録を消すのは、外からは見えない後片付けなので、テストでは確かめない。
 3. 断った経路は、手動の Refresh でも聞き直さない（答えとして覚えたので、今の答えと同じ扱い）。Task 1 のテスト 2 で押さえる。
-4. 待っている間も、その経路の電池の読み取りは今までどおり行われる（印が分からないだけ）。既存の「答えない機器のカードが残る」テストで押さえる。
+4. 待っている間も、その経路の電池の読み取りは今までどおり行われる（印が分からないだけ）。Task 1 のテスト 1 の、+4 分 59 秒のポーリングで押さえる（子のカードの `lastReadingAt` がその時刻になる）。
 5. ワーカーが落ちた・`identify timed out` も時間切れとして扱う — メッセージの見分けは `device refused` だけなので自動で満たす。個別のテストは足さない。
 
 ---
@@ -51,7 +51,7 @@ const childAsks = (asked, tag) => asked.filter((p) => p === `${tag}-child`).leng
 
 1. `'a device that timed out is not asked again for five minutes'` — tag `backoff-timeout`。1 回目は `throw new Error('timeout waiting for battery response')`、2 回目からは `G913` を返す。
    - `withG913` の最初の Refresh のあと: `childAsks === 1`、`merges` は空。
-   - `poller.pollOnce(() => {})`（Refresh でないポーリング）を、`Date.now` を +4 分 59 秒にして行う: `childAsks === 1`、`merges` は空。
+   - `poller.pollOnce(() => {})`（Refresh でないポーリング）を、`Date.now` を +4 分 59 秒にして行う: `childAsks === 1`、`merges` は空。子のカードは読まれている: `devices[CHILD].lastReadingAt` が、差し替えた `Date.now()` の値（+4 分 59 秒）と等しい（`withG913` の `readBattery` は 95% を返し、`commitReading` が `Date.now()` を入れる）。
    - +5 分 1 秒で、もう一度行う: `childAsks === 2`、2 枚が 1 枚になる（`devices[CABLE]` か `devices[CHILD]` のどちらかが消え、残ったカードの `routesOf` に両方の id がある）。
 2. `'a device that refused identify is not asked again'` — tag `backoff-refused`。常に `throw new Error('device refused the request (error 2)')`。
    - 最初の Refresh のあと `childAsks === 1`。+5 分 1 秒のポーリングで `childAsks === 1`。そのあと `poller.pollOnce(() => {}, { force: true })` でも `childAsks === 1`。両方のカードが残る。
@@ -96,5 +96,5 @@ git commit -m "fix(poller): 答えない機器に印を 5 分聞き直さない�
 テスト用のビルド（`build.yml`）を作者の PC に入れ、次を見る。コードは変えない。
 
 1. 起動直後に G502 X・G913 TKL の残量が正しく出る。
-2. G913 TKL のケーブルを挿すと、1〜2 分で同じカードが充電中になる（ケーブルは新しい経路なので、すぐ聞く）。
+2. G913 TKL のケーブルを挿すと、同じカードに経路が入って充電中になる。USB の一覧は最大 5 分ためるので、すぐ出なければ Refresh を押す。見るのは、見つかったケーブルの経路に、前の時間切れの待ちが引き継がれないこと（新しい経路なので、見つかったらすぐ聞く）。
 3. 眠らせたマウスで起動しても、カードが読めるようになり、遅くとも 5 分（または Refresh）でまとまりが正しい。
