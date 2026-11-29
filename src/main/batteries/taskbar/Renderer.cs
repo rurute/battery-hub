@@ -113,9 +113,9 @@ namespace BatteryHubTaskbar
 
         // Pixels at 96 dpi.
         private const int BaseHeight = 32;
-        private const float BaseFontSize = 13f;
-        private const int BaseIcon = 16;
-        private const int BaseFlash = 12;
+        private const float BaseFontSize = 15f;
+        private const int BaseIcon = 20;
+        private const int BaseFlash = 15;
         private const float BaseIconGap = 4f;
         private const float BaseFlashGap = 2f;
         private const float BaseItemGap = 12f;
