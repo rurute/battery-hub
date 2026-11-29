@@ -92,6 +92,7 @@ namespace BatteryHubTaskbar
             using (var icons = new IconSet(assetsDir))
             {
                 add("Render_TwoItemsWiderThanOne", () => Render_TwoItemsWiderThanOne(icons));
+                add("Render_IconIs20AtDpi96", () => Render_IconIs20AtDpi96(icons));
                 add("Render_LowHasOrange", () => Render_LowHasOrange(icons));
                 add("Render_NotLowHasNoOrange", () => Render_NotLowHasNoOrange(icons));
                 add("Render_ChargingWiderThanNotCharging", () => Render_ChargingWiderThanNotCharging(icons));
@@ -611,16 +612,25 @@ namespace BatteryHubTaskbar
             }
         }
 
+        // The icon is 20 px at 96 dpi (it was 16): columns 17 to 20 are icon, not the gap before the number.
+        private static void Render_IconIs20AtDpi96(IconSet icons)
+        {
+            using (var bitmap = Renderer.Render(new[] { Item("headset", 82, false, false) }, false, Dpi, icons))
+            {
+                True(HasNear(bitmap, Color.White, 128, 17, 21), "columns 17 to 20 should have the icon's white pixels");
+            }
+        }
+
         private static void Render_LowHasOrange(IconSet icons)
         {
             using (var bitmap = Renderer.Render(new[] { Item("headset", 18, false, true) }, false, Dpi, icons))
             {
                 True(HasNear(bitmap, DarkOrange), "a low item should have #FF9F43 pixels");
 
-                // The icon (the first 1 + 16 columns at 96 dpi) keeps its colour. Its PNG has soft edges and
-                // no fully opaque pixels at 16 px, so look at the mostly opaque ones there.
-                True(HasNear(bitmap, Color.White, 128, 0, 17), "the icon should still be white");
-                True(!HasNear(bitmap, DarkOrange, 128, 0, 17), "the icon should not turn orange");
+                // The icon (the first 1 + 20 columns at 96 dpi) keeps its colour. Its PNG has soft edges, so
+                // look at the mostly opaque pixels there.
+                True(HasNear(bitmap, Color.White, 128, 0, 21), "the icon should still be white");
+                True(!HasNear(bitmap, DarkOrange, 128, 0, 21), "the icon should not turn orange");
             }
         }
 
