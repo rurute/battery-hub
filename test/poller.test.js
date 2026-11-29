@@ -465,3 +465,75 @@ test('a device that does not answer identify keeps its card', async () => {
     assert.ok(devices[CABLE] && devices[CHILD], 'both cards remain');
   });
 });
+
+// identify that timed out waits five minutes before it is sent again (fork Issue #25).
+async function atTime(offsetMs, fn) {
+  const now = Date.now;
+  const base = now();
+  Date.now = () => base + offsetMs;
+  try { return await fn(base + offsetMs); } finally { Date.now = now; }
+}
+const childAsks = (asked, tag) => asked.filter((p) => p === `${tag}-child`).length;
+const MIN = 60 * 1000;
+// Times out the first time it is asked, answers after that.
+const timesOutOnce = () => { let n = 0; return () => { n += 1; if (n === 1) throw new Error('timeout waiting for battery response'); return G913; }; };
+const oneCard = () => {
+  const left = [devices[CABLE], devices[CHILD]].filter(Boolean);
+  return left.length === 1 && [CABLE, CHILD].every((id) => routesOf(left[0]).some((r) => r.id === id));
+};
+const twoCards = () => {
+  devices[CABLE] = { id: CABLE, driverId: 'hidpp', history: [] };
+  devices[CHILD] = { id: CHILD, driverId: 'hidpp', history: [] };
+};
+
+test('a device that timed out is not asked again for five minutes', async () => {
+  twoCards();
+  await withG913('backoff-timeout', timesOutOnce(), async ({ asked, merges }) => {
+    assert.equal(childAsks(asked, 'backoff-timeout'), 1);
+    assert.deepEqual(merges, []);
+    await atTime(4 * MIN + 59000, async (t) => {
+      await poller.pollOnce(() => {});
+      assert.equal(childAsks(asked, 'backoff-timeout'), 1, 'not asked within five minutes');
+      assert.deepEqual(merges, []);
+      assert.equal(devices[CHILD].lastReadingAt, t, 'the card is still read while it waits');
+    });
+    await atTime(5 * MIN + 1000, async () => {
+      await poller.pollOnce(() => {});
+      assert.equal(childAsks(asked, 'backoff-timeout'), 2, 'asked again after five minutes');
+      assert.ok(oneCard(), 'the two cards become one');
+    });
+  });
+});
+
+test('a device that refused identify is not asked again', async () => {
+  twoCards();
+  const refuse = () => { throw new Error('device refused the request (error 2)'); };
+  await withG913('backoff-refused', refuse, async ({ asked }) => {
+    assert.equal(childAsks(asked, 'backoff-refused'), 1);
+    await atTime(5 * MIN + 1000, () => poller.pollOnce(() => {}));
+    assert.equal(childAsks(asked, 'backoff-refused'), 1, 'not asked after five minutes');
+    await poller.pollOnce(() => {}, { force: true });
+    assert.equal(childAsks(asked, 'backoff-refused'), 1, 'not asked on a manual Refresh');
+    assert.ok(devices[CABLE] && devices[CHILD], 'both cards remain');
+  });
+});
+
+test('a manual Refresh asks a timed-out device again at once', async () => {
+  twoCards();
+  await withG913('backoff-refresh', timesOutOnce(), async ({ asked }) => {
+    assert.equal(childAsks(asked, 'backoff-refresh'), 1);
+    await poller.pollOnce(() => {}, { force: true });
+    assert.equal(childAsks(asked, 'backoff-refresh'), 2);
+    assert.ok(oneCard(), 'the two cards become one');
+  });
+});
+
+test('a clock set back does not stop identify for longer', async () => {
+  twoCards();
+  await withG913('backoff-clock', timesOutOnce(), async ({ asked }) => {
+    assert.equal(childAsks(asked, 'backoff-clock'), 1);
+    await atTime(-60 * MIN, () => poller.pollOnce(() => {}));
+    assert.equal(childAsks(asked, 'backoff-clock'), 2);
+    assert.ok(oneCard(), 'the two cards become one');
+  });
+});
