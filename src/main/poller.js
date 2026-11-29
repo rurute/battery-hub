@@ -215,8 +215,9 @@ async function identityOfLive(device, driver) {
     identities.set(key, await hidClient.identify(driver.id, device));
     identifyFailedAt.delete(key);
   } catch (e) {
-    // A device that refused has answered: asking again gets the same answer.
-    if (/^device refused/.test(e.message)) identities.set(key, null);
+    // A device that refused has answered: asking again gets the same answer. Except HID++ 2.0
+    // error 8 (busy), which passes: that waits like a timeout. A refusal outlasts a Refresh.
+    if (/^device refused/.test(e.message) && !/\(error 8\)$/.test(e.message)) identities.set(key, null);
     else identifyFailedAt.set(key, Date.now());
   }
   return identities.get(key) ?? null;

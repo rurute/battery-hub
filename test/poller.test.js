@@ -537,3 +537,17 @@ test('a clock set back does not stop identify for longer', async () => {
     assert.ok(oneCard(), 'the two cards become one');
   });
 });
+
+test('a device that answered busy is asked again like one that timed out', async () => {
+  twoCards();
+  let n = 0;
+  const busyOnce = () => { n += 1; if (n === 1) throw new Error('device refused the request (error 8)'); return G913; };
+  await withG913('backoff-busy', busyOnce, async ({ asked }) => {
+    assert.equal(childAsks(asked, 'backoff-busy'), 1);
+    await atTime(4 * MIN + 59000, () => poller.pollOnce(() => {}));
+    assert.equal(childAsks(asked, 'backoff-busy'), 1, 'waits like a timeout');
+    await poller.pollOnce(() => {}, { force: true });
+    assert.equal(childAsks(asked, 'backoff-busy'), 2, 'a manual Refresh asks again');
+    assert.ok(oneCard(), 'the two cards become one');
+  });
+});
