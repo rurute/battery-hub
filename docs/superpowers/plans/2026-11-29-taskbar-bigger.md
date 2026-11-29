@@ -61,3 +61,7 @@ Step 2 と同じコマンド。Expected: `PASS <件数>`。続けて `npm test` 
 git add src/main/batteries/taskbar/Renderer.cs src/main/batteries/taskbar/SelfTest.cs
 git commit -m "feat(taskbar): アイコンと数字を一回り大きくする"
 ```
+
+## レビューの記録
+
+- Codex レビューは省略した。理由: タスク 1 つ・定数 3 つの小さな plan。HUMAN の回答（2026-11-29、HEAD 635a441）: 「省略して実装」。実行は Native（Claude Code が自分で実装する）。
