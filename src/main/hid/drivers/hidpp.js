@@ -10,6 +10,10 @@ const LOGITECH = 0x046d;
 const LONG = 0x11;
 const LONG_LENGTH = 20;
 const SOFTWARE_ID = 0x0b;
+// identify asks with its own software ID. A getFeature reply doesn't say which feature it answers,
+// so a late reply to one kind of call must not be taken for the other's (a reply to identify's
+// 0x0003 lookup, read as the battery's feature index, gave the firmware info as 1 %).
+const IDENTIFY_ID = 0x0c;
 const ROOT_INDEX = 0x00;
 const ERROR_INDEX = 0xff; // HID++ 2.0 error: the device itself refused the call
 const OLD_ERROR_INDEX = 0x8f; // HID++ 1.0 error: usually the receiver answering for a device it can't reach
@@ -40,21 +44,21 @@ function matches(logicalDevice) {
   return logicalDevice.vendorId === LOGITECH && !!channelOf(logicalDevice);
 }
 
-function request(device, index, fn, params = []) {
-  return pad([LONG, device, index, (fn << 4) | SOFTWARE_ID, ...params], LONG_LENGTH);
+function request(device, index, fn, params = [], sw = SOFTWARE_ID) {
+  return pad([LONG, device, index, (fn << 4) | sw, ...params], LONG_LENGTH);
 }
 
 // The params of a reply to exactly this call; throws on an error answer to it. As in Linux's
 // hidpp_match_error, an error belongs to this call only when it repeats the call's feature index
 // and function: other software such as G HUB talks to the same device, and its errors arrive here too.
-function replyTo(frame, device, index, fn) {
+function replyTo(frame, device, index, fn, sw = SOFTWARE_ID) {
   if (frame.length < 6 || frame[1] !== device) return null;
   if (frame[2] === ERROR_INDEX || frame[2] === OLD_ERROR_INDEX) {
-    if (frame[3] !== index || frame[4] !== ((fn << 4) | SOFTWARE_ID)) return null;
+    if (frame[3] !== index || frame[4] !== ((fn << 4) | sw)) return null;
     if (frame[2] === OLD_ERROR_INDEX && UNREACHABLE.has(frame[5])) throw new Error('device is off');
     throw new Error(`device refused the request (error ${frame[5]})`);
   }
-  if (frame[2] !== index || frame[3] !== ((fn << 4) | SOFTWARE_ID)) return null;
+  if (frame[2] !== index || frame[3] !== ((fn << 4) | sw)) return null;
   return frame.slice(4);
 }
 
@@ -67,12 +71,12 @@ const isOutcome = (e) => SILENT.test(e.message) || ANSWERED.test(e.message);
 // silence says least: it may be an empty slot as much as a device that is off.
 const weight = (e) => (/^device refused/.test(e.message) ? 3 : /is off$/.test(e.message) ? 2 : 1);
 
-const call = (channel, device, index, fn, params) => exchange(
-  channel, request(device, index, fn, params), (f) => replyTo(f, device, index, fn), REPLY_MS,
+const call = (channel, device, index, fn, params, sw = SOFTWARE_ID) => exchange(
+  channel, request(device, index, fn, params, sw), (f) => replyTo(f, device, index, fn, sw), REPLY_MS,
 );
 
-async function featureIndex(channel, device, feature) {
-  const params = await call(channel, device, ROOT_INDEX, 0, [feature >> 8, feature & 0xff]);
+async function featureIndex(channel, device, feature, sw = SOFTWARE_ID) {
+  const params = await call(channel, device, ROOT_INDEX, 0, [feature >> 8, feature & 0xff], sw);
   return params[0];
 }
 
@@ -194,9 +198,9 @@ async function identify(logicalDevice) {
   if (!receiver && /receiver/i.test(logicalDevice.product)) return null;
   const device = receiver ? receiver.slot : DIRECT;
   return serialize(channel.path, async () => {
-    const index = await featureIndex(channel, device, DEVICE_INFO);
+    const index = await featureIndex(channel, device, DEVICE_INFO, IDENTIFY_ID);
     if (!index) return null;
-    return identityFromInfo(await call(channel, device, index, 0));
+    return identityFromInfo(await call(channel, device, index, 0, [], IDENTIFY_ID));
   });
 }
 

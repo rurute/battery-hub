@@ -115,3 +115,55 @@ test('identityFromInfo reads unit ID at [1..4] and modelId at [7..12]', () => {
 test('hidpp asks the poller to identify', () => {
   assert.equal(require('../src/main/hid/drivers/hidpp').needsIdentify, true);
 });
+
+// A mouse on receiver slot 2 laid out like the G502 X (0x0003 at index 02, 0x1004 at index 06).
+// The first request after `lateAfter` gets that request's late reply delivered before its own,
+// the way a reply that missed its 400 ms arrives during the next exchange on the channel.
+const MOUSE_INFO = [0x05, 0xaa, 0xbb, 0xcc, 0xdd, 0x00, 0x0e, 0x40, 0x9f, 0xc0, 0x98, 0x00, 0x00, 0x04, 0x00, 0x00];
+const MOUSE_FW = [0x01, 0x42, 0x4c, 0x31, 0x48, 0x00, 0x00, 0x14]; // getFwInfo(0): type 1 (bootloader) "BL1"
+const MOUSE_BATTERY = [78, 0x04, 0x00, 0x00]; // 0x1004 getStatus: 78 %, good, discharging
+const mouse = { product: 'G502 X LS', vendorId: 0x046d, productId: 0xc547, channels: [{ path: 'm', usagePage: 0xff00, usage: 0x02 }], receiver: { slot: 2, wpid: 0x409f, kind: 2 } };
+
+function slowMouse(lateAfter) {
+  let late = null;
+  return async (channel, request, accept) => {
+    const [, device, index, fnSw] = request;
+    const reply = (params) => pad([0x11, device, index, fnSw, ...params], 20);
+    let own;
+    if (index === 0) {
+      const feature = (request[4] << 8) | request[5];
+      own = reply([feature === 0x0003 ? 0x02 : feature === 0x1004 ? 0x06 : 0x00]);
+    } else if (index === 0x02) own = reply(fnSw >> 4 === 0 ? MOUSE_INFO : MOUSE_FW);
+    else if (index === 0x06) own = reply(fnSw >> 4 === 1 ? MOUSE_BATTERY : [0x0f, 0x03]);
+    if (late) {
+      const stale = late;
+      late = null;
+      const taken = accept(stale);
+      if (taken !== null && taken !== undefined) return taken;
+    }
+    if (lateAfter(request)) {
+      late = own;
+      throw new Error('timeout waiting for battery response');
+    }
+    return accept(own);
+  };
+}
+const isGetFeature = (feature) => (request) => request[2] === 0 && ((request[4] << 8) | request[5]) === feature;
+
+test('identify: its late getFeature reply is not taken as the battery feature index', async () => {
+  let once = true;
+  const fake = slowMouse((r) => isGetFeature(0x0003)(r) && once && !(once = false));
+  await withExchange(fake, async (hidpp) => {
+    await assert.rejects(hidpp.identify(mouse), /^Error: timeout waiting/);
+    assert.deepEqual(await hidpp.readBattery(mouse), { capacity: 78, charging: false });
+  });
+});
+
+test('identify: a late battery getFeature reply is not taken as the 0x0003 index', async () => {
+  let once = true;
+  const fake = slowMouse((r) => isGetFeature(0x1004)(r) && once && !(once = false));
+  await withExchange(fake, async (hidpp) => {
+    await assert.rejects(hidpp.readBattery(mouse));
+    assert.equal(await hidpp.identify(mouse), 'logi:409fc0980000:aabbccdd');
+  });
+});
