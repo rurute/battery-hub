@@ -25,6 +25,7 @@
 - SONY INZONE Buds（本家 PR #199）
 - Logitech Lightspeed の 1 レシーバー複数台（本家 PR #230、本家 2.0.8）
 - ELECOM BlueLED Mouse の Bluetooth 読み取り（本家 PR #239、本家 2.0.8）
+- Logitech の機器をケーブルとレシーバーで 1 枚のカードにする（fork PR #19 #23 #26、本家 PR #283、本家 2.0.10）
 
 ### 本家に PR 中のもの
 

@@ -394,7 +394,7 @@ test('cards that answered last time are read before cards that are away', async 
 
 // A G913 TKL on its cable (046d:c343) and in slot 1 of the c547 receiver: the same unit ID, so one card.
 // Each test uses its own channel paths: the poller remembers identities for the whole file.
-const G913 = 'logi:b35f408ec343:71b82111';
+const G913 = 'logi:b35f408ec343:12345678';
 const CABLE = '1133:49987:CABLESERIAL';
 const PARENT = '1133:50503:0123456789ab';
 const CHILD = `${PARENT}:408e`;
@@ -466,7 +466,7 @@ test('a device that does not answer identify keeps its card', async () => {
   });
 });
 
-// identify that timed out waits five minutes before it is sent again (fork Issue #25).
+// identify that timed out waits five minutes before it is sent again.
 async function atTime(offsetMs, fn) {
   const now = Date.now;
   const base = now();
