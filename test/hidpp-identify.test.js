@@ -1,12 +1,13 @@
 // HID++ 0x0003 Device Information as the proof that a cable and a Lightspeed slot are one unit.
 // The replies are what the G913 TKL sent on 2026-11-28, on its cable (c343, index 0xff) and
-// through the c547 receiver (slot 1): the same except for the device index byte.
+// through the c547 receiver (slot 1): the same except for the device index byte. Its unit ID is
+// replaced here with a made-up one (12345678).
 const test = require('node:test');
 const assert = require('node:assert');
 const { pad } = require('../src/main/hid/drivers/exchange');
 
-const G913 = 'logi:b35f408ec343:71b82111';
-const G913_INFO = [0x05, 0x71, 0xb8, 0x21, 0x11, 0x00, 0x0e, 0xb3, 0x5f, 0x40, 0x8e, 0xc3, 0x43, 0x04, 0x00, 0x00];
+const G913 = 'logi:b35f408ec343:12345678';
+const G913_INFO = [0x05, 0x12, 0x34, 0x56, 0x78, 0x00, 0x0e, 0xb3, 0x5f, 0x40, 0x8e, 0xc3, 0x43, 0x04, 0x00, 0x00];
 const LONG = [{ path: 'k', usagePage: 0xff00, usage: 0x02 }];
 const cable = { product: 'G913 TKL LIGHTSPEED Wireless RGB Mechanical Gaming Keyboard', vendorId: 0x046d, productId: 0xc343, channels: LONG };
 const child = { product: 'G913 TKL', vendorId: 0x046d, productId: 0xc547, channels: LONG, receiver: { slot: 1, wpid: 0x408e, kind: 1 } };
@@ -51,10 +52,10 @@ test('identify: the G913 TKL gives the same identity on its cable and through th
 
 test('identify: two units of one model differ', async () => {
   const other = [...G913_INFO];
-  other[4] = 0x12; // unit ID 71b82112
+  other[4] = 0x79; // unit ID 12345679
   await withExchange(keyboard([], { info: other }), async (hidpp) => {
     const id = await hidpp.identify(cable);
-    assert.equal(id, 'logi:b35f408ec343:71b82112');
+    assert.equal(id, 'logi:b35f408ec343:12345679');
     assert.notEqual(id, G913);
   });
 });
