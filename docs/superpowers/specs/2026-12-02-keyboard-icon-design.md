@@ -50,3 +50,11 @@ G913 TKL のカードのアイコンが、自動（`customIcon` なし）では�
 
 - テストを置くファイル（既存の `tray-kinds.test.js`・`lightspeed.test.js`・`poller.test.js` に足すか）。
 - `reconcile` で保存したとき `changed` を立てるか（アイコンが変わるので、カードの再描画が要るかで決める）。
+
+## レビューの記録
+
+- 1 回目: run `20261202-113518-spec`、対象 HEAD 9b0c96f、比較元なし（新しい文書）、verdict CHANGES_REQUESTED、採用（ゲート 0・A〜D 満たす、MCP 起動ログ clean）。
+  - F1（D）: 名前が `G913 TKL` だけの追加済みのまとめたカードは、ケーブルの経路だけが生きているあいだ `deviceType` が入らずマウスのまま。→ ゴールに「直る時点」を書き、この場合を受け入れる限界として書いた。テストの項目を足した（da705fb）。
+- 2 回目: run `20261202-113822-spec`、対象 HEAD da705fb、比較元 9b0c96f、verdict APPROVE、採用（ゲート 0・A〜D 満たす、MCP 起動ログ clean）。F1 は addressed。
+- S / H: なし。
+- 残る限界: 実機・アプリの動作は見ていない。HUMAN の決定は Claude Code が列挙したもので、漏れがありうる。上の限界（ケーブルだけのあいだはマウスのまま）は HUMAN の承認が要る。
