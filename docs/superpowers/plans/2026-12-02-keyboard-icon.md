@@ -176,3 +176,11 @@ git commit -m "feat: save the receiver's device type when a card is added and us
 
 - 1 本の commit に squash するかは PR 作成時に HUMAN と決める（前回の本家 PR は 1 commit だった）。
 - PR の説明に: 原因、直し方、既存のレシーバーのカードで自動のままのものは追加し直すと直ること、確認は G913 TKL / G502 X だけであること。
+
+## レビューの記録
+
+- 1 回目: run `20261202-121612-plan`、対象 HEAD 7f8ed28、比較元なし（新しい文書）、要求源 spec @ 90a22de、verdict CHANGES_REQUESTED、採用（ゲート 0・A〜D 満たす、MCP 起動ログ clean）。
+  - F1（D）: Review Focus の「既存のカードは今どおり」が、spec の「既存のケーブルのカードは名前の判定でキーボードになる」と Task 1 に反する。→ レシーバーのカードとケーブルのカードを分けて書いた（f79cd2d）。
+- 2 回目: run `20261202-121816-plan`、対象 HEAD f79cd2d、比較元 7f8ed28、verdict APPROVE、採用（ゲート 0・A〜D 満たす、MCP 起動ログ clean）。F1 は addressed。
+- S / H: なし。
+- 残る限界: 実機・アプリの動作、`npm test` の実行は見ていない（レビュアはテストの断片を手元のメモリ上で動かし、今のコードで失敗することだけ確かめた）。
