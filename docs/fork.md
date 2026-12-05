@@ -43,6 +43,15 @@
 | タスクバーの残量表示（fork Issue #16）: `src/main/taskbar.js` `src/main/taskbar-model.js` `src/main/batteries/taskbar/` `scripts/build-taskbar-battery.js` `scripts/make-taskbar-icons.js` `assets/taskbar/` `src/renderer/i18n-fork.js`（テスト `test/taskbar.test.js` `test/taskbar-model.test.js` `test/taskbar-icons.test.js` `test/taskbar-wiring.test.js` `test/taskbar-exe.test.js`）。本家のファイルへのつなぎ（`fork:`）は `src/main/main.js` 2 行、`scripts/build-batteries.js` 1 行、`src/renderer/index.html` 2 か所、`src/renderer/i18n-strings.js` 1 行、`.gitignore` 1 か所（`# fork:` の行と exe の行） | 設定で ON にすると、Windows 11 のタスクバーのトレイのすぐ左に、接続中のデバイスごとに絵と残量を並べて出す（既定は OFF） | `npm test`。Windows では `src\main\taskbar-battery.exe --self-test --assets assets\taskbar`（CI の `build.yml` と `fork-release.yml` でも走る） |
 | `docs/superpowers/` の spec と plan、この `docs/fork.md` | 設計と運用の記録 | — |
 
+### タスクバーの残量表示を本家に出すときの宿題
+
+いまは出す予定はないが、いつか本家に PR を出せるようにしておく。fork のうちは本家のファイルをなるべく書き換えない（取り込みで衝突しないように）。次のことは、本家に出すときにまとめてやる。
+
+- **並べ方を 1 つにまとめる。** カード（`src/renderer/app.js` の `orderedIds`）、トレイとフライアウト（`src/main/tray.js` の `ordered`）、タスクバー（`src/main/taskbar-model.js` の `visibleDevices`）が、それぞれ「急ぎ具合か手動の順、同じなら ID の順」で並べている（タスクバーの ID の段は fork PR #31）。`src/renderer/estimate.js` に比較関数を 1 つ置き、3 か所ともそれを使う。
+- **出すデバイスの条件をトレイと比べる。** タスクバーは「この起動で読めた」「読めない状態（3 回続けて失敗）でない」デバイスだけを出し、store から自分で選んでいる。トレイの一覧（`tray.list()`）を使えないか考える。
+- **`fork:` のつなぎをなくす。** `src/renderer/i18n-fork.js` の文字列は `i18n-strings.js` に入れる。`main.js`、`index.html`、`scripts/build-batteries.js`、`.gitignore` の `fork:` の行は、本家の書き方にそろえる。
+- **設定の名前を見直す。** 本家にはトレイのアイコンをデバイスごとに出す設定（「Show a taskbar icon per device with its level」）がすでにあり、名前が紛らわしい。
+
 ## 止めているワークフロー
 
 fork のリポジトリの設定で止めている。設定なので、本家を取り込んでも戻らない。ファイルは消さない（消すと本家がそのファイルを変えるたびに衝突する）。
