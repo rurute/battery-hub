@@ -22,11 +22,6 @@ let hideTimer = null;
 let items = [];
 let freeTimer = null;
 
-function sorted(devices) {
-  const rank = (d) => (d.offline || d.capacity == null ? 2 : d.charging ? 1 : 0);
-  return [...devices].sort((a, b) => rank(a) - rank(b) || (a.capacity ?? 0) - (b.capacity ?? 0));
-}
-
 function create() {
   win = new BrowserWindow({
     width: WIDTH,
@@ -52,6 +47,9 @@ function create() {
   win.once('ready-to-show', () => polishWindow(win));
   win.on('will-resize', (e) => e.preventDefault());
   win.on('blur', () => {
+    // Only a panel on screen closes on blur: a new one can gain and lose focus while its page loads,
+    // and that must not cancel the open the click asked for.
+    if (!win || win.isDestroyed() || !win.isVisible()) return;
     hiddenAt = Date.now();
     hide();
   });
@@ -65,8 +63,9 @@ function place(trayBounds) {
   win.setBounds({ x: Math.max(workArea.x + EDGE, x), y: workArea.y + workArea.height - height - EDGE, width: WIDTH, height });
 }
 
+// devices come in the cards' order (tray.list()), most urgent first or the user's own.
 function update(devices) {
-  items = sorted(devices);
+  items = [...devices];
   if (win && !win.isDestroyed()) win.webContents.send('flyout-data', items);
 }
 
@@ -78,13 +77,18 @@ function open() {
   win.focus();
 }
 
+let openAsked = 0;
+
 function toggle(trayBounds, devices) {
   // Clicking the tray icon while open blurs the panel first; don't reopen it on that same click.
   if (Date.now() - hiddenAt < 250) return;
   if (!win || win.isDestroyed()) create();
   update(devices);
   place(trayBounds);
-  if (win.webContents.isLoading()) win.webContents.once('did-finish-load', () => { win.webContents.send('flyout-data', items); open(); });
+  // A panel still loading opens when it's ready, unless it was closed meanwhile (a tray double-click
+  // opens the app right after the first click asked for the panel).
+  const asked = ++openAsked;
+  if (win.webContents.isLoading()) win.webContents.once('did-finish-load', () => { win.webContents.send('flyout-data', items); if (asked === openAsked) open(); });
   else open();
 }
 
@@ -94,6 +98,7 @@ function scheduleFree() {
 }
 
 function hide() {
+  openAsked++;
   if (!win || win.isDestroyed() || !win.isVisible()) return;
   scheduleFree();
   if (store.getSetting('reduceMotion')) {
