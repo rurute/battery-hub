@@ -27,9 +27,10 @@ function iconName(device) {
 }
 
 // Connected, not hidden, read since this launch (sinceMs), and not in the card's
-// "Can't read this device" state. Ordered like the cards.
+// "Can't read this device" state. Ordered like the cards, the tray and the flyout:
+// then by id, as src/main/tray.js and src/renderer/app.js do.
 function visibleDevices(devices, settings, sinceMs) {
-  const list = Object.values(devices || {}).filter((d) => d
+  const entries = Object.entries(devices || {}).filter(([, d]) => d
     && d.online !== false
     && !d.hidden
     && d.lastReading
@@ -38,12 +39,11 @@ function visibleDevices(devices, settings, sinceMs) {
     && typeof d.lastReadingAt === 'number'
     && d.lastReadingAt >= sinceMs
     && !((d.failedReads || 0) >= READS_BEFORE_REPORT));
-  if ((settings || {}).sortMode === 'manual') {
-    list.sort((a, b) => (a.order ?? 1e9) - (b.order ?? 1e9));
-  } else {
-    list.sort(urgencyCompare);
-  }
-  return list;
+  const manual = (settings || {}).sortMode === 'manual';
+  entries.sort(([idA, a], [idB, b]) => (manual
+    ? (a.order ?? 1e9) - (b.order ?? 1e9)
+    : urgencyCompare(a, b)) || (idA < idB ? -1 : idA > idB ? 1 : 0));
+  return entries.map(([, d]) => d);
 }
 
 function itemsFor(devices, settings, sinceMs) {

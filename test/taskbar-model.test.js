@@ -55,6 +55,17 @@ test('manual order follows order', () => {
   const d = { a: dev({ id: 'a', capacity: 10, at: 2000, order: 2 }), b: dev({ id: 'b', capacity: 90, at: 2000, order: 1 }) };
   assert.deepEqual(visibleDevices(d, { sortMode: 'manual' }, SINCE).map((x) => x.id), ['b', 'a']);
 });
+test('ties are broken by id, as the cards, tray and flyout do', () => {
+  // Saved in the order zz, aa: same rank and level, no manual order yet.
+  const d = {
+    zz: dev({ id: 'zz', capacity: 100, at: 2000 }),
+    aa: dev({ id: 'aa', capacity: 100, at: 2000 }),
+    zc: dev({ id: 'zc', capacity: 50, charging: true, at: 2000 }),
+    ac: dev({ id: 'ac', capacity: 50, charging: true, at: 2000 }),
+  };
+  assert.deepEqual(visibleDevices(d, { sortMode: 'urgent' }, SINCE).map((x) => x.id), ['aa', 'zz', 'ac', 'zc']);
+  assert.deepEqual(visibleDevices(d, { sortMode: 'manual' }, SINCE).map((x) => x.id), ['aa', 'ac', 'zc', 'zz']);
+});
 test('low is 20 or below, also while charging', () => {
   const lvl = (capacity, charging = false) => itemsFor({ x: dev({ id: 'x', capacity, charging, at: 2000 }) }, {}, SINCE)[0].low;
   assert.equal(lvl(20), true); assert.equal(lvl(21), false); assert.equal(lvl(0), true); assert.equal(lvl(15, true), true);
