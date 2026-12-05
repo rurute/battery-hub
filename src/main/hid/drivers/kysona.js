@@ -8,9 +8,12 @@
 //
 // Linux now runs this family in drivers/hid/hid-pulsar.c, which also asks the receiver whether it
 // has the mouse at all (CMD_STATUS): subcommand 0x03, checksum 0x4a. byte[6] of the answer is 1
-// while the mouse is connected and 0 when it isn't. A switched-off mouse never answers the battery
-// request, so without this it could only look asleep. Checked on a VXE R1 Pro: 0 within a second of
-// switching it off, 1 again on switching it on.
+// while the mouse is connected and 0 when it isn't. Checked on a VXE R1 Pro: 0 within a second of
+// switching it off, 1 again on switching it on, and also 0 once it naps, about 10 s after the last
+// move. VXE's own app (V HUB, hub.atk.pro) asks the receiver the same before reading the battery and,
+// when the mouse isn't there, shows it as sleeping and keeps its last battery level (its tray gets
+// the last level with a sleep flag). So that answer is "mouse is asleep", not "off": the card keeps
+// the last level.
 const { findChannel } = require('../catalog');
 const session = require('../session');
 const compx = require('./compx');
@@ -21,6 +24,7 @@ const BATTERY_REQUEST = [0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0
 const STATUS_REQUEST = [0x08, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4a];
 const FRAME_LENGTH = 17;
 const OFF_ANSWERS = 2; // "not connected" this many times in a row; one can catch the switch moving
+const ASLEEP = 'mouse is asleep';
 const RESPONSE_TIMEOUT_MS = 4000;
 const REPOKE_MS = 500; // this firmware often ignores a single request; poke until it answers
 const READ_SLICE_MS = 100;
@@ -48,7 +52,10 @@ const VGN_COMPX_PIDS = new Set([0x1005, 0x1a05, 0x101d, 0x1a1a, 0x1032, 0x102d, 
 //   G-Wolves shared 8K receiver 33e4:3854 (HaloBattery #297: 80 %, 4013 mV)
 //   Endgame Gear XM2we 3367:1961 and iRocks M31R 14a5:c009 / c010: the Redragon split, feature 8 in and
 //     report 9 on 0xFF01 out (okms/xm2we-linux PROTOCOL.md; HaloBattery: 90 % = the official tool, #309)
-const OTHER_BRANDS = new Set(['3710:5406', '3710:3414', '3710:3510', '3710:3527', '3710:5504', '3710:7507', '33e4:3854', '3367:1961', '14a5:c009', '14a5:c010']);
+//   HECATE G3M PRO (upgraded) receiver 35bb:d3fb (issue #391): HECATE's own HIDUsb.dll asks 08 04 on
+//     0xFF02/0x0002 (956zs/hecatectl, 90 % on hardware; evren-oct/vigil-watt, 50 % from HECATE Connect's
+//     config). By exact id: HECATE's G5 Max headsets under 0x35bb have that collection too.
+const OTHER_BRANDS = new Set(['3710:5406', '3710:3414', '3710:3510', '3710:3527', '3710:5504', '3710:7507', '33e4:3854', '3367:1961', '14a5:c009', '14a5:c010', '35bb:d3fb']);
 const idOf = (d) => `${(d.vendorId || 0).toString(16).padStart(4, '0')}:${(d.productId || 0).toString(16).padStart(4, '0')}`;
 
 function matches(logicalDevice) {
@@ -77,7 +84,8 @@ function parseFrame(arr, tenths = false) {
     // firmware sends a zeroed "not ready yet" frame sometimes; keep waiting for a real one
     if (!(capacity > 0 && capacity <= 100)) return null;
     if (tenths && capacity <= 10) capacity *= 10;
-    return { capacity, charging: capacity < 100 && !!arr[7], voltageMv: (arr[8] << 8) | arr[9] };
+    // charging only when byte 7 is 1, as ATK/VXE's own hub reads it (COMPX GetBatteryLevel, Jr.charging)
+    return { capacity, charging: capacity < 100 && arr[7] === 1, voltageMv: (arr[8] << 8) | arr[9] };
   }
   if (arr[0] !== 0x09 || arr.length < 8) return null;
   let capacity = arr[6] & 0x7f;
@@ -157,14 +165,14 @@ async function readFrom(channel, answers, tenths = false) {
         split.add(channel.path);
         return reading;
       } catch (splitError) {
-        if (splitError.message === 'mouse is off') throw splitError;
+        if (splitError.message === ASLEEP) throw splitError;
       }
     }
     featureOnly.add(channel.path);
     try {
       return await readByFeature(channel, tenths);
     } catch (featureError) {
-      if (featureError.message === 'mouse is off') throw featureError;
+      if (featureError.message === ASLEEP) throw featureError;
       // Not a feature-only receiver either: report what went wrong both ways.
       throw new Error(`${e.message} (feature reports: ${featureError.message})`);
     }
@@ -191,7 +199,7 @@ async function readByFeature(channel, tenths = false) {
     while (Date.now() < deadline) {
       const status = parseStatus(await askByFeature(channel, dev, STATUS_REQUEST));
       if (status === false) {
-        if (++offInARow >= OFF_ANSWERS) throw new Error('mouse is off');
+        if (++offInARow >= OFF_ANSWERS) throw new Error(ASLEEP);
       } else {
         offInARow = 0;
         const reading = parseFrame(await askByFeature(channel, dev, BATTERY_REQUEST), tenths);
@@ -201,7 +209,7 @@ async function readByFeature(channel, tenths = false) {
     }
     throw new Error('timeout waiting for battery response');
   } catch (e) {
-    if (e.message !== 'mouse is off') featureOnly.delete(channel.path);
+    if (e.message !== ASLEEP) featureOnly.delete(channel.path);
     throw e;
   }
 }
@@ -216,7 +224,9 @@ const split = new Set();
 // Receivers whose report 9 level is 0-10 without saying so: VSG Aquila Fly 25a7:fa3f (issue #224,
 // checked against VSG's own software from 10 to 100%) and 25a7:fa07, the Redragon M913's receiver,
 // which dokutan/mouse_m908 reads as 0-10.
-const TENTHS_RECEIVERS = new Set([0xfa3f, 0xfa07]);
+// fa07 and fa08 are the Redragon M901P-KS's receiver and cable: Redragon's own software for it (OemDrv,
+// read 2026-12-01) takes only levels 0-10 there and shows them x10.
+const TENTHS_RECEIVERS = new Set([0xfa3f, 0xfa07, 0xfa08]);
 // On its cable the mouse shows up under its own wired id, which the poller reads for the receiver's
 // card and marks with savedAs (the card's id, "vendor:product:serial"). That read keeps the
 // receiver's scale: on 2.0.9 the VSG fell back to 0-10 on the cable (issue #224).
@@ -253,7 +263,7 @@ async function readSplit(channel, answers, tenths = false) {
     if (status === true) { connected = true; offInARow = 0; }
     else if (status === false) {
       connected = false;
-      if (++offInARow >= OFF_ANSWERS) throw new Error('mouse is off');
+      if (++offInARow >= OFF_ANSWERS) throw new Error(ASLEEP);
     }
   }
   throw new Error('timeout waiting for battery response');
@@ -289,7 +299,7 @@ async function readByInput(channel, tenths = false) {
       offInARow = 0;
     } else if (status === false) {
       connected = false;
-      if (++offInARow >= OFF_ANSWERS) throw new Error('mouse is off');
+      if (++offInARow >= OFF_ANSWERS) throw new Error(ASLEEP);
     }
   }
   throw new Error('timeout waiting for battery response');

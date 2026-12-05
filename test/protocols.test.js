@@ -539,15 +539,16 @@ test('mice on the Compx receiver chip use the VXE protocol, other chips with the
   assert.equal(detectDriver(device(0x3554, 0xfa09, compxLayout)).id, 'compx');
 });
 
-test('MCHOSE 2.4G keyboards read the base info block, on the collection with no usage', () => {
+test('MCHOSE 2.4G keyboards read the func config block (command 5), on the collection with no usage', () => {
   const kb = entry(0x3837, 0x3033);
   const step = kb.steps[0];
-  assert.deepEqual(step.request.slice(0, 9), [0x00, 0x55, 0x04, 0x00, 0x38, 0x38, 0x00, 0x00, 0x00]);
+  assert.deepEqual(step.request.slice(0, 9), [0x00, 0x55, 0x05, 0x00, 0x38, 0x38, 0x00, 0x00, 0x00]);
   assert.equal(step.request.length, 65);
-  const reply = (b) => { const f = new Array(64).fill(0); f[0] = 0xaa; f[1] = 0x04; f[4] = 56; f[40] = b; return f; };
+  const reply = (b) => { const f = new Array(64).fill(0); f[0] = 0xaa; f[1] = 0x05; f[4] = 56; f[40] = b; return f; };
   assert.deepEqual(step.parse(reply(73)), { capacity: 73, charging: false });
   assert.deepEqual(step.parse(reply(0x80 | 40)), { capacity: 40, charging: true });
-  assert.equal(step.parse([0xaa, 0x05, 0, 0, 56, 0, 0, ...new Array(57).fill(0)]), null);
+  const base = reply(73); base[1] = 0x04;
+  assert.equal(step.parse(base), null, 'the base info (command 4) holds no battery');
   const channels = [{ usagePage: 1, usage: 6, path: 'kbd' }, { usagePage: 1, path: 'cmd' }, { usagePage: 0xff31, usage: 0x74, path: 'v' }];
   assert.deepEqual(channelsFor({ channels }, kb).map((c) => c.path), ['cmd']);
 });
@@ -623,6 +624,8 @@ test('ATK BitMouse receivers: the battery request is checksummed, and only an ec
   const reply = (cmd, value) => { const f = new Array(64).fill(0); f[0] = 0x09; f[5] = cmd; f[7] = value; return f; };
   assert.equal(bm.parseReply(reply(7, 64), 7), 64);
   assert.equal(bm.parseReply(reply(15, 1), 7), null);
+  const busy = reply(7, 64); busy[2] = 0x02;
+  assert.equal(bm.parseReply(busy, 7), null, 'status 2 (busy) is skipped, as ATK’s hub does');
   const ch = (usagePage, usage) => ({ usagePage, usage, path: `${usagePage}:${usage}` });
   const nearlink = { vendorId: 0x373b, productId: 0x11dc, channels: [ch(0x0c, 1), ch(0xffb1, 1), ch(0xffb3, 1), ch(0xff05, 1), ch(1, 2), ch(1, 6)] };
   assert.equal(detectDriver(nearlink).id, 'bitmouse');
@@ -630,12 +633,20 @@ test('ATK BitMouse receivers: the battery request is checksummed, and only an ec
   assert.equal(detectDriver(compx).id, 'kysona');
 });
 
-test('ATK X1 NearLink asks for power info on report 5 and matches the request code', () => {
+test('ATK NearLink asks for power info on the report id ATK’s hub uses and matches the request code', () => {
+  const dongle = entry(0x373b, 0x108c);
+  assert.deepEqual(dongle.steps[0].request.slice(0, 4), [0x05, 0x01, 0x00, 0x1a]);
+  assert.deepEqual(dongle.fallbackSteps[0].request.slice(0, 4), [0x04, 0x01, 0x00, 0x1a]);
+  assert.deepEqual(dongle.channel.map((c) => c.usagePage), [0xffb2, 0xffb1]);
+  for (const id of [0x108b, 0x1179, 0x11b5, 0x1156]) {
+    assert.deepEqual(entry(0x373b, id).steps[0].request.slice(0, 4), [0x04, 0x01, 0x00, 0x1a]);
+    assert.deepEqual(entry(0x373b, id).fallbackSteps[0].request.slice(0, 4), [0x05, 0x01, 0x00, 0x1a]);
+  }
   const x1 = entry(0x373b, 0x108b).steps[0];
-  assert.deepEqual(x1.request.slice(0, 4), [0x05, 0x01, 0x00, 0x1a]);
-  assert.deepEqual(x1.parse(frame([0x05, 0x01, 0x00, 0x1a, 0, 0, 0, 0, 71, 1])), { capacity: 71, charging: true });
-  assert.equal(x1.parse(frame([0x05, 0x02, 0x00, 0x1a, 0, 0, 0, 0, 71, 1])), null);
-  assert.equal(x1.parse(frame([0x05, 0x01, 0x00, 0x1a, 0, 0, 0, 0, 0, 0])).offline, true);
+  assert.deepEqual(x1.parse(frame([0x04, 0x01, 0x00, 0x1a, 0, 0, 0, 0, 71, 1])), { capacity: 71, charging: true });
+  assert.deepEqual(x1.parse(frame([0x04, 0x01, 0x00, 0x1a, 0, 0, 0, 0, 101, 0])), { capacity: 100, charging: false });
+  assert.equal(x1.parse(frame([0x04, 0x02, 0x00, 0x1a, 0, 0, 0, 0, 71, 1])), null);
+  assert.equal(x1.parse(frame([0x04, 0x01, 0x00, 0x1a, 0, 0, 0, 0, 0, 0])).offline, true);
 });
 
 test('HyperX Cloud III, Cloud II Core and Cloud III S read the way auto94 documents', () => {
@@ -656,7 +667,8 @@ test('HyperX Cloud III, Cloud II Core and Cloud III S read the way auto94 docume
     assert.equal(stinger.steps[0].request.length, 20);
     const reply = [0x06, 0xff, 0xbb, 0x02, 0, 0, 0, 87, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     assert.deepEqual(stinger.steps[0].parse(reply), { capacity: 87 });
-    assert.equal(entry(0x03f0, 0x018b).channel.interface, 0);
+    assert.equal(entry(0x03f0, 0x0696).channel.interface, 0);
+    assert.equal(entry(0x03f0, 0x018b).channel.interface, undefined, '#87: the HP-era dongle is not on interface 0 either');
   }
 });
 
@@ -769,6 +781,7 @@ test('ATK Holtek receivers answer get-config 82 with level | charging at byte 8'
   assert.deepEqual(atk.parseReply([0x82, 3, 1, 0, 0, 0, 0, 0, 83, 1]), { capacity: 83, charging: false });
   assert.deepEqual(atk.parseReply([0x82, 3, 1, 0, 0, 0, 0, 0, 0x80 | 50, 1]), { capacity: 50, charging: true });
   assert.equal(atk.parseReply([0x82, 3, 1, 0, 0, 0, 0, 0, 0, 0]).offline, true);
+  assert.equal(atk.parseReply([0x82, 3, 1, 0, 0, 0, 0, 0, 83, 0]).offline, true, 'link status 0: the mouse is not linked');
   assert.equal(atk.parseReply([0x07, 0xa1, 1, 0, 3, 2, 0, 0x1f, 0, 0x65]), null);
   const ch = (usagePage, usage) => ({ usagePage, usage, path: `${usagePage}:${usage}` });
   const nano = { vendorId: 0x373b, productId: 0x1178, channels: [ch(0xff10, 1), ch(1, 2), ch(1, 6), ch(0xff00, 1), ch(0x0c, 1), ch(0xff11, 1)] };
@@ -797,6 +810,20 @@ test('Razer BlackShark V3 asks class 0x21 with the XOR byte and reads byte 13', 
   assert.equal(step.parse(frame([0x02, 0x02, 0x60, 0, 0, 0, 0x0a, 0, 0, 0x80, 0x60, 0x01, 0x06, 0x08])), null);
   const ch = (usagePage, usage) => ({ usagePage, usage, path: `${usagePage}:${usage}` });
   assert.equal(detectDriver({ vendorId: 0x1532, productId: 0x0577, channels: [ch(0x0c, 1), ch(0xff13, 1), ch(0x0b, 5), ch(0xff14, 1)] }).id, 'tabled');
+});
+
+test('Razer Barracuda X Chroma reads level (0x21) and cable (0x2a) from its dongle', () => {
+  const barracuda = entry(0x1532, 0x0574);
+  assert.equal(barracuda.name, 'Razer Barracuda X Chroma');
+  // Captured from a real dongle: byte 8 is 0x80 here, 95% in byte 13.
+  const reply = [0x02, 0x02, 0x60, 0, 0, 0, 0x05, 0, 0x80, 0x80, 0x21, 0x01, 0x01, 0x5f];
+  assert.deepEqual(barracuda.steps[0].parse(frame(reply)), { capacity: 95 });
+  const cable = (b) => frame([0x02, 0x02, 0x60, 0, 0, 0, 0x05, 0, 0x80, 0x80, 0x2a, 0x01, 0x01, b]);
+  assert.deepEqual(barracuda.steps[1].parse(cable(0)), { charging: false });
+  assert.deepEqual(barracuda.steps[1].parse(cable(1)), { charging: true });
+  assert.equal(barracuda.steps[1].parse(frame(reply)), null); // the battery reply isn't the cable's
+  const ch = (usagePage, usage) => ({ usagePage, usage, path: `${usagePage}:${usage}` });
+  assert.equal(detectDriver({ vendorId: 0x1532, productId: 0x0574, channels: [ch(0x59, 1), ch(0xff13, 1), ch(0x0c, 1), ch(0x0b, 5), ch(0xff14, 1)] }).id, 'tabled');
 });
 
 test('MCHOSE V9 Pro 2 speaks the MC protocol, and the X9 reads charging, full and asleep', () => {

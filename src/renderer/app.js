@@ -142,9 +142,10 @@ document.querySelectorAll('.nav-item[data-view]').forEach((el) => {
 
 function orderedIds() {
   const urgent = currentSettings.sortMode !== 'manual';
+  // Then by id, as the tray and the flyout sort (main/tray.js), so all three agree.
   return Object.keys(state.saved).sort((a, b) => (urgent
     ? urgencyCompare(state.saved[a], state.saved[b])
-    : (state.saved[a].order ?? 1e9) - (state.saved[b].order ?? 1e9)));
+    : (state.saved[a].order ?? 1e9) - (state.saved[b].order ?? 1e9)) || (a < b ? -1 : a > b ? 1 : 0));
 }
 
 // Levels change while the app is open, so keep the urgent order current without rebuilding.
@@ -286,8 +287,16 @@ function buildDeviceCard(dev) {
   // A hand-calibrated (generic) device is recalibrated. A supported one can be set up with a scan
   // too: its Add device row only offers Add, and when its built-in reading fails, the scan is how its
   // owner sends the bytes that fix it (issue #92). Windows-read devices have nothing to scan.
-  if (dev.driverId === 'system') recalBtn.remove();
-  else if (dev.driverId !== 'generic') recalBtn.textContent = 'Set up';
+  if (dev.driverId === 'system') {
+    recalBtn.remove();
+  } else {
+    if (dev.driverId !== 'generic') recalBtn.textContent = 'Set up';
+    recalBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      dropdown.hidden = true;
+      await startCalibration(dev.id, dev.product, dev.manufacturer);
+    });
+  }
 
   menuBtn.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -327,14 +336,6 @@ function buildDeviceCard(dev) {
     await window.batteryHub.removeDevice(dev.id);
     refreshDashboard();
   });
-  if (recalBtn.isConnected) {
-    recalBtn.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      dropdown.hidden = true;
-      await startCalibration(dev.id, dev.product, dev.manufacturer);
-    });
-  }
-
   const gaugeFill = el.querySelector('.gauge-fill');
   gaugeFill.style.strokeDasharray = `${GAUGE_CIRCUMFERENCE}`;
 
@@ -456,12 +457,20 @@ document.getElementById('refresh-btn').addEventListener('click', triggerRefresh)
 // ---------- discover ----------
 
 async function refreshDiscover() {
-  const [live, saved] = await Promise.all([
-    window.batteryHub.listLiveDevices(),
-    window.batteryHub.listSavedDevices(),
-  ]);
-  state.live = live;
   const list = document.getElementById('discover-list');
+  let live;
+  let saved;
+  try {
+    [live, saved] = await Promise.all([
+      window.batteryHub.listLiveDevices(),
+      window.batteryHub.listSavedDevices(),
+    ]);
+  } catch (e) {
+    // Never a blank page: say the list failed, so Rescan has something to fix.
+    list.innerHTML = `<div class="empty-state"><p class="empty-title">Couldn't list devices</p><p class="empty-desc">Press Rescan to try again.</p></div>`;
+    return;
+  }
+  state.live = live;
   list.innerHTML = '';
 
   const unadded = live.filter((d) => !saved[d.id]);

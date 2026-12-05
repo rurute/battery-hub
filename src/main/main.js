@@ -40,8 +40,10 @@ app.setAppUserModelId('Battery Hub');
 
 const { detectDriver } = require('./hid/drivers');
 const hidClient = require('./hid/hid-client');
+const unconfirmed = require('./hid/unconfirmed');
 const store = require('./store');
 const poller = require('./poller');
+const usbWatch = require('./usb-watch');
 const tray = require('./tray');
 const flyout = require('./flyout');
 const system = require('./system-batteries');
@@ -111,6 +113,7 @@ function broadcast(deviceState) {
         driverId: deviceState.driverId,
         customIcon: deviceState.customIcon,
         deviceType: deviceState.deviceType,
+        order: deviceState.order,
       });
       flyout.update(tray.list());
     } catch (e) { logLine('ERROR', `tray update failed: ${e && e.stack || e}`); }
@@ -229,6 +232,7 @@ function quitApp() {
   system.stopWatching();
   tray.destroyAll();
   poller.stop();
+  usbWatch.stop();
   hidClient.stop();
   app.quit();
 }
@@ -252,9 +256,12 @@ app.whenReady().then(() => {
   logLine('INFO', `app ready (v${app.getVersion()}) — logging to ${LOG_FILE}`);
   applyTheme();
   applyLoginItem();
-  tray.setHandlers(showWindow, quitApp, (bounds) => flyout.toggle(bounds, tray.list()));
+  // Opening the app (tray double-click or menu) closes the tray panel, which the first click opened.
+  tray.setHandlers(() => { flyout.hide(); showWindow(); }, quitApp, (bounds) => flyout.toggle(bounds, tray.list()));
   tray.setShowType(store.getSetting('trayShowType'));
+  tray.setSortMode(store.getSetting('sortMode'));
   tray.setMode(store.getSetting('trayMode'));
+  tray.watchTaskbarTheme(nativeTheme);
   // The installer opens the window whatever the startup setting. Started hidden, there is no window
   // until it is opened from the tray.
   // Without tray icons a hidden start would leave the app running with nothing to open it from.
@@ -274,6 +281,8 @@ app.whenReady().then(() => {
   });
   poller.start(broadcast);
   taskbar.start({ store, logLine, app }); // fork:
+  // Windows says when a HID device comes or goes: a device on its charging cable shows in seconds.
+  usbWatch.start(() => poller.onUsbChange());
   // A device with no reading sends no updates, so its old reading alert is checked on a clock.
   checkStaleReadings();
   setInterval(checkStaleReadings, STALE_CHECK_MS);
@@ -316,6 +325,7 @@ ipcMain.handle('devices:list-live', async () => {
     manufacturer: SYSTEM_SOURCE[d.kind],
     channelCount: 0,
     suggestedDriver: 'system',
+    ...(d.type ? { deviceType: d.type } : {}), // what Windows made of it: keyboard or mouse
   }));
   // Supported devices first: nobody should have to hunt for them among hubs and receivers.
   return [...fromWindows, ...hid]
@@ -343,7 +353,13 @@ ipcMain.handle('devices:remove', (evt, id) => {
   return true;
 });
 
-ipcMain.handle('devices:reorder', (evt, ids) => store.reorderDevices(ids));
+// The tray icons and the flyout follow the cards' order.
+ipcMain.handle('devices:reorder', (evt, ids) => {
+  const saved = store.reorderDevices(ids);
+  tray.setOrders(saved);
+  flyout.update(tray.list());
+  return saved;
+});
 
 ipcMain.handle('devices:rename', (evt, { id, name }) => {
   const clean = (name || '').trim();
@@ -424,6 +440,10 @@ ipcMain.handle('settings:set', (evt, patch) => {
   if ('trayEnabled' in patch && !patch.trayEnabled) tray.destroyAll();
   if ('trayEnabled' in patch && patch.trayEnabled) restartPoller();
   if ('trayShowType' in patch) tray.setShowType(patch.trayShowType);
+  if ('sortMode' in patch) {
+    tray.setSortMode(patch.sortMode);
+    flyout.update(tray.list());
+  }
   if ('trayMode' in patch) {
     tray.setMode(patch.trayMode);
     if (!after.trayEnabled) tray.destroyAll(); // switching mode rebuilds icons; keep them off
@@ -474,6 +494,9 @@ ipcMain.handle('support:mark-reported', (evt, hardware) => {
 });
 
 // "It works": opens the filled-in form, and remembers the device so the card doesn't come back.
+// A built-in device nobody has confirmed on hardware yet: its card asks whether the level is right.
+ipcMain.handle('support:is-unconfirmed', (evt, id) => unconfirmed.isUnconfirmed(id));
+
 ipcMain.handle('support:works-report', async (evt, id) => {
   const device = store.getDevices()[id];
   if (!device) throw new Error('This device is no longer saved');
