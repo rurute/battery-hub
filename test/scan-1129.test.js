@@ -37,6 +37,21 @@ test('Barracuda X: the battery reply is found behind a status event, and read of
   assert.equal(bx.fromSamples([3900, 3940]).charging, true);
 });
 
+test('Barracuda X: the headset’s own percentage and cable flag (customer-data GETs 21 and 2A)', () => {
+  assert.deepEqual(bx.customGet(0x21), [0x08, [0x03, 0x21, 0x00, 0x00]]);
+  const event = [0x50, 0x49, 0x08, 0, 0, 0, 0, 0, 4, 0, 0x20, 0x02, 0x01, 0x01]; // link event, op 02
+  const percent = [0x50, 0x49, 0x08, 0, 0, 0, 0, 0, 4, 0, 0x21, 0x01, 0x01, 0x26]; // 38 %
+  const ys = [0x02, event.length + percent.length, ...event, ...percent];
+  const reply = bx.replyIn(0x0550, ys, 0x08, 0x07, bx.customAnswer(0x21)());
+  assert.equal(bx.customValue(reply), 38);
+  assert.equal(bx.replyIn(0x0550, ys, 0x08, 0x07, bx.customAnswer(0x2a)()), null);
+  const pushed = [0x50, 0x49, 0x08, 0, 0, 0, 0, 0, 4, 0, 0x21, 0x02, 0x01, 0x30]; // op 02: pushed, not the answer
+  assert.equal(bx.replyIn(0x0552, [0x01, 0x80, pushed.length, ...pushed], 0x08, 0x07, bx.customAnswer(0x21)()), null);
+  const cable = [0x50, 0x49, 0x08, 0, 0, 0, 0, 0, 4, 0, 0x2a, 0x01, 0x01, 0x01];
+  assert.equal(bx.customValue(bx.replyIn(0x0552, [0x01, 0x80, cable.length, ...cable], 0x08, 0x08, bx.customAnswer(0x2a)())), 1);
+  assert.equal(bx.customValue([0x50, 0x49, 0x08, 0, 0, 0, 0, 0, 3, 0, 0x21, 0x01, 0x00]), null);
+});
+
 test('JBL Quantum 350 and 360X receivers are in the table', () => {
   assert.equal(table.find({ vendorId: 0x0ecb, productId: 0x206b }).kind, 'headset');
   assert.ok(table.find({ vendorId: 0x0ecb, productId: 0x20a5 }));
@@ -130,13 +145,23 @@ test('Rapoo VT3 MAX report 7 as captured at 76 %', () => {
 test('table parsers: AK820 MAX, NuPhy, AJ200, Nape Pro, GameSir Nova', () => {
   const step = (v, p, i = 0) => table.find({ vendorId: v, productId: p }).steps[i].parse;
   const ak = new Array(32).fill(0); ak[0] = 0x55; ak[1] = 0x10; ak[25] = 80;
-  assert.deepEqual(step(0x0c45, 0xfefc)(ak), { capacity: 80 });
+  assert.deepEqual(step(0x0c45, 0xfefc)(ak), { capacity: 80, charging: false }); // info[18], AJAZZ's charging byte
   assert.equal(step(0x0c45, 0xfefc)([0x55, 0xfc, 0x04, ...new Array(29).fill(0)]), null); // seen in #287's scan
   const nu = new Array(64).fill(0); nu.splice(0, 9, 0xaa, 0x05, 0x00, 0, 0x01, 0x20, 0x00, 0x00, 0x80 | 50);
   nu[3] = nu.slice(4).reduce((a, b) => a + b, 0) & 0xff;
-  assert.deepEqual(step(0x19f5, 0x2620)(nu), { capacity: 50, charging: true });
+  const nuphy = table.find({ vendorId: 0x19f5, productId: 0x2620 });
+  assert.deepEqual(nuphy.fallbackSteps[0].parse(nu), { capacity: 50, charging: true });
+  assert.deepEqual(nuphy.steps[1].parse(nu, 0x2620, { _nuphyMode: 0 }), { capacity: 50, charging: true });
   nu[3] ^= 1;
-  assert.equal(step(0x19f5, 0x2620)(nu), null);
+  assert.equal(nuphy.fallbackSteps[0].parse(nu), null);
+  // NuPhy IO reads the battery of the current mode: mode 1 (Windows on a WH80) at offset 96
+  assert.deepEqual(nuphy.steps[0].parse([0xaa, 0x04, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x01]), { _nuphyMode: 1 });
+  assert.deepEqual(nuphy.steps[1].request({ _nuphyMode: 1 }), [0x00, 0x55, 0x05, 0x00, 0x61, 0x01, 0x60, 0x00, 0x00]);
+  assert.deepEqual(nuphy.steps[1].request({}), [0x00, 0x55, 0x05, 0x00, 0x21, 0x01, 0x20, 0x00, 0x00]);
+  const m1 = new Array(64).fill(0); m1.splice(0, 9, 0xaa, 0x05, 0x00, 0, 0x01, 0x60, 0x00, 0x00, 77);
+  m1[3] = m1.slice(4).reduce((a, b) => a + b, 0) & 0xff;
+  assert.deepEqual(nuphy.steps[1].parse(m1, 0x2620, { _nuphyMode: 1 }), { capacity: 77, charging: false });
+  assert.equal(nuphy.steps[1].parse(m1, 0x2620, { _nuphyMode: 0 }), null, 'another mode\u2019s byte');
   const aj = new Array(128).fill(0); aj.splice(0, 4, 0x0b, 0x13, 20, 0); aj[17] = 0; aj[18] = 97; aj[20] = 1;
   assert.deepEqual(step(0x363c, 0xed00)(aj), { capacity: 97, charging: false });
   const b2 = new Array(32).fill(0); b2[0] = 0xb2; b2.splice(7, 5, 0x34, 0x34, 0x40, 0x04, 1);
@@ -145,8 +170,38 @@ test('table parsers: AK820 MAX, NuPhy, AJ200, Nape Pro, GameSir Nova', () => {
   assert.equal(step(0x3434, 0xd026)(b2, 0xd026), null);
   assert.deepEqual(step(0x3434, 0xd026, 1)([0xa7, 0x31, 64, 1]), { capacity: 64, charging: true });
   assert.equal(step(0x3434, 0xd026, 1)([0xa7, 0x31, 0, 0]), null);
-  const gs = new Array(64).fill(0); gs[0] = 0x01; gs[18] = 73;
+  const gs = new Array(64).fill(0); gs[0] = 0x5c; gs[18] = 73; // bytes 0-5: the receiver's address
   assert.deepEqual(step(0x3537, 0x1098)(gs), { capacity: 73, charging: false });
   gs[18] = 0xff;
   assert.deepEqual(step(0x3537, 0x1098)(gs), { charging: true });
+  const state = new Array(64).fill(0); state[0] = 0xf4; state[18] = 50;
+  assert.equal(step(0x3537, 0x1098)(state), null, 'F4 is the controller state, not the answer');
+});
+
+test('PULSE 3D: a remembered "charging" is dropped when the handle is reopened (reports may have been lost)', async () => {
+  const Module = require('node:module');
+  const frames = [];
+  let handle = { n: 1 };
+  const session = { acquire: async () => handle, readQueued: async () => frames.splice(0) };
+  const cp = { execFile: (cmd, args, opts, cb) => cb(new Error('no answer'), '') };
+  const load = Module._load;
+  const path = require.resolve('../src/main/hid/drivers/pulse3d');
+  delete require.cache[path];
+  Module._load = function (request, ...rest) {
+    if (request === '../session') return session;
+    if (request === 'child_process') return cp;
+    return load.call(this, request, ...rest);
+  };
+  const pulse = require('../src/main/hid/drivers/pulse3d');
+  Module._load = load;
+  delete require.cache[path];
+  const device = { vendorId: 0x054c, productId: 0x0d5e, channels: [{ path: 'p3d', usagePage: 0xff01, usage: 0x20 }] };
+
+  frames.push([0xb0, 0, 0, 60, 0x08, 0, 0x11, 0]);
+  assert.deepEqual(await pulse.readBattery(device), { capacity: 60, charging: false });
+  frames.push([0xb0, 0, 0, 0x80, 0x08, 0, 0x11, 0]);
+  assert.deepEqual(await pulse.readBattery(device), { capacity: 60, charging: true });
+  assert.deepEqual(await pulse.readBattery(device), { capacity: 60, charging: true }); // same handle: still charging
+  handle = { n: 2 };
+  assert.deepEqual(await pulse.readBattery(device), { capacity: 60, charging: false });
 });
