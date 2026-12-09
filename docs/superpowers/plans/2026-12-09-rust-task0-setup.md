@@ -196,3 +196,13 @@ gh pr create -R rurute/battery-hub --base main --head docs/fork-rust-branch --ti
 ```
 
 本文の末尾に `Refs #34` と `🤖 Generated with [Claude Code](https://claude.com/claude-code)`。
+
+## レビューの記録
+
+Codex（`codex exec`、read-only、MCP サーバなし、起動ログの確認は 2 回とも clean）による独立レビュー。要求源は承認済みの spec（`498aab2` の版）。採用ゲート（対象 HEAD と作業ツリーの確認、A〜D）は 2 回とも満たした。
+
+- 1 回目: run `20261209-131057-plan`、対象 `f5cdc5a`、比較元なし（新規）、CHANGES_REQUESTED。D を 1 件指摘し、直した。
+  - F1: 印ありのテストの手順に作業フォルダが無く、`rust/Cargo.toml` に届かなかった。`working-directory: rust` を足した。
+- 2 回目: run `20261209-131236-plan`、対象 `4de6b12`、比較元 `f5cdc5a`、APPROVE。新しい指摘なし。
+- S と H: なし。
+- 残る限界: レビュアは CI、ビルド、PowerShell での JSON の引用を実行していない（引用は実装のときに確かめる）。APPROVE は spec との整合の判定であり、HUMAN の承認ではない。
