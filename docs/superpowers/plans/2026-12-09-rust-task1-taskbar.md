@@ -45,8 +45,8 @@ cd /home/rurute/workspaces/battery-hub/rust && PATH=$S/udev/bin:$PATH CFLAGS="-I
 ## plan で決めたこと（設計の補い）
 
 - **状態機械を `hub-core` に置く。** 設計の 2 は exe の管理を `rust/app/src/fork_taskbar.rs` に置くとしていた（理由は「ロジックは Tauri に頼らずテストできる」）。調べると、`rust/app` は Tauri（Linux では webkit2gtk など）を要するので WSL ではテストを走らせられず、CI でしか確かめられない。一方 `hub-core` は上の手順で WSL で走る。そこで、やり直し・あきらめ・送る・ログの整形など、テストで確かめたい部分はすべて `hub-core/src/fork_taskbar_runner.rs`（新規）に置き、`rust/app/src/fork_taskbar.rs` には本物の exe の起動とスレッドだけを置く。設計の理由（Tauri なしでテストする）をそのまま広げたもので、本家のファイルへの変更は `lib.rs` の 1 行増えるだけ。
-- **exe が終わった時刻で数える。** 1 秒ごとの回が exe の終わりに気づくのは最大 1 秒後になるが、やり直しの待ち（1, 2, 4, 8 秒）と「60 秒以上動いたか」は、気づいた時刻ではなく exe が終わった時刻から数える（Electron 版と同じ）。本物の exe では、標準出力が閉じた時刻を終わった時刻とする（読めなければ気づいた時刻）。スレッドは、やり直しの時刻が 1 秒より近ければ、その時刻に起きる（`next_wake_ms`）。
-- **「1 秒に 1 回読む」「OFF のあいだはデバイスを読まない」** を確かめられるように、1 回ぶんの動き（store を 1 回読み、状態機械を 1 回回し、次に起きるまでの時間を返す）を `hub-core` の `step` にし、アプリのスレッドは `step` と `sleep` を繰り返すだけにする。store を読む関数 `store_line` は、`Store` が満たす小さな trait（`StoreView`）を受け取り、テストでは読んだ回数を数える偽物を渡す。
+- **exe が終わったことは、1 秒ごとの回で気づく（HUMAN の決定、案 B）。** Electron 版は終わった瞬間に気づき、そこから 1 秒後に起動し直し、「60 秒以上動いたか」も終わった瞬間で測っていた。Rust 版は 1 秒ごとの回で気づき、気づいた時刻から 1, 2, 4, 8 秒待ち、60 秒も気づいた時刻で測る。起動し直しは最大 1 秒遅れ、60 秒の境目も最大 1 秒ずれる。exe が落ちること自体がまれで、この差は使う人が気づかないので、「移植の決まり」の範囲とする（plan のレビューで、終わった時刻を正確に取る案 A も検討したが、プロセスの終わりを待つ仕組みと、読む間隔とやり直しの時刻を分ける仕組みが要るので、HUMAN が B を選んだ）。こうすると、すべての出来事が 1 秒ごとの回の上で起き、store も必ず 1 秒に 1 回だけ読む。Electron 版のテストの時刻は、1 秒ごとの回に読み替える（例: 59999 ミリ秒の境目は「59 秒動いた」）。
+- **「1 秒に 1 回読む」「OFF のあいだはデバイスを読まない」** を確かめられるように、1 回ぶんの動き（store を 1 回読み、状態機械を 1 回回す）を `hub-core` の `step` にし、アプリのスレッドは `step` と `sleep(TICK_MS)` を繰り返すだけにする。store を読む関数 `store_line` は、`Store` が満たす小さな trait（`StoreView`）を受け取り、テストでは読んだ回数を数える偽物を渡す。
 - **exe の self-test** は、Electron 版の CI と同じく fork の `main` の `test/taskbar-exe.test.js` を持ってきて、CI で `CI=true` を付けて走らせる。
 - **設定画面のテスト**: fork の `main` の `test/taskbar-wiring.test.js` のうち、画面と訳の 3 つを `test/fork-taskbar-renderer.test.js` として持ってくる（`main.js` に関する残りは Rust 版に当てはまらない）。
 
@@ -143,10 +143,10 @@ git commit -m "タスク 1: タスクバーに出すデバイスと 1 行を作�
 - Consumes: Task 1 の `items_for`、`line_for`。`hub_core::store::Store`（`setting_bool`、`setting_str`、`devices`、テストでは `Store::in_memory(json!({...}))`。`devices` は id をキーにしたオブジェクト）。
 - Produces（Task 3 が使う）:
   - `pub const TICK_MS: u64 = 1000; pub const GIVE_UP_AFTER: u32 = 5; pub const STEADY_RUN_MS: u64 = 60_000;`
-  - `pub trait Exe { fn write_line(&mut self, line: &str) -> Result<(), String>; fn exited(&mut self) -> Option<(String, u64)>; fn kill(&mut self); }` — `exited` は終わっていれば、理由（例 `exited (exit code: 3)`）と終わった時刻（状態機械の時計のミリ秒）を返す。
+  - `pub trait Exe { fn write_line(&mut self, line: &str) -> Result<(), String>; fn exited(&mut self) -> Option<String>; fn kill(&mut self); }` — `exited` は終わっていれば理由（例 `exited (exit code: 3)`）を返す。
   - `pub trait Host { type Exe: Exe; fn spawn(&mut self) -> Result<Self::Exe, String>; fn log(&mut self, level: &'static str, msg: &str); }` — `msg` は `taskbar: ` 付きで渡される。
-  - `pub struct Runner<H: Host>`、`pub fn new(host: H) -> Self`、`pub fn tick(&mut self, now_ms: u64, line: Option<String>)`（`None` は OFF）、`pub fn next_wake_ms(&self, now_ms: u64) -> u64`（ふだんは `TICK_MS`。やり直しを待っていて、その時刻が `TICK_MS` より近ければ、そこまでのミリ秒）、`pub fn host(&self) -> &H`、`pub fn host_mut(&mut self) -> &mut H`。
-  - `pub fn step<H: Host>(runner: &mut Runner<H>, now_ms: u64, read: impl FnOnce() -> Option<Option<String>>) -> u64` — `read` を 1 回だけ呼ぶ。`None`（store が読めない）ならその回は回さず `TICK_MS` を返す。`Some(line)` なら `runner.tick(now_ms, line)` のあと `runner.next_wake_ms(now_ms)` を返す。
+  - `pub struct Runner<H: Host>`、`pub fn new(host: H) -> Self`、`pub fn tick(&mut self, now_ms: u64, line: Option<String>)`（`None` は OFF）、`pub fn host(&self) -> &H`、`pub fn host_mut(&mut self) -> &mut H`。
+  - `pub fn step<H: Host>(runner: &mut Runner<H>, now_ms: u64, read: impl FnOnce() -> Option<Option<String>>)` — `read` を 1 回だけ呼ぶ。`None`（store が読めない）ならその回は回さない。`Some(line)` なら `runner.tick(now_ms, line)`。
   - `pub trait StoreView { fn setting_bool(&self, key: &str) -> bool; fn setting_str(&self, key: &str) -> String; fn devices(&self) -> Vec<Card>; }` と、`Store` への実装（`Store` の同じ名前の関数を呼ぶだけ）。
   - `pub fn store_line<S: StoreView + ?Sized>(store: &S, since_ms: f64) -> Option<String>` — `setting_bool("taskbarBattery")` が偽なら `devices()` を呼ばずに `None`、真なら `Some(line_for(&items_for(&store.devices(), &store.setting_str("sortMode"), since_ms)))`。
   - `pub fn exe_log_line(raw: &str) -> Option<(&'static str, String)>` — exe の 1 行（`\n` を除いたもの）から、レベルとログの文（`taskbar: …`）。空白だけなら `None`。
@@ -156,7 +156,7 @@ git commit -m "タスク 1: タスクバーに出すデバイスと 1 行を作�
 
 - [ ] **Step 1: 失敗するテストを書く**
 
-偽物: `FakeExe` は `Rc<RefCell<ExeState>>`（`writes: Vec<String>`、`exit: Option<(String, u64)>`、`killed: bool`、`fail_write: bool`）を持ち、`exited()` は `exit` を 1 回だけ返す（`take()`）。「時刻 e で終わらせる」は `exit = Some(("exited (exit code: 1)", e))` のこと。`FakeHost` は `spawned: Vec<Rc<RefCell<ExeState>>>`、`logs: Vec<(String, String)>`、`spawn_fails: bool`、`fail_next_write: bool`（次に起動した exe の `fail_write` にする）。`L1`、`L2` は別々の 1 行。`w(l)` は `format!("{l}\n")`。
+偽物: `FakeExe` は `Rc<RefCell<ExeState>>`（`writes: Vec<String>`、`exit: Option<String>`、`killed: bool`、`fail_write: bool`）を持ち、`exited()` は `exit` を 1 回だけ返す（`take()`）。「終わらせる」は `exit = Some("exited (exit code: 1)")` のこと。時刻はすべて 1 秒ごとの回（1000 の倍数）。`FakeHost` は `spawned: Vec<Rc<RefCell<ExeState>>>`、`logs: Vec<(String, String)>`、`spawn_fails: bool`、`fail_next_write: bool`（次に起動した exe の `fail_write` にする）。`L1`、`L2` は別々の 1 行。`w(l)` は `format!("{l}\n")`。
 
 状態機械のテスト（Electron 版 `test/taskbar.test.js` から。時刻は 1 秒ごとの回）:
 
@@ -164,21 +164,20 @@ git commit -m "タスク 1: タスクバーに出すデバイスと 1 行を作�
 - `on_starts_the_exe_and_sends_the_line`: `tick(0, Some(L1))` → 起動 1、writes `[w(L1)]`。
 - `the_same_line_is_not_sent_twice`: `tick(0, L1)`、`tick(1000, L1)` → writes `[w(L1)]`。`tick(2000, L2)` → `[w(L1), w(L2)]`。`tick(3000, E)`、`tick(4000, E)`（`E` は `{"devices":[]}`）→ `E` は 1 回だけ足される。起動は 1 のまま。
 - `turning_it_off_stops_the_exe`: `tick(0, L1)`、`tick(1000, None)` → `killed`。`tick(2000, L1)` → 起動 2、新しい exe の writes `[w(L1)]`。
-- `off_then_exit_is_not_a_crash`: `tick(0, L1)`、`tick(1000, None)`、そのあと最初の exe を時刻 1000 で終わらせる、`tick(2000, None)`、`tick(3000, None)` → 起動 1、`INFO` も `ERROR` も増えない。
-- `exe_exits_restarts_1s_after_the_exit_and_resends_the_last_line`: `tick(0, L1)`、exe を時刻 500 で終わらせる（理由 `exited (exit code: 3)`）。`tick(1000, L1)` → 起動 1 のまま、`taskbar: ` で始まり `3` と `starting again in 1s` を含む `INFO` が 1 つ、`next_wake_ms(1000) == 500`。`tick(1499, L1)` → 起動 1。`tick(1500, L1)` → 起動 2、writes `[w(L1)]`。
-- `a_change_while_the_exe_is_down_is_sent_on_restart`: 上と同じく時刻 500 で終わらせて 1000 で気づき、`tick(1500, Some(L2))` → 起動 2、writes `[w(L2)]`。
-- `quick_exits_back_off_1_2_4_8_then_give_up_once_off_on_tries_again`: `tick(0, L1)`。待ち `[1000, 2000, 4000, 8000]` のそれぞれで: 最後の exe を、それを起動した時刻 `s` で終わらせ、`tick(s + 1, L1)` で気づかせる。`tick(s + 待ち - 1, L1)` では起動数は変わらず、`tick(s + 待ち, L1)` で 1 増える。起動 5 のあと、5 回目を同じく終わらせて気づかせる → `ERROR` が 1 つ（`gave up after 5 tries in a row` を含む）。そこから 10 分ぶん 1 秒ごとに `Some(L1)` で回しても起動 5、`ERROR` は 1 つのまま、`next_wake_ms` は `TICK_MS`。`tick(None)` のあと `tick(Some(L2))` → 起動 6、writes `[w(L2)]`。それを起動した時刻で終わらせて次の回で気づかせると、起動の 1000 ミリ秒後に起動 7。
-- `turning_it_off_during_the_back_off_cancels_the_restart`: `tick(0, L1)`、時刻 0 で終わらせ、`tick(1, L1)` で気づく、そのあと 60 秒ぶん `None` で回す → 起動 1。
-- `a_run_of_60s_or_more_resets_the_crash_count`（Electron 版の境目そのまま）: 0 で起動 1、時刻 0 で終わらせ `tick(1)` で気づく（1 回目、待ち 1 秒）、`tick(1000)` で起動 2、時刻 1000 で終わらせ `tick(1001)` で気づく（2 回目、待ち 2 秒）、`tick(3000)` で起動 3。時刻 63000（60000 ミリ秒動いた）で終わらせ、`tick(63500)` で気づかせる → 1 回目に戻る。`tick(63999)` では起動 3、`tick(64000)` で起動 4。時刻 123999（59999 ミリ秒動いた）で終わらせ、`tick(124000)` で気づかせる → 2 回目、待ち 2 秒。`tick(125998)` では起動 4、`tick(125999)` で起動 5。
+- `off_then_exit_is_not_a_crash`: `tick(0, L1)`、`tick(1000, None)`、そのあと最初の exe を終わらせる、`tick(2000, None)`、`tick(3000, None)` → 起動 1、`INFO` も `ERROR` も増えない。
+- `exe_exits_restarts_1s_after_it_is_noticed_and_resends_the_last_line`: `tick(0, L1)`、exe を終わらせる（理由 `exited (exit code: 3)`）。`tick(1000, L1)` → 起動 1 のまま、`taskbar: ` で始まり `3` と `starting again in 1s` を含む `INFO` が 1 つ。`tick(2000, L1)` → 起動 2、writes `[w(L1)]`。
+- `a_change_while_the_exe_is_down_is_sent_on_restart`: 上と同じく 1000 で気づき、`tick(2000, Some(L2))` → 起動 2、writes `[w(L2)]`。
+- `quick_exits_back_off_1_2_4_8_then_give_up_once_off_on_tries_again`: `tick(0, L1)`。待ち `[1000, 2000, 4000, 8000]` のそれぞれで: 最後の exe を終わらせ、次の回 `t` で気づかせる。`t + 待ち - 1000` まで 1 秒ごとに回しても起動数は変わらず（待ちが 1000 なら気づいた回そのもの）、`t + 待ち` で 1 増える。起動 5 のあと、5 回目を終わらせて次の回で気づかせる → `ERROR` が 1 つ（`gave up after 5 tries in a row` を含む）。そこから 10 分ぶん 1 秒ごとに `Some(L1)` で回しても起動 5、`ERROR` は 1 つのまま。`tick(None)` のあと `tick(Some(L2))` → 起動 6、writes `[w(L2)]`。それを終わらせ、気づいた回の 1 秒後に起動 7。
+- `turning_it_off_during_the_back_off_cancels_the_restart`: `tick(0, L1)`、終わらせ、`tick(1000, L1)` で気づく、そのあと 60 秒ぶん `None` で回す → 起動 1。
+- `a_run_of_60s_or_more_resets_the_crash_count`（Electron 版の 60000 / 59999 を 1 秒ごとの回に読み替えたもの）: 0 で起動 1、終わらせて 1000 で気づく（1 回目、待ち 1 秒）、2000 で起動 2、終わらせて 3000 で気づく（2 回目、待ち 2 秒）、5000 で起動 3。65000（起動から 60 秒）で気づかせる → 1 回目に戻り、66000 で起動 4。125000（起動から 59 秒）で気づかせる → 2 回目、126000 では起動 4 のまま、127000 で起動 5。
 - `a_write_that_fails_is_treated_like_an_exit`: `fail_next_write = true` で `tick(0, L1)` → 最初の exe が `killed`、`INFO` に `starting again in 1s`。`tick(1000, L1)` → 起動 2、writes `[w(L1)]`。
 - `a_spawn_that_fails_is_treated_like_an_exit`: `spawn_fails = true` で `tick(0, L1)` → 起動 0、`INFO` に `could not start` と `starting again in 1s`。`spawn_fails = false` にして `tick(1000, L1)` → 起動 1。
 - `every_log_line_starts_with_taskbar`: 上のいくつかの流れのあと、`logs` のすべての文が `taskbar: ` で始まる。
 
 `step` のテスト:
 
-- `step_reads_the_store_once_per_second`: `now = 0` から 10 回、`wait = step(&mut runner, now, || { reads += 1; Some(Some(L1)) })`、`now += wait`。どの `wait` も 1000、`reads == 10`、起動 1。
-- `step_skips_the_tick_when_the_store_cannot_be_read`: `read` が `None` を返す → 起動 0、返り値 1000。
-- `step_wakes_at_the_restart_time`: `step(0, L1)`、exe を時刻 500 で終わらせ、`step(1000, L1)` → 返り値 500。
+- `step_reads_the_store_once_per_second`: 0 から 1000 ずつ 10 回 `step(&mut runner, now, || { reads += 1; Some(Some(L1)) })`。途中（3000 の回のあと）で exe を終わらせても、`reads == 10`（やり直しのために余分に読まない）。起動は 2。
+- `step_skips_the_tick_when_the_store_cannot_be_read`: `read` が `None` を返す → 起動 0。
 
 ほかの関数のテスト:
 
@@ -206,17 +205,17 @@ Expected: コンパイルエラー（`Runner` などが無い）。
 tick(now, line):
   line が None → exe があれば kill して捨てる。やり直しの時刻を消し、落ちた回数 0、あきらめを解く。終わり。
   self.line = line
-  exe があり exited() が Some((why, ended)) → exe を捨て、crashed(ended, why)
+  exe があり exited() が Some(why) → exe を捨て、crashed(now, why)
   exe がある → send(now)
   あきらめている → 何もしない
-  やり直しの時刻がある → now >= その時刻なら launch(now)（crashed と同じ回でもよい）
+  やり直しの時刻がある → now >= その時刻なら launch(now)
   どれでもない → launch(now)
 
 launch(now): やり直しの時刻を消す。started_at = now。spawn が Ok → exe を持ち、送った 1 行を消し、send(now)。Err(e) → crashed(now, "could not start: {e}")
 send(now): self.line が送った 1 行と違えば write_line。Err(e) → exe を kill して捨て、crashed(now, "stdin: {e}")
-crashed(at, why): at - started_at >= STEADY_RUN_MS なら落ちた回数 0。回数 += 1。（at は終わった時刻。書けない・起動できないときは now）
+crashed(now, why): now - started_at >= STEADY_RUN_MS なら落ちた回数 0。回数 += 1。
   回数 >= GIVE_UP_AFTER → あきらめ、ERROR "taskbar: {why}; gave up after {n} tries in a row (turn the setting off and on to try again)"
-  それ以外 → 待ち = 1000 << (回数 - 1)、やり直しの時刻 = at + 待ち、INFO "taskbar: {why}; starting again in {待ち/1000}s"
+  それ以外 → 待ち = 1000 << (回数 - 1)、やり直しの時刻 = now + 待ち、INFO "taskbar: {why}; starting again in {待ち/1000}s"
 ```
 
 `exe_log_line`: 末尾の `\r` を 1 つ除き、`\u{0}`〜`\u{1f}`、`\u{7f}`〜`\u{9f}`、`\u{2028}`、`\u{2029}` を空白にする。`trim()` が空なら `None`。`^(WARN|INFO|ERROR) (.*)$` に合えばそのレベルと残り、合わなければ `INFO` と行全体。文は `taskbar: ` を前に付ける（正規表現を使わず `split_once(' ')` で書いてよい）。
@@ -224,7 +223,7 @@ crashed(at, why): at - started_at >= STEADY_RUN_MS なら落ちた回数 0。回
 - [ ] **Step 4: 通ることを確かめる**
 
 Run: `hubtest fork_taskbar_runner::`
-Expected: 24 passed、0 failed。続けて `hubtest` で failed 0。
+Expected: 23 passed、0 failed。続けて `hubtest` で failed 0。
 
 - [ ] **Step 5: コミット**
 
@@ -242,15 +241,15 @@ git commit -m "タスク 1: exe の起動、やり直し、あきらめ、ログ
 - Modify: `rust/app/src/main.rs`（`mod fork_updates; // fork: fork Issue #34` の次に `mod fork_taskbar; // fork: fork Issue #34`。`setup` の `updater::schedule(&handle);` の次に `fork_taskbar::start(&handle); // fork: taskbar battery levels (fork Issue #34)`）
 
 **Interfaces:**
-- Consumes: Task 2 の `Runner`、`Host`、`Exe`、`step`、`store_line`、`exe_log_line`、`exe_paths`、`exe_args`、`unavailable`。`crate::Shared`（`store: Arc<Mutex<Store>>`）、`crate::applog::line(&str, &str)`、`tauri::Manager`（`app.path().resource_dir()`、`app.state::<Shared>()`）。
+- Consumes: Task 2 の `Runner`、`Host`、`Exe`、`step`、`TICK_MS`、`store_line`、`exe_log_line`、`exe_paths`、`exe_args`、`unavailable`。`crate::Shared`（`store: Arc<Mutex<Store>>`）、`crate::applog::line(&str, &str)`、`tauri::Manager`（`app.path().resource_dir()`、`app.state::<Shared>()`）。
 - Produces: `pub fn start(app: &tauri::AppHandle)`。
 
 - [ ] **Step 1: 実装する**
 
-- `start`: `resource_dir()` が取れなければ `INFO` `taskbar: no resource folder (<e>); taskbar battery levels are off` を書いて戻る。`exe_paths` から exe とアイコンの場所。`unavailable(&exe, cfg!(windows))` が `Some(msg)` なら `applog::line("INFO", &msg)` を 1 回書いて戻る（スレッドを作らない）。起動の時刻 `since_ms` は今の時刻（`SystemTime::now()` の UNIX ミリ秒、`f64`。カードの `last_reading_at` と同じ時計）。名前 `fork-taskbar` のスレッドを作り、その中で `Instant::now()`（状態機械の時計の 0）と `Runner::new(RealHost { .. })` を持ち、ずっと: `let wait = step(&mut runner, 経過ミリ秒, || store.lock().ok().map(|s| store_line(&*s, since_ms)));`（ロックは閉包の中だけで持つ）、`sleep(wait)`。
-- `RealHost::spawn`: `Command::new(exe).args(exe_args(std::process::id(), &assets.to_string_lossy()))`、標準入力・出力・エラーをパイプ、`#[cfg(windows)]` で `CommandExt::creation_flags(0x0800_0000)`。起動したら標準出力と標準エラーをそれぞれ別のスレッドで `BufReader::read_until(b'\n')` で読み（標準出力のスレッドは、EOF の時刻を `RealExe` と分け持つ `Arc<Mutex<Option<Instant>>>` に書く）、`String::from_utf8_lossy` で文字にし、末尾の `\n` を除いて `exe_log_line`、`Some((lv, msg))` なら `applog::line(lv, &msg)`。EOF か読めなければスレッドを終える。
+- `start`: `resource_dir()` が取れなければ `INFO` `taskbar: no resource folder (<e>); taskbar battery levels are off` を書いて戻る。`exe_paths` から exe とアイコンの場所。`unavailable(&exe, cfg!(windows))` が `Some(msg)` なら `applog::line("INFO", &msg)` を 1 回書いて戻る（スレッドを作らない）。起動の時刻 `since_ms` は今の時刻（`SystemTime::now()` の UNIX ミリ秒、`f64`。カードの `last_reading_at` と同じ時計）。名前 `fork-taskbar` のスレッドを作り、その中で `Instant::now()`（状態機械の時計の 0）と `Runner::new(RealHost { .. })` を持ち、ずっと: `step(&mut runner, 経過ミリ秒, || store.lock().ok().map(|s| store_line(&*s, since_ms)));`（ロックは閉包の中だけで持つ）、`sleep(TICK_MS)`。
+- `RealHost::spawn`: `Command::new(exe).args(exe_args(std::process::id(), &assets.to_string_lossy()))`、標準入力・出力・エラーをパイプ、`#[cfg(windows)]` で `CommandExt::creation_flags(0x0800_0000)`。起動したら標準出力と標準エラーをそれぞれ別のスレッドで `BufReader::read_until(b'\n')` で読み、`String::from_utf8_lossy` で文字にし、末尾の `\n` を除いて `exe_log_line`、`Some((lv, msg))` なら `applog::line(lv, &msg)`。EOF か読めなければスレッドを終える。
 - `RealHost::log`: `applog::line(level, msg)`。
-- `RealExe`: `write_line` は `stdin` に `"{line}\n"` を書いて `flush`、失敗は `Err(e.to_string())`。`exited` は `try_wait()` が `Ok(Some(st))` なら `(format!("exited ({st})"), 終わった時刻)`、`Err(e)` なら `(format!("error: {e}"), 終わった時刻)`。終わった時刻は標準出力の EOF の時刻（無ければ今）を、状態機械の時計のミリ秒にしたもの。`kill` は `stdin` を捨て（閉じる）、`kill()` と `wait()`、どちらの失敗も無視。
+- `RealExe`: `write_line` は `stdin` に `"{line}\n"` を書いて `flush`、失敗は `Err(e.to_string())`。`exited` は `try_wait()` が `Ok(Some(st))` なら `Some(format!("exited ({st})"))`、`Err(e)` なら `Some(format!("error: {e}"))`。`kill` は `stdin` を捨て（閉じる）、`kill()` と `wait()`、どちらの失敗も無視。
 - スレッドの中で `unwrap` しない。失敗はすべて `Err` / `None` で扱う。
 
 このタスクは Tauri と本物のプロセスをつなぐだけで、確かめたい動きは Task 2 のテストにある。ここの確かめは CI のビルドと PC（Task 6）で行う。
@@ -266,7 +265,7 @@ git commit -m "タスク 1: アプリから 1 秒ごとに store を読んで ex
 
 `git push -u origin feat/rust-task1`（`fork/rust` には push しない）。`gh run watch` で `fork-rust.yml` の run を待つ。
 
-Expected: `Test` の手順で `hub-core` と `battery-hub` のテストがすべて通り（Task 1・2 の 39 件を含む）、`Build the installer` まで成功。失敗したら、ログの該当部分を読んで直し、もう一度 push する。
+Expected: `Test` の手順で `hub-core` と `battery-hub` のテストがすべて通り（Task 1・2 の 38 件を含む）、`Build the installer` まで成功。失敗したら、ログの該当部分を読んで直し、もう一度 push する。
 
 
 ---
