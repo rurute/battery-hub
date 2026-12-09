@@ -29,9 +29,10 @@ fork が Rust 版に移っても、fork だけの機能（とくにタスクバ�
 
 - `fork/rust`: 本家のタグ `v3.0.0-beta.1` から切る。fork の Rust 版の作業はここに集める。
 - 作業は `fork/rust` から feature ブランチを切り、`fork/rust` 向けの PR にする（`gh pr create -R rurute/battery-hub --base fork/rust`）。merge は squash。
-- 本家が新しいベータ（`v3.0.0-beta.N`）を出したら、`fork/rust` から `chore/merge-upstream-3.0.0-beta.N` を切って merge し、merge commit の PR で `fork/rust` に入れる（`main` の本家取り込みと同じ形）。
+- 本家の Rust 版の新しい版は `fork/rust` に取り込む: 新しいベータ（`v3.0.0-beta.N`）、`v3.0.0` 以降の v3 のタグ、Rust 版が入ったあとの本家の `main`。`fork/rust` から `chore/merge-upstream-<版>` を切って merge し、merge commit の PR で `fork/rust` に入れる（`main` の本家取り込みと同じ形）。
 - fork の `main`: これまでどおり、本家 2.x の取り込みと fork リリース（`docs/fork.md`）。`fork/rust` には `main` を入れない。fork の変更で Electron 版と Rust 版の両方に要るものは、それぞれのブランチで直す。
-- 本家の Rust 版が本家の `main` に入ったら、タスク 4 で `fork/rust` と fork の `main` を合流させる。
+- 本家の `main` に Rust 版が入ったら、その本家の `main` は fork の `main` には取り込まない（取り込むと、fork の Rust 版がそろう前に fork の `main` が Rust 版になる）。`fork/rust` に取り込む。fork の `main` への合流はタスク 4 で、タスク 1〜3 が終わってから行う。
+- `fork/rust` は本家のタグから切るので、fork の `main` にある fork の変更（`src/renderer` の設定スイッチ、`i18n-fork.js` など）は入っていない。Rust 版に要るものは、各タスクで `fork/rust` に持ってくる。
 
 ## タスク（順番どおり）
 
@@ -39,6 +40,7 @@ fork が Rust 版に移っても、fork だけの機能（とくにタスクバ�
 
 - `fork/rust` を作って push する。
 - fork だけの CI を足す: `windows-latest` で `rust/` の `cargo test` を回すワークフローを、`fork/rust` への push と PR で動かす。本家の CI は `npm test` だけで、Rust のテストを回していない。
+- 実機確認用のビルドを足す: `fork/rust` の任意のブランチから、手で起動して Windows 用のインストーラー（ベータの名前のまま、Electron 版と並べて入る形）を Actions の成果物として作るワークフロー（今の `build.yml` の Rust 版）。リリースは作らない。本家の `rust-release.yml` は `v3*` のタグでしか動かず、Release の下書きを作るので、これには使わない。署名鍵が無いと更新のファイルに署名できないので、ここでは更新の署名を作らない形にする（詳しくはタスク 0 で決める）。
 - 手元: WSL に rustup を入れ、`cargo test -p hub-core` が通るかを見る。通らなければ、Rust のテストは CI（Windows）だけにする。
 - `docs/fork.md` に `fork/rust` の運用（上の「ブランチと取り込み」）を書く。
 
@@ -48,8 +50,8 @@ fork が Rust 版に移っても、fork だけの機能（とくにタスクバ�
 - `src/main/taskbar.js`（exe の起動、止まったときのやり直し、ログ）と `src/main/taskbar-model.js`（どのデバイスを出すか、並び順、アイコン、残量が少ないか）を、`rust/app` の新しいファイルに移す。テストも移す。
 - つなぎ方の第一案: fork 側で store を 1 秒ごとに読み、送る 1 行が変わったときだけ exe に送る。`main.rs` へのつなぎは起動の 1 行にする（Rust 版の store には Electron 版のような包める書き込み関数の入口がないため）。最終的な決め方はタスク 1 の spec で決める。
 - exe のビルドと Tauri のインストーラーへの同梱。
-- 設定画面のスイッチ（`taskbarBattery`）は `src/renderer` にあり、Tauri もそれを使うので、そのまま動くはず。タスク 1 で確かめる。
-- 実機確認: fork の Rust 版をビルドし、PC で Electron の fork 版を閉じた状態で動かす（2 つのアプリが同じデバイスを読むと止まることがあるため）。
+- 設定画面のスイッチ（`taskbarBattery`）と訳（`src/renderer/index.html` の `fork:` の所、`i18n-fork.js`、`i18n-strings.js` のつなぎ）を fork の `main` から `fork/rust` に持ってくる。`v3.0.0-beta.1` にはこれらが無い。Tauri は画面に `src/renderer` を使い、Rust の store は知らない設定キーを残すので、持ってくれば動くはず。タスク 1 で確かめる。
+- 実機確認: タスク 0 のビルドで作ったインストーラーを PC に入れ、Electron の fork 版を閉じた状態で動かす（2 つのアプリが同じデバイスを読むと止まることがあるため）。
 
 ### タスク 2: 診断の版数比較
 
@@ -58,22 +60,22 @@ fork が Rust 版に移っても、fork だけの機能（とくにタスクバ�
 
 ### タスク 3: fork のリリースと自動更新を Tauri 向けにする
 
-- 本家の 3.0.0 が出てから始める。アプリ名、識別子、インストーラーの作り、更新の確認先を本家が 3.0.0 で決めるため。
-- 中身（タスク 3 の spec で決める）: fork 専用の更新の署名鍵、更新の確認先を fork の Releases に向ける（`rust/app/src/updater.rs`、`tauri.final.conf.json`）、`fork-release.yml` と `build.yml` を Tauri 向けにする、版数の付け方（`fork-version.js` の役目）。
+- 本家の 3.0.0 が出て、それを `fork/rust` に取り込んでから始める。アプリ名、識別子、インストーラーの作り、更新の確認先を本家が 3.0.0 で決めるため。
+- 中身（タスク 3 の spec で決める）: fork 専用の更新の署名鍵、更新の確認先を fork の Releases に向ける（`v3.0.0-beta.1` では、確認先の URL と署名の公開鍵が `rust/app/tauri.conf.json` の `plugins.updater` に、ベータが見るリリース一覧の URL が `rust/app/src/updater.rs` にある。3.0.0 で変わっていないかを確かめる）、`fork-release.yml` と `build.yml` を Tauri 向けにする、版数の付け方（`fork-version.js` の役目）。
 - 本家の `rust-release.yml` は `v3*` のタグで動くので、fork の `v3.x.y-fork.N` のタグでも動いてしまう。fork では止める（今の `release.yml` と同じ扱い）。
 - Electron の fork 版から fork の Rust 版への切り替え（本家の `--migrate` が fork 版にどう効くか）をここで確かめる。
 - 署名鍵は先に作っておいてよい（作り直しにならない）。
 
 ### タスク 4: fork の `main` への合流
 
-- 本家の Rust 版が本家の `main` に入ってから行う。
-- 本家の `main` を fork の `main` に取り込み、`fork/rust` も fork の `main` に merge する。
+- 始める条件: 本家の Rust 版が本家の `main` に入っていて、かつタスク 1〜3 が終わっていること。本家の `main` に入るのが先なら、それまでは「ブランチと取り込み」のとおり `fork/rust` に取り込んで待つ。
+- `fork/rust`（本家の `main` を取り込み済み）を fork の `main` に merge する。
 - `docs/fork.md` の「fork だけの変更の一覧」と「本家の取り込み」の手順を Rust 版向けに書き直す。Electron の fork 版（`src/main/taskbar.js` など）の扱いは、本家が Electron の `src/main` を消すかどうかに合わせて決める。
 
 ## 本家の動きの見張り
 
 - 本家のリリースを確認するときに、`git fetch upstream --tags` で新しいベータ、`v3.0.0` のタグ、`claude/rust-port-*` ブランチの更新、本家の `main` に `rust/` が入ったかを見る。
-- 新しいベータが出たら `fork/rust` に取り込む。`v3.0.0` が出たらタスク 3 を始める。本家の `main` に Rust 版が入ったらタスク 4 を始める。
+- 新しいベータが出たら `fork/rust` に取り込む。`v3.0.0` が出たら `fork/rust` に取り込んでからタスク 3 を始める。本家の `main` に Rust 版が入ったら、fork の `main` には取り込まず `fork/rust` に取り込む。タスク 4 はタスク 1〜3 が終わってから。
 
 ## 制約
 
