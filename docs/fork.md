@@ -73,7 +73,7 @@ fork のリポジトリの設定で止めている。設定なので、本家を
 - CI `fork-rust.yml`（`fork/rust` とそこから切ったブランチへの push、`fork/rust` 向けの PR で動く）: Windows で `cargo test`、印ありの `installed()` のテスト、テスト用インストーラーのビルド。インストーラーは成果物 `battery-hub-rust-fork-<短い SHA>` に入る（`gh run download -R rurute/battery-hub <run id> -D <フォルダ>`）。
 - テスト用インストーラーはビルドのときに印 `BATTERY_HUB_FORK_NO_UPDATES` を付けてあり、インストールしても本家の更新を確認しない。**手元で印を付けずにビルドしたものは、本家のベータや 3.0.0 に自動で更新されるので PC に入れない**（本家の 3.0.0 のインストーラーは Electron 版を消すので、fork 版まで置き換わる）。
 - PC での確かめ方: Electron の fork 版を閉じてから起動する（2 つのアプリが同じデバイスを読むと止まることがある）。設定画面の「更新を確認」が開発版（dev）の扱いになることを見る。Rust 版は最初の起動で Electron 版の設定をコピーし、「Windows の起動時に開く」もコピーされるので、確かめ終わったらアンインストールする（起動時の登録もアンインストーラーが消す）。
-- 本家の `rust-release.yml` も `fork/rust` にあり、`v3*` のタグで動く。fork では v3 のタグを打たない（止め方は全体計画のタスク 3 で決める）。
+- 本家の `rust-release.yml` も `fork/rust` にあり、`v3*` のタグで動く。fork では v3 のタグを打たない。**本家の v3 のタグも fork に push しない**（`git fetch upstream` で本家のタグが手元に来るので、`git push --tags` や `--follow-tags` を使わず、タグは名前を指定して push する）。このワークフローはデフォルトブランチ（`main`）に無いので `gh workflow disable` では止められず、止め方は全体計画のタスク 3 で決める。
 - 手元（WSL）の Rust のテスト: `cargo test -p hub-core` は、hidapi のビルドに `libudev-dev` が要り、入っていないと失敗する（2026-12-09 に確認）。`sudo apt install libudev-dev pkg-config` で入れれば通る見込みだが、まだ確かめていない。確かめは CI で行う。
 
 ## 本家の取り込み
