@@ -56,7 +56,9 @@ Electron 版の `src/main/taskbar-model.js` を移す。`hub-core/src/lib.rs` �
   
   Electron 版の「`capacity` が数で有限」は、Rust では `capacity: u8` なので、`last_reading` があれば満たす。
 - 並び順: 設定 `sortMode` が `"manual"` なら `order` の小さい順（無いものは `1e9` 扱い）、それ以外は `urgency_compare`。同じなら id の文字列順。
-- 1 件の中身: `icon`（`device_icon_name(product, driver_id, custom_icon, device_type)`。Electron 版の `deviceIconName` と同じ名前になること）、`level`（`capacity` を 0..100 に収めた整数）、`charging`（`charging == Some(true)`）、`low`（`level <= LOW_AT`、充電中も）。
+- 1 件の中身: `icon`、`level`、`charging`、`low`。
+  - `icon`: Electron 版の `deviceIconName`（`src/renderer/icons.js`）とすべての入力で同じ名前にする。本家の `hub_core::icons::device_icon_name` は使わない。これは選べる名前を 9 個（`mouse` `keyboard` `headset` `mic` `speaker` `camera` `controller` `pen` `plug`）に絞っていて、`icons.js` の `ICON_PATHS` にある `flash` などを `customIcon` や `deviceType` に持つデバイスで名前が変わる（例: `customIcon: "flash"` の G502 は Electron 版で `flash`、本家の関数で `mouse`。`assets/taskbar` には `flash` の絵がある）。fork のロジックに `deviceIconName` を写す: `SAVED_EMOJI`（8 個の絵文字から名前）で読み替えた `customIcon` が `ICON_PATHS` の名前ならそれ、次に `deviceType` が `ICON_PATHS` の名前ならそれ、どちらでもなければ `hub_core::icons::icon_for(product, driver_id)`。`ICON_PATHS` の名前の一覧（`checkOk` `checkWarn` `checkFail` `mic` `speaker` `camera` `pen` `flash` `grid` `add` `settings` `headset` `keyboard` `controller` `plug` `mouse`）と `SAVED_EMOJI` は fork のロジックに写し、`src/renderer/icons.js` と一致していることをテストで確かめる（`icons.js` が変わったら気づけるように）。
+  - `level`: `capacity` を 0..100 に収めた整数。`charging`: `charging == Some(true)`。`low`: `level <= LOW_AT`（充電中も）。
 - 1 行の形: `{"devices":[{"icon":"mouse","level":82,"charging":false,"low":false}]}`。キーの順もこの順（exe の `Protocol.cs` は順に頼らないが、Electron 版と同じ文字列にする）。
 - 公開する関数（名前は実装で決めてよい）: カードの一覧、`sortMode`、起動の時刻から 1 行を作る関数。純粋な関数にする。
 
@@ -65,10 +67,10 @@ Electron 版の `src/main/taskbar-model.js` を移す。`hub-core/src/lib.rs` �
 Electron 版の `src/main/taskbar.js` を移す。`main.rs` に `mod fork_taskbar; // fork:` と、`setup` の中で store と exe の場所を渡して起動する 1 行（`// fork:`）を足す。起動は、`Shared` が `manage` されたあと、`updater::schedule` の近く。
 
 - 起動の時刻を覚え、専用のスレッドで 1 秒ごとに回る。
-- 毎回: store の `setting_bool("taskbarBattery")` を見る。
+- 毎回: store の設定 `taskbarBattery` が JSON の `true` そのもの（`store.setting("taskbarBattery") == Value::Bool(true)`）かを見る。Electron 版の `settings.taskbarBattery !== true` と同じ判定にするため、文字列や数を真とみなす `setting_bool` は使わない。
   - **OFF**: exe が動いていれば止め、やり直しの待ちを消し、落ちた回数とあきらめを戻す。デバイスは読まない。
   - **ON**: カードの一覧と `sortMode` から 1 行を作る。exe が動いていて、前に送った 1 行と違えば送る。exe が動いておらず、やり直しを待っておらず、あきらめてもいなければ起動する。
-- exe の場所: `taskbar-battery.exe` とアイコンのフォルダは Tauri の resource フォルダの中（下の「同梱」）。exe が無いか Windows でなければ、`INFO` で 1 回ログに書き、何もしない（スレッドも回さない）。
+- exe の場所: `taskbar-battery.exe` とアイコンのフォルダは Tauri の resource フォルダの中（下の「CI」）。exe は、自分の場所から見て `../../assets/taskbar` にあるアイコンのフォルダしか受け付けない（`Program.cs` の `AssetsPath.Expected`。ほかの場所だと警告を出し、絵なしで残量だけ出す）。そこで resource フォルダの中に、リポジトリと同じ並び（exe は `src/main/taskbar-battery.exe`、アイコンは `assets/taskbar/`）で置き、`--assets` にはその `assets/taskbar` を渡す。exe が無いか Windows でなければ、`INFO` で 1 回ログに書き、何もしない（スレッドも回さない）。
 - 起動: `taskbar-battery.exe --parent <自分の pid> --assets <アイコンのフォルダ>`、ウィンドウを出さない（`CREATE_NO_WINDOW`）、標準入力・出力・エラーをパイプ。起動したら、まだ送っていない扱いにして、今の 1 行を送る。
 - 送る: 1 行 + `\n` を標準入力に書く。書けなければ、exe が落ちたのと同じ扱い。
 - 落ちた（終わった、書けない、起動できない）とき: 動いていた時間が 60 秒以上なら落ちた回数を 0 に戻してから 1 足す。5 回目であきらめ、`ERROR` で「あきらめた（スイッチを OFF / ON すればもう一度試す）」とログに書く。それまでは `INFO` で理由と待ち時間を書き、1 秒、2 秒、4 秒、8 秒待って起動し直す。起動し直したら最後の 1 行を送り直す。落ちているあいだに変わった 1 行は、起動し直したときに送られる。
@@ -88,14 +90,14 @@ fork の `main` の次の変更を `fork/rust` に持ってくる。中身は同
 
 ### 4. exe とアイコン（fork の `main` から持ってくる）
 
-- `src/main/batteries/taskbar/*.cs`、`scripts/build-taskbar-battery.js`、`assets/taskbar/`（80 枚）、`.gitignore` の `# fork:` の行と exe の行を、fork の `main` からそのまま持ってくる。アイコンを作り直すスクリプト（`scripts/make-taskbar-icons.js`）は、アイコンを作り直すときに要るので一緒に持ってくる。
+- `src/main/batteries/taskbar/*.cs`、`scripts/build-taskbar-battery.js`、`assets/taskbar/`（80 枚）、`.gitignore` の `# fork:` の行と exe の行を、fork の `main` からそのまま持ってくる。アイコンを作り直すスクリプト（`scripts/make-taskbar-icons.js`）は持ってこない（Electron 版の `taskbar-model.js` を読むので `fork/rust` では動かない。アイコンは fork の `main` で作り直して持ってくる）。
 - `scripts/build-batteries.js` の `fork:` の行は持ってこない（Rust 版のビルドは `build-batteries.js` を使わない）。exe は CI で `node scripts/build-taskbar-battery.js` を直接走らせて作る。
 
 ### 5. CI（`.github/workflows/fork-rust.yml`）
 
 - インストーラーのビルドの前に、`node scripts/build-taskbar-battery.js` で exe を作り、`src\main\taskbar-battery.exe --self-test --assets assets\taskbar` を走らせる（Electron 版の `build.yml` と同じ確かめ）。
-- 追加設定ファイルに `bundle.resources` を足し、exe とアイコンのフォルダを resource フォルダの中の決まった場所に入れる（場所の名前は実装で決め、2 の exe の管理と合わせる）。
-- 同梱を確かめる: ビルドのあと、インストーラーの元になったフォルダ（`rust/target/release` の下）に exe とアイコンがあることを確かめる。
+- 追加設定ファイルに `bundle.resources` を足し、resource フォルダの中の `src/main/taskbar-battery.exe` と `assets/taskbar/`（80 枚）に入れる（2 の「exe の場所」の並び）。
+- 同梱を確かめる: ビルドのあと、インストーラーの元になったフォルダ（`rust/target/release` の下）で、exe とアイコンがこの並びにあり、exe の場所から `../../assets/taskbar` がアイコンのフォルダになっていることを確かめる。
 
 ## 確かめ方
 
@@ -110,7 +112,7 @@ fork の `main` の次の変更を `fork/rust` に持ってくる。中身は同
   
   「アイコン名が画面と同じ」のテストは、Electron 版では `icons.js` を読んでいた。Rust 版では `device_icon_name` を使うので、Electron 版のテストと同じ入力で同じ名前になることを確かめる形にする。
   
-  Rust の `capacity` は `u8` なので、Electron 版の「小数や範囲外の残量」の入力は作れない。作れない入力のテストは移さず、作れる範囲（0 と 100）で確かめる。
+  残量を収めるテストは、Rust の `capacity: u8` で作れる入力（`101` → `100`、ほかに `0` と `100`）は同じ期待値で移す。`u8` で作れない入力（`-1` → `0`、`49.6` → `50`）は移さない。
 - exe の管理: `test/taskbar.test.js` のうち、Rust 版にも当てはまるものを移す。
   - 既定は OFF で起動しない
   - ON で `--parent` と `--assets` を付けて起動し、1 行を送る
@@ -143,5 +145,4 @@ fork の `main` の次の変更を `fork/rust` に持ってくる。中身は同
 
 - 関数や型の名前、差し替えの形（trait か関数を渡すか）。
 - 1 秒ごとのスレッドの作り方。終わり方（アプリが終われば一緒に終わればよい）。
-- exe とアイコンの resource の中の場所の名前。
 - Rust に移すテストの分け方とテストの名前。
