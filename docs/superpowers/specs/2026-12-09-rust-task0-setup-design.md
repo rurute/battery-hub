@@ -1,0 +1,90 @@
+# タスク 0: `fork/rust` の準備（fork Issue #34）
+
+全体計画（fork の `main` の `docs/superpowers/specs/2026-12-09-rust-port-roadmap-design.md`、PR #35 で承認）のタスク 0。
+
+## 目的
+
+fork の Rust 版の作業（タスク 1 から）を `fork/rust` で始められるようにする。具体的には、Rust のテストを CI で回し、PC で確かめるためのインストーラーを作れるようにする。そのインストーラーは、PC に入れても本家の更新を受け取らないものにする。
+
+## ゴール / 非ゴール / アンチゴール
+
+- ゴール: `fork/rust` への push と、`fork/rust` 向けの PR のたびに、Windows で `rust/` の `cargo test` が走る。
+- ゴール: 同じ CI で、PC に入れられるインストーラー（ベータの名前「Battery Hub (Rust)」のまま、Electron 版と並べて入るもの）ができ、Actions の成果物として落とせる。
+- ゴール: そのインストーラーで入れたアプリは、本家の更新を確認しない（ダウンロードも入れることもしない）。
+- ゴール: `fork/rust` の運用が fork の `main` の `docs/fork.md` に書かれている。
+- 非ゴール: fork の Releases に Rust 版を出すこと、fork の Releases から更新すること（タスク 3）。
+- 非ゴール: タスクバー表示の移植（タスク 1）。
+- 非ゴール: アプリの名前や識別子をベータのものから変えること。
+- アンチゴール: このインストーラーで入れたアプリが、本家のベータや 3.0.0 に更新されること。
+- アンチゴール: 本家の Rust 版のファイルへの変更が増えること（`// fork:` の目印を付けた数行にとどめる）。
+- アンチゴール: fork の `main`（Electron 版）の CI やリリースの動きが変わること。
+
+## 検討した案
+
+### 本家の更新を止める方法（HUMAN の決定: 案 A）
+
+本家の Rust 版は、exe の横に `package-manifest.json` があれば「インストールされたコピー」とみなし（`rust/app/src/support.rs` の `install_folder`、`rust/app/src/updater.rs` の `installed()`）、起動の 60 秒後と 6 時間ごとに更新を確認する（`updater::schedule`）。ベータの名前のアプリは `tauri.conf.json` の確認先ではなく、本家のリリース一覧（`updater.rs` の `RELEASES`）を直接見るので、設定ファイルだけでは止まらない。
+
+- **A. fork のビルドでは `installed()` を常に `false` にする**（採用）。ビルドのときに環境変数で印を付け、`installed()` が印を見て `false` を返す（`option_env!` でビルド時に読む）。`installed()` は `schedule`（自動の確認）と `check_now`（設定画面の「更新を確認」）の両方の入口なので、両方が止まり、開発中のコピーと同じ「dev」の扱いになる。本家のファイルへの変更は `updater.rs` の数行。
+- B. 公開鍵を fork のものに差し替える。本家の更新はダウンロードされてから署名の確認で落ちる。コードは変えないが、毎回ダウンロードして失敗し、今回のためだけに fork の鍵が要る。
+- C. インストーラーに `package-manifest.json` を書かせない。この印は更新以外（アンインストールなど）にも使われていて、影響が読みにくい。
+
+### インストーラーのビルドの起動（Claude の判断）
+
+- **push と PR のたびに CI で作る**（採用）。fork のリポジトリは公開なので、Actions の Windows 環境は無料。
+- 手で起動するワークフロー（`workflow_dispatch`）: GitHub の決まりで、ワークフローのファイルがデフォルトブランチ（`main`）にも無いと起動できない。`main` に Rust 用のファイルを置くことになるので採らない。
+
+## 設計
+
+### 1. 更新を止める（`rust/app/src/updater.rs`）
+
+- `installed()` を次のようにする。印の名前は `BATTERY_HUB_FORK_NO_UPDATES`。
+
+  ```rust
+  pub fn installed() -> bool {
+      // fork: a fork test build never looks for updates (fork Issue #34, task 0)
+      if option_env!("BATTERY_HUB_FORK_NO_UPDATES").is_some() { return false; }
+      crate::support::install_folder().1
+  }
+  ```
+
+- 印はビルドのときだけ付ける（CI の環境変数）。手元で印なしにビルドしたものは本家と同じ動きになる。
+- `installed()` を使うのは `schedule` と `check_now` だけ（`v3.0.0-beta.1` で確認）。更新を入れる `install_now` と `install_on_quit` は、確認でダウンロード済みの更新が無ければ何もしないので、確認が止まれば入ることもない。`support.rs` の診断は `install_folder()` を直接読むので変わらない。
+- テスト: 印の有無で `installed()` が変わることを確かめるテストは、`option_env!` がビルド時に決まるので書きにくい。CI で、印を付けてビルドしたアプリが確認しないことを、ログで確かめる（下の「確かめ方」）。
+
+### 2. CI（fork だけのワークフロー、`.github/workflows/fork-rust.yml`）
+
+- 起動: `fork/rust` への push、`fork/rust` 向けの PR。
+- `windows-latest` で:
+  1. `rustup` で stable を入れる。
+  2. `rust/` で `cargo test --release -p hub-core -p battery-hub`（本家の `rust-release.yml` と同じ範囲）。
+  3. `rust/app` で、環境変数 `BATTERY_HUB_FORK_NO_UPDATES=1` を付けて `npx --yes @tauri-apps/cli@2.13.0 build --ci --config '{"bundle":{"createUpdaterArtifacts":false}}'`（本家の `release.ps1` と同じ CLI の版。更新ファイルの署名は作らないので、署名鍵は要らない）。
+  4. できた NSIS のインストーラー（`rust/target/release/bundle/nsis/*-setup.exe`）を成果物として保存する。名前にコミットの短い SHA を入れ、どのビルドかわかるようにする。
+- 本家の `rust-release.yml`（`v3*` のタグで動く）は `fork/rust` にもあるが、fork では v3 のタグを打たないので、タスク 0 では何もしない。止めるのはタスク 3。
+
+### 3. 手元のテスト
+
+- WSL に rustup を入れ、`cargo test -p hub-core` を試す。通れば、手元でもロジックのテストができると `docs/fork.md` に書く。Linux で通らなければ（Windows の API や hidapi のため）、テストは CI だけにすると書く。
+
+### 4. `docs/fork.md`（fork の `main`、別の PR）
+
+全体計画の「ブランチと取り込み」の要点を書く:
+
+- `fork/rust` は何のためのブランチか、どこから切ったか。
+- 作業の流れ（`fork/rust` から feature ブランチ、`--base fork/rust` の PR、squash）。
+- 本家の Rust 版の取り込み（新しいベータ、v3 のタグ、Rust 版が入ったあとの本家の `main` は `fork/rust` へ。merge commit の PR）。
+- CI とインストーラーの落とし方（`gh run download`）。
+- 実機確認の注意（下の「確かめ方」の PC の所）。
+- 「fork だけの変更の一覧」に `fork/rust` の変更（`updater.rs` の `fork:`、`fork-rust.yml`）を足す。
+
+## 確かめ方
+
+- CI: タスク 0 の PR で `fork-rust.yml` が通り、成果物にインストーラーがある。
+- 更新が止まっていること（PC に入れる前に必ず確かめる）: CI の中か Windows で、印を付けたビルドの `installed()` が `false` になることを確かめる。やり方は実装のときに決める（例: `cargo test` に、印を付けたビルドだけで動くテストを置き、CI でそのテストを印付きで走らせる）。
+- PC（タスク 1 で行う。タスク 0 では入れなくてよい）: インストーラーを入れ、Electron の fork 版を閉じて起動する。設定画面の更新欄が「dev」の扱いになり、ログ（`%APPDATA%\battery-hub-rust` の下）に更新の確認が出ないことを見る。Rust 版は最初の起動で Electron 版の設定をコピーするので、「Windows の起動時に開く」もコピーされ、Rust 版も起動時に立ち上がる。確認が終わったらアンインストールする（本家のアンインストーラーが起動時の登録も消す）。
+
+## 実装する人に任せること
+
+- ワークフローのジョブの分け方（テストとビルドを 1 つにするか分けるか）、キャッシュ。
+- 成果物の名前の細部。
+- 「更新が止まっていること」をどう自動で確かめるか。
