@@ -33,6 +33,7 @@ pub mod unconfirmed;
 pub mod win;
 pub mod fork_taskbar; // fork: taskbar battery levels (fork Issue #34)
 pub mod fork_taskbar_runner; // fork: taskbar battery levels (fork Issue #34)
+#[cfg(test)] mod fork_diagnostics; // fork: tests for the fork's version compare (fork Issue #34)
 
 // Declared up front for the ports that need them (see Cargo.toml).
 #[cfg(windows)]

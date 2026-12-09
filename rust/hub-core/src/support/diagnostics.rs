@@ -138,7 +138,11 @@ fn hex4_num(n: f64) -> String {
 
 /// Whether `latest` is a higher version than `current` (both "1.2.3", maybe with a "v").
 pub fn is_newer(latest: &str, current: &str) -> bool {
-    let parts = |v: &str| -> Vec<f64> { v.strip_prefix('v').unwrap_or(v).split('.').map(number).collect() };
+    // fork: compare 3.0.1-fork.1 as 3.0.1 (fork Issue #34)
+    let parts = |v: &str| -> Vec<f64> {
+        let v = v.strip_prefix('v').unwrap_or(v);
+        v.split_once('-').map_or(v, |(base, _)| base).split('.').map(number).collect()
+    };
     let (a, b) = (parts(latest), parts(current));
     let at = |p: &[f64], i: usize| p.get(i).copied().filter(|x| !x.is_nan() && *x != 0.0).unwrap_or(0.0);
     for i in 0..3 {
