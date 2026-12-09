@@ -1,0 +1,75 @@
+name: Fork Rust
+
+# fork: the fork's Rust app (fork Issue #34, task 0; docs/fork.md on the fork's main).
+# Runs the Rust tests on Windows and builds a test installer as an Actions artifact, on every push
+# and on pull requests into fork/rust. This file is only on fork/rust and the branches cut from it,
+# so the fork's main (the Electron app) never runs it.
+#
+# BATTERY_HUB_FORK_NO_UPDATES (read at build time) makes the installed app never look for updates
+# (rust/app/src/updater.rs installed()), so a test build can't update itself into the upstream app.
+# The flagged installed() test runs in the same job, with the same flag and --release, as the build.
+
+on:
+  push:
+  pull_request:
+    branches: [fork/rust]
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal; rustup default stable
+
+      # The Tauri command line, as an npm package (as rust/scripts/release.ps1 runs it).
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Test
+        working-directory: rust
+        run: cargo test --release -p hub-core -p battery-hub
+
+      - name: Test the no-updates flag
+        working-directory: rust
+        env:
+          BATTERY_HUB_FORK_NO_UPDATES: '1'
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'flagged-test.txt'
+          cargo test --release -p battery-hub -- --exact fork_updates::tests::installed_follows_fork_flag 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # A filter that matches nothing passes too: insist on the one test.
+          if (-not (Select-String -Path $log -Pattern ' 1 passed' -Quiet)) { Write-Error 'the flagged test did not run'; exit 1 }
+
+      - name: Build the installer
+        working-directory: rust/app
+        env:
+          BATTERY_HUB_FORK_NO_UPDATES: '1'
+        run: |
+          # No updater artifacts: they need the signing key, and this build never updates.
+          $config = Join-Path $env:RUNNER_TEMP 'fork-build.conf.json'
+          '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -Path $config -Encoding utf8NoBOM
+          npx --yes '@tauri-apps/cli@2.13.0' build --ci --config $config
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Find the installer
+        id: installer
+        run: |
+          $setup = @(Get-ChildItem 'rust/target/release/bundle/nsis' -Filter '*-setup.exe' -File)
+          if ($setup.Count -ne 1) { Write-Error "expected one installer, found $($setup.Count)"; exit 1 }
+          "path=$($setup[0].FullName)" >> $env:GITHUB_OUTPUT
+          "name=battery-hub-rust-fork-$($env:GITHUB_SHA.Substring(0, 7))" >> $env:GITHUB_OUTPUT
+
+      - name: Upload the installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.installer.outputs.name }}
+          path: ${{ steps.installer.outputs.path }}
+          if-no-files-found: error
