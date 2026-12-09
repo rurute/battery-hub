@@ -6,6 +6,33 @@ All notable changes to this project are documented here. Versions follow
 
 ## [Unreleased]
 
+## [2.0.13] - 2026-12-08
+
+### Added
+- ASUS ROG Chakram (the first one) on its receiver and cable (0b05:18e5 / 18e3, issue #437): level and charging, read as G-Helper reads it. This mouse gives its level in quarters, so it shows 25, 50, 75 or 100 %. Not confirmed on hardware yet.
+- Rapoo MT760PRO on its NearLink receiver (24ae:186a, issue #413): Battery Hub listens for the level the mouse sends by itself, as Rapoo's own driver does, and writes nothing to it. Not confirmed on hardware yet.
+- Razer Nari Essential headset on its USB dongle (1532:051e, issue #412), read the way Razer Synapse reads the Nari, with the level Synapse shows. Not confirmed on hardware yet.
+- Glorious Model O 2 PRO and Model D 2 PRO, 1K and 4K/8K, on their receivers and cables (258a:2035 and siblings, issue #423): level and charging, asked the way Glorious CORE asks them (read out of CORE by other projects; the same read as the first Model O Wireless). Not confirmed on hardware yet.
+- AULA S75 Pro on its 2.4G dongle (05ac:024f, "2.4G Dongle", issue #81): level, asked the way AULA's own S75 Pro driver asks it (the same as the F108 Pro; read out of that driver by other projects, one of them on a real S75 Pro). No charging state. Not confirmed on hardware yet.
+- ASUS ROG Azoth and other ROG keyboards on the ROG OMNI receiver (0b05:1ace, issues #86, #424): level and charging, asked the way G-Helper asks them (report 2, next to the mouse on report 3). The receiver shows a mouse when one is on, else its keyboard. Not confirmed on hardware yet.
+- GameSir Super Nova on its receiver (3537:103e, issue #430): level and charging, asked the way GameSir's own client asks the Super Nova and NovaPro (read out of it by other projects). Not confirmed on hardware yet.
+
+### Changed
+- The G-Wolves VUK on its 8K Receiver-N (33e4:3917, issue #375) is confirmed: its owner reports it works.
+- The AJAZZ AF82 on its 2.4G dongle (05ac:024f, issue #81) is confirmed: its owner reports it works.
+- Logitech mice on a one-device LIGHTSPEED receiver (046d:c539, issue #243) joining their cable and receiver into one card is confirmed: the G903's owner reports one card, and charging shows on it.
+- The issue bot no longer reopens an issue its reporter closed with "Close with comment" (issue #375): the comment comes a moment before the closing, and it was taken for a new reply.
+- The issue bot hides a comment that tells people to download and run a program (issue #418: a fake "Bluetooth cache fix" that installed a trojan), and warns readers under it. It also catches such a command when the web address is hidden inside it (issue #438).
+- The Razer Mouse Dock Pro (1532:00a4, issue #336) is confirmed: its owner reports it works (level and charging of a Basilisk V3 Pro on the dock). The card still says "Unknown device" for the docked mouse.
+
+### Fixed
+- The GameSir Nova Lite on its receiver (3537:1040, issues #428, #438) showed "controller is not answering". Its id came from other projects, isn't in GameSir's own app, and two owners' controllers don't answer that read, so Battery Hub no longer claims it.
+- Redragon M602-KS on its receiver (258a:002f, issue #271) said "could not get feature report": the receiver only answers when it is asked at its own report size (8 bytes), as the scan showed. Battery Hub now asks again at that size when the bigger request is refused. The Delux M800 (248a:5b2e / 5b2f, issue #428) showed the same message and gets the same second try. Not confirmed on hardware yet.
+- The Ardor Gaming Renegade mouse on its 2.4G receiver (25a7:fa4a, issue #406) showed a tenth of its level (7 % for 70 %): its receiver counts in tens, as Ardor's own utility shows. Not confirmed on hardware yet.
+- The Wobkey Rainy75 on its 2.4 GHz dongle (320f:5088, issues #65, #407) now gets read: its dongle only answers in short windows (about 0.2 s, every 1.2 s, with a pause of almost 3 s every few windows), so one question per read nearly always missed. A keyboard read now asks up to 12 times in a quick burst, and once more after the pause, and stops at the first answer. Not confirmed on hardware yet.
+- A tray icon you set to show on the taskbar stays there when you switch the tray between one icon per device and a single list icon, when a device disconnects, and when you turn the tray off and on. Each tray icon now has a fixed identity that Windows remembers, and the list view uses the first per-device icon, so a pin carries over between the views. Per-device icons get the cards in the order they really sit on the taskbar, and the tray shows at once when it is turned on and stays hidden while it is off. After this update Windows sees the icons as new, so pin the one you want once more.
+- AJAZZ AJ179 V2 receiver (249a:5c2f, issues #405, #112): on some Windows PCs the mouse showed "not answering". The battery request now goes out the way Windows expects for this receiver, with the old way kept as a second try. The same receiver also serves other brands' mice, such as the VALKYRIE VK M3. Not confirmed on hardware yet.
+
 ## [2.0.12] - 2026-12-05
 
 ### Added
@@ -611,7 +638,8 @@ First stable release, consolidating the 1.0.x and 1.1.x series.
 Initial public release: live battery monitoring for wireless HID devices, per-device tray
 icons, low-battery notifications, history sparklines and the guided calibration wizard.
 
-[Unreleased]: https://github.com/battery-hub/battery-hub/compare/v2.0.12...HEAD
+[Unreleased]: https://github.com/battery-hub/battery-hub/compare/v2.0.13...HEAD
+[2.0.13]: https://github.com/battery-hub/battery-hub/compare/v2.0.12...v2.0.13
 [2.0.12]: https://github.com/battery-hub/battery-hub/compare/v2.0.11...v2.0.12
 [2.0.11]: https://github.com/battery-hub/battery-hub/compare/v2.0.10...v2.0.11
 [2.0.10]: https://github.com/battery-hub/battery-hub/compare/v2.0.9...v2.0.10
