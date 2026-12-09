@@ -75,3 +75,14 @@ git push -u origin feat/rust-task2
 ```
 
 Expected: `fork-rust.yml` が通る（`gh run watch`）。
+
+## レビューの記録
+
+Codex（`codex exec`、read-only、MCP サーバなし、起動ログの確認は 2 回とも clean）による独立レビュー。要求源は承認済みの設計（`f87b788`）。採用ゲート（対象 HEAD と作業ツリーの確認、A〜D）は 2 回とも満たした。
+
+- 1 回目: run `20261209-162043-plan`、対象 `85c213b`、比較元なし（新規）、CHANGES_REQUESTED。D 2 件（中身ではなく plan の書き方の食い違い）。
+  - F1: `lib.rs` に足す行が、全体の決まりでは 1 行、手順では 2 行だった。→ 1 行にそろえた。
+  - F2: コミットの手順に `Co-Authored-By` の行が無かった。→ 足した。
+- 2 回目: run `20261209-162221-plan`、対象 `07c9aba`、比較元 `85c213b`、APPROVE。F1、F2 とも解消。
+- S と H: なし。
+- 残る限界: レビュアはテストを走らせていない。APPROVE は設計との整合の判定であり、HUMAN の承認ではない。
