@@ -199,6 +199,12 @@ pub fn exe_log_line(raw: &str) -> Option<(&'static str, String)> {
 /// Where the exe and its icons sit in the app's resource folder: the repository's layout, because
 /// the exe only takes icons from `<its folder>/../../assets/taskbar`.
 pub fn exe_paths(resource_dir: &Path) -> (PathBuf, PathBuf) {
+    // Tauri gives `\\?\C:\...` on Windows; the exe refuses that as a device path, so pass `C:\...`.
+    let plain = resource_dir.to_string_lossy();
+    let resource_dir = match plain.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => resource_dir.to_path_buf(),
+    };
     (
         resource_dir.join("src").join("main").join("taskbar-battery.exe"),
         resource_dir.join("assets").join("taskbar"),
@@ -573,6 +579,19 @@ mod tests {
         assert_eq!(assets, Path::new("/r/assets/taskbar"));
         let exe_dir = exe.parent().unwrap();
         assert_eq!(exe_dir.parent().unwrap().parent().unwrap().join("assets").join("taskbar"), assets);
+    }
+
+    #[test]
+    fn exe_paths_drop_the_extended_length_prefix() {
+        // Tauri's resource_dir() on Windows is `\\?\C:\...`; the exe refuses that as a device path.
+        let (exe, assets) = exe_paths(Path::new(r"\\?\C:\Users\x\Battery Hub"));
+        for p in [&exe, &assets] {
+            let s = p.to_string_lossy();
+            assert!(s.starts_with(r"C:\Users\x\Battery Hub"), "{s}");
+        }
+        // a network share keeps its prefix (the exe refuses those anyway)
+        let (_, share) = exe_paths(Path::new(r"\\?\UNC\server\app"));
+        assert!(share.to_string_lossy().starts_with(r"\\?\UNC\"));
     }
 
     #[test]
