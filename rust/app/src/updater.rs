@@ -44,6 +44,10 @@ pub struct Updates {
 
 /// An installed copy: the installer wrote package-manifest.json beside the .exe.
 pub fn installed() -> bool {
+    // fork: a fork test build never looks for updates (fork Issue #34, task 0)
+    if option_env!("BATTERY_HUB_FORK_NO_UPDATES").is_some() {
+        return false;
+    }
     crate::support::install_folder().1
 }
 

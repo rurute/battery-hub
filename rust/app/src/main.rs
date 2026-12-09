@@ -15,6 +15,7 @@ mod theme;
 mod toast;
 mod tray;
 mod updater;
+mod fork_updates; // fork: fork Issue #34
 mod winreg;
 
 use std::path::PathBuf;
