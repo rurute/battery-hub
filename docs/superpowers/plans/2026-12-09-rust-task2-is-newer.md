@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - ブランチ `feat/rust-task2`（`fork/rust` から）。PR は `--base fork/rust`。
-- 本家のファイルの変更は `// fork:` の目印付きの行だけ: `diagnostics.rs` の `is_newer` の中、`lib.rs` に 1 行。
+- 本家のファイルの変更は `// fork:` の目印付きの行だけ: `diagnostics.rs` の `is_newer` の中、`lib.rs` に 1 行（`#[cfg(test)] mod fork_diagnostics; // fork: …` を 1 行で書く）。
 - コミットの末尾は `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>` だけ。
 - テストは WSL で走らせる: タスク 1 の plan の「ローカルの hub-core テスト」の手順（作業用フォルダの libudev と `pkg-config` の代わり。消えていたら作り直す）。以下「`hubtest <filter>`」（`/tmp/claude-1000/s/416753929381/scratchpad/hubtest.sh <filter>`）。
 
@@ -29,7 +29,7 @@
 
 **Files:**
 - Create: `rust/hub-core/src/fork_diagnostics.rs`（テストだけ）
-- Modify: `rust/hub-core/src/lib.rs`（`pub mod fork_taskbar_runner; …` の次に `#[cfg(test)]` と `mod fork_diagnostics; // fork: tests for the fork's version compare (fork Issue #34)` の 2 行）
+- Modify: `rust/hub-core/src/lib.rs`（`pub mod fork_taskbar_runner; …` の次に 1 行: `#[cfg(test)] mod fork_diagnostics; // fork: tests for the fork's version compare (fork Issue #34)`）
 - Modify: `rust/hub-core/src/support/diagnostics.rs`（`is_newer` の `parts`）
 
 **Interfaces:**
@@ -70,7 +70,7 @@ Run: `hubtest fork_diagnostics::` → 1 passed。`hubtest versions_compare_as_nu
 
 ```bash
 git add rust/hub-core/src/fork_diagnostics.rs rust/hub-core/src/lib.rs rust/hub-core/src/support/diagnostics.rs
-git commit -m "タスク 2: 診断の版数比較で -fork.N を外す (#34)"
+git commit -m "タスク 2: 診断の版数比較で -fork.N を外す (#34)" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 git push -u origin feat/rust-task2
 ```
 
