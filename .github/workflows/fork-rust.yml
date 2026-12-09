@@ -31,6 +31,14 @@ jobs:
       - name: Rust
         run: rustup toolchain install stable --profile minimal; rustup default stable
 
+      # Keeps the compiled dependencies (rust/target) between runs; the app's own crates are
+      # rebuilt every time. A feature branch's first push starts cold, its pull-request run reuses
+      # the fork/rust cache (GitHub shares a cache with the branch, the PR's base and main).
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
       # The Tauri command line, as an npm package (as rust/scripts/release.ps1 runs it).
       - name: Setup Node
         uses: actions/setup-node@v4
