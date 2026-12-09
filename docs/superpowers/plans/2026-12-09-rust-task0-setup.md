@@ -106,7 +106,7 @@ mod tests {
 - 1 つのジョブ `test-and-build`、`runs-on: windows-latest`、`defaults.run.shell: pwsh`。
 - 手順: checkout → `rustup toolchain install stable --profile minimal; rustup default stable` → `actions/setup-node@v4`（`node-version: 22`）→
   1. `cargo test --release -p hub-core -p battery-hub`（`working-directory: rust`、印なし）
-  2. 印ありのテスト: `env: BATTERY_HUB_FORK_NO_UPDATES: '1'` で `cargo test --release -p battery-hub -- --exact fork_updates::tests::installed_follows_fork_flag` を走らせ、出力に `1 passed` が無ければ `exit 1`（0 件で通るのを防ぐ）。
+  2. 印ありのテスト: `working-directory: rust`、`env: BATTERY_HUB_FORK_NO_UPDATES: '1'` で `cargo test --release -p battery-hub -- --exact fork_updates::tests::installed_follows_fork_flag` を走らせ、出力に `1 passed` が無ければ `exit 1`（0 件で通るのを防ぐ）。
   3. 印ありのビルド: `env: BATTERY_HUB_FORK_NO_UPDATES: '1'`、`working-directory: rust/app` で `npx --yes @tauri-apps/cli@2.13.0 build --ci --config '{\"bundle\":{\"createUpdaterArtifacts\":false}}'`（pwsh での JSON の引用は、実際に通る書き方を確かめる）。
   4. `rust/target/release/bundle/nsis/*-setup.exe` がちょうど 1 個であることを確かめ、`actions/upload-artifact@v4` で `battery-hub-rust-fork-<github.sha の先頭 7 文字>` として保存する。
 - ファイルの先頭に、何のためのワークフローか（fork Issue #34 タスク 0、印の意味、fork の `main` には無いので動かない）を数行のコメントで書く。
