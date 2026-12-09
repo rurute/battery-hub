@@ -57,6 +57,12 @@ const MC_HEADSET_BATTERY = {
   },
 };
 
+// AJ179 V2 receiver 249A:5C2F reply: 10 .. byte 12 bit 0 = charging, byte 13 = percent.
+function aj179Battery(f) {
+  return f.length < 15 || f[0] !== 0x10 || f[13] < 1 || f[13] > 100 ? null
+    : { capacity: f[13], charging: (f[12] & 1) === 1 };
+}
+
 // AJAZZ's newer web driver (ajazz.mkbms.cn, which AJAZZ's site links for the AF82): GET device info
 // 55 AA 80 as an output report with the collection's own report id, answered 55 <AA on USB, else
 // 2.4G> 80 20 <flags> <percent> <mode> ..: flags bit 7 plugged in, with bit 6 full (shown as 100),
@@ -456,6 +462,8 @@ function deluxRequest() {
 // the interface's collection. Some take a 64-byte report (+ in G-Helper). [wireless, cable, name, iface, 64-byte cable]
 const ASUS_MICE = [
   [0x1a1a, 0x1a18, 'ROG Chakram X', 0],
+  // The first ROG Chakram (G-Helper Chakram.cs, #437): receiver 18e5, cable 18e3; level in quarters.
+  [0x18e5, 0x18e3, 'ROG Chakram', 0, false, true],
   [0x197f, 0x197d, 'ROG Gladius III Wireless', 0],
   [null, 0x1a70, 'ROG Gladius III AimPoint', 0],
   [0x1b0c, 0x1b0a, 'ROG Gladius III AimPoint EVA-02', 0],
@@ -477,13 +485,14 @@ const ASUS_MICE = [
 ];
 function asusMice() {
   const entries = [];
-  for (const [wireless, cable, name, iface, short] of ASUS_MICE) {
+  for (const [wireless, cable, name, iface, short, quarters] of ASUS_MICE) {
     const channel = [{ usagePage: 0xff01, interface: iface }, { interface: iface }];
-    if (wireless) entries.push({ name: `ASUS ${name}`, kind: 'mouse', vendorId: 0x0b05, productIds: [wireless], channel, steps: [{ request: pad([0x00, 0x12, 0x07], 65), parse: asusMouse }] });
+    const parse = quarters ? asusMouseQuarters : asusMouse;
+    if (wireless) entries.push({ name: `ASUS ${name}`, kind: 'mouse', vendorId: 0x0b05, productIds: [wireless], channel, steps: [{ request: pad([0x00, 0x12, 0x07], 65), parse }] });
     // On their cable, the mice without a receiver of their own here belong with the ROG OMNI receiver,
     // the Harpe II Ace with its SPEEDNOVA receiver (cable.js pairs them by family).
     const family = wireless || name === 'ROG Gladius III AimPoint' ? undefined : name === 'ROG Harpe II Ace' ? 'ASUS ROG Harpe II Ace' : 'ASUS ROG OMNI receiver';
-    if (cable) entries.push({ name: `ASUS ${name} (cable)`, family, kind: 'mouse', wired: true, vendorId: 0x0b05, productIds: [cable], channel, steps: [{ request: pad([0x00, 0x12, 0x07], short ? 64 : 65), parse: asusMouse }] });
+    if (cable) entries.push({ name: `ASUS ${name} (cable)`, family, kind: 'mouse', wired: true, vendorId: 0x0b05, productIds: [cable], channel, steps: [{ request: pad([0x00, 0x12, 0x07], short ? 64 : 65), parse }] });
   }
   // The Harpe II Ace's SPEEDNOVA 8K receiver takes it as report 3, like the OMNI receiver (HaloBattery:
   // 03 12 07 00 00 35 02 14 fd 0e = 53 %).
@@ -932,15 +941,10 @@ const DEVICES = [
   },
   {
     // ASUS ROG mice (see asusMouse): the Gladius III AimPoint (issue #118) takes 12 07 unnumbered,
-    // the ROG OMNI receiver (issue #86) as report 3.
+    // the ROG OMNI receiver (issues #86, #424) has its own driver, rog-omni.js.
     name: 'ASUS ROG Gladius III AimPoint', kind: 'mouse', vendorId: 0x0b05, productIds: [0x1a72],
     channel: { usagePage: 0xff01 },
     steps: [{ request: pad([0x00, 0x12, 0x07], 65), parse: asusMouse }],
-  },
-  {
-    name: 'ASUS ROG OMNI receiver', kind: 'mouse', vendorId: 0x0b05, productIds: [0x1ace],
-    channel: { usagePage: 0xff01 },
-    steps: [{ request: pad([0x03, 0x12, 0x07], 64), parse: asusMouse }],
   },
   {
     // MSI VERSA 300 Elite Wireless (issue #154): the battery query MSI's GM31 answers (0F 20) on
@@ -990,6 +994,21 @@ const DEVICES = [
     // reading, above 100 counts as 100). No charging state, and no reading on the cable. HaloBattery
     // (aula_f108.py) got 00 20 01 00 21 back when the keyboard showed 33 %.
     name: 'AULA F108 Pro (dongle)', kind: 'keyboard', vendorId: 0x05ac, productIds: [0x024f], product: /F108\s*Pro/i,
+    channel: { usagePage: 0xff60, usage: 0x61 },
+    steps: [{
+      request: [0,32,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,33],
+      parse: (f) => (f.length >= 4 && f[0] === 0x20 && f[1] === 0x01 && f[2] === 0x00 && f[3] >= 1 ? { capacity: Math.min(f[3], 100) } : null),
+    }],
+  },
+  {
+    // AULA S75 Pro on its 2.4G dongle (05ac:024f, product "2.4G Dongle"; issue #81): AULA's S75Pro driver
+    // (DeviceDriver.exe Beta 1.0.0.2, config 05AC:024F MI_03, battery cmd 0x20; decompiled by open-aula,
+    // not read here) sends the same 20 01 as the F108 Pro; aula-s75-macos tested it on a real S75 Pro,
+    // AulaToolkit and aula-s75-pro-linux agree: reply 20 01 00 <percent>, no charging flag. The owner's
+    // scan: its FF60 collection answered the zero ping with zeros; 0f 01 fe 0e on FF59 is a fixed answer
+    // (same on a HATOR Rockfall 3 at 50 %), not battery. Matched on the exact name: Keychron and MCHOSE
+    // also use 05ac:024f. Not confirmed on hardware yet.
+    name: 'AULA S75 Pro (dongle)', kind: 'keyboard', vendorId: 0x05ac, productIds: [0x024f], product: /^2\.4G Dongle$/i,
     channel: { usagePage: 0xff60, usage: 0x61 },
     steps: [{
       request: [0,32,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,33],
@@ -1160,13 +1179,14 @@ const DEVICES = [
     //   10 00 01 0B 4E 36 32 34 84 01 11 01 00 5F 01 00 .. 00 E1
     // byte 13 = percent (seen 13 to 100), byte 12 bit 0 = charging. With the mouse off the receiver can
     // still answer from its cached frame. AJAZZ's own driver only writes settings and never reads it.
+    // The output report has no report id, so on Windows the request goes out as report 0 + 32 bytes
+    // (issues #405, #112: a VALKYRIE VK M3, model "M220" in bytes 4-7, answered only that way, 67 %
+    // six times in a row); the first byte as report 0x10 got no answer there. That old framing stays as
+    // the fallback.
     name: 'AJAZZ AJ179 V2', kind: 'mouse', vendorId: 0x249a, productIds: [0x5c2f],
     channel: { interface: 2 },
-    steps: [{
-      request: pad([0x10], 32),
-      parse: (f) => (f.length < 15 || f[0] !== 0x10 || f[13] < 1 || f[13] > 100 ? null
-        : { capacity: f[13], charging: (f[12] & 1) === 1 }),
-    }],
+    steps: [{ request: pad([0x00, 0x10], 33), parse: aj179Battery }],
+    fallbackSteps: [{ request: pad([0x10], 32), parse: aj179Battery }],
   },
   {
     // Keychron Nape Pro trackball (ZMK) on the Link-KM receiver 3434:d026 or its own cable 0440, from
@@ -1187,13 +1207,30 @@ const DEVICES = [
     // Connect 1.17.7, model T4N2, sapjoyuniapis.dll SAPJoyUniDevice_GetDeviceInfo; read 2026-12-01): 01 01 on
     // the 0xFF7A collection (64-byte reports, no report id); the first answer that isn't an F4 frame (the
     // controller's state) is the device info: bytes 0-5 the receiver's address, byte 18 the level, FF while
-    // charging (no level then). 1040 (from other projects, said to be the Nova Lite 2's) isn't in GameSir's
-    // app. Issue #284.
-    name: 'GameSir Nova 2 Lite', kind: 'controller', vendorId: 0x3537, productIds: [0x1098, 0x100f, 0x1040],
+    // charging (no level then). Issue #284. 1040 ("XBOX 360 For Windows", the GameSir Nova Lite) was taken
+    // from other projects, isn't in GameSir's app, and didn't answer this on two owners' Nova Lite (issues
+    // #428, #438), so it is left out.
+    name: 'GameSir Nova 2 Lite', kind: 'controller', vendorId: 0x3537, productIds: [0x1098, 0x100f],
     channel: { usagePage: 0xff7a },
     steps: [{
       request: [0x00, 0x01, 0x01],
       parse: (f) => (f.length < 19 || f[0] === 0xf4 ? null : f[18] === 0xff ? { charging: true } : f[18] >= 1 && f[18] <= 100 ? { capacity: f[18], charging: false } : null),
+    }],
+  },
+  {
+    // GameSir Super Nova on its receiver 3537:103E ("Controller (GameSir-Dongle)", issue #430). Its vendor
+    // collection 0xFFA0/0x0001 takes output report 07 (32 bytes) and answers on input report 06 (64 bytes):
+    //   request 07 03 0A 01      reply 06 <len> 0A 01 .. byte 13 = percent, FF = charging (no level then)
+    // From Wireless-Device-Battery-Monitor gamesir_sapjoy.rs (taken from GameSir's own client, confirmed on a
+    // NovaPro there) and myfinder-device-battery gamesir.py (same bytes, 103E named "GameSir Super Nova").
+    // GameSir Connect itself was only read for the Nova 2 Lite (T4N2). The report 06 frames that come by
+    // themselves (the controller's state, as in the owner's scan) don't echo 0A 01 and are not taken.
+    name: 'GameSir Super Nova', kind: 'controller', vendorId: 0x3537, productIds: [0x103e],
+    channel: { usagePage: 0xffa0, usage: 0x01 },
+    steps: [{
+      request: pad([0x07, 0x03, 0x0a, 0x01], 32),
+      parse: (f) => (f.length < 15 || f[0] !== 0x06 || f[2] !== 0x0a || f[3] !== 0x01 ? null
+        : f[13] === 0xff ? { charging: true } : f[13] >= 1 ? { capacity: Math.min(f[13], 100), charging: false } : null),
     }],
   },
   {
@@ -1441,6 +1478,24 @@ const DEVICES = [
       if (mv === 0) return OFFLINE;
       if (f[11] === 0x06) return { capacity: 100, charging: false, voltageMv: mv };
       return { capacity: fromVoltage(mv, LI_ION), charging: f[11] === 0x09, voltageMv: mv };
+    }, { wait: 100 })],
+  },
+  {
+    // Razer Nari Essential dongle 1532:051e (issue #412; headset 051f). Synapse's device bundles register
+    // 051A, 051C and 051E as the same AudioAvneraDevice (A1mAssist/OpenSynapse, RazerAvnera65Protocol.cs,
+    // from Synapse 4's module): the Nari's request, reply FF 0F 05 FE 12 04 1F 08 05. Synapse shows byte 14
+    // (in steps 100/80/50/30/10; TaskbarVitals and ferloom razer_nari.rs read it too), not the millivolts,
+    // so that is the level here; millivolts are the fallback. Owner's scan has the Nari's collections.
+    // Not confirmed on hardware.
+    name: 'Razer Nari Essential', kind: 'headset', vendorId: 0x1532, productIds: [0x051e],
+    channel: { usagePage: 0xff00, usage: 0x01 },
+    steps: [avneraStep([0xff, 0x0a, 0x00, 0xfd, 0x04, 0x12, 0xf1, 0x02, 0x05], (f) => {
+      if (f.length < 15 || f[0] !== 0xff || f[1] !== 0x0f || f[3] !== 0xfe) return null;
+      const mv = (f[12] << 8) | f[13];
+      if (mv === 0) return OFFLINE;
+      if (f[11] === 0x06) return { capacity: 100, charging: false, voltageMv: mv };
+      const capacity = f[14] >= 1 && f[14] <= 100 ? f[14] : fromVoltage(mv, LI_ION);
+      return { capacity, charging: f[11] === 0x09, voltageMv: mv };
     }, { wait: 100 })],
   },
   {
