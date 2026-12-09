@@ -16,6 +16,7 @@ mod toast;
 mod tray;
 mod updater;
 mod fork_updates; // fork: fork Issue #34
+mod fork_taskbar; // fork: fork Issue #34
 mod winreg;
 
 use std::path::PathBuf;
@@ -915,6 +916,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // relay has an address).
     support::schedule_reply_checks(&handle);
     updater::schedule(&handle);
+    fork_taskbar::start(&handle); // fork: taskbar battery levels (fork Issue #34)
     // Beside the Electron app (the beta), offer to close it: two apps polling the same devices
     // can make them stop answering.
     let me = identity::get();

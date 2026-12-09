@@ -52,16 +52,39 @@ jobs:
           # A filter that matches nothing passes too: insist on the one test.
           if (-not (Select-String -Path $log -Pattern ' 1 passed' -Quiet)) { Write-Error 'the flagged test did not run'; exit 1 }
 
+      # fork: taskbar battery levels (fork Issue #34). The exe is built from src/main/batteries/taskbar
+      # and checked the way the Electron fork's build.yml does, then bundled below.
+      - name: Build taskbar-battery.exe
+        run: node scripts/build-taskbar-battery.js
+
+      - name: Self-test taskbar-battery.exe
+        env:
+          CI: 'true'
+        run: node --test test/taskbar-exe.test.js
+
       - name: Build the installer
         working-directory: rust/app
         env:
           BATTERY_HUB_FORK_NO_UPDATES: '1'
         run: |
           # No updater artifacts: they need the signing key, and this build never updates.
+          # fork: the taskbar exe and its icons go in with the repository's layout: the exe only takes
+          # icons from <its folder>/../../assets/taskbar.
           $config = Join-Path $env:RUNNER_TEMP 'fork-build.conf.json'
-          '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -Path $config -Encoding utf8NoBOM
+          '{"bundle":{"createUpdaterArtifacts":false,"resources":{"../../src/main/taskbar-battery.exe":"src/main/taskbar-battery.exe","../../assets/taskbar/":"assets/taskbar/"}}}' | Set-Content -Path $config -Encoding utf8NoBOM
           npx --yes '@tauri-apps/cli@2.13.0' build --ci --config $config
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check the taskbar files in the build
+        run: |
+          $exe = 'rust/target/release/src/main/taskbar-battery.exe'
+          $icons = 'rust/target/release/assets/taskbar'
+          if (-not (Test-Path $exe -PathType Leaf)) { Write-Error "no $exe"; exit 1 }
+          $count = @(Get-ChildItem $icons -Filter '*.png' -File).Count
+          if ($count -ne 80) { Write-Error "expected 80 icons in $icons, found $count"; exit 1 }
+          $fromExe = (Resolve-Path (Join-Path (Split-Path $exe) '..\..\assets\taskbar')).Path
+          if ($fromExe -ne (Resolve-Path $icons).Path) { Write-Error "the exe would look for icons in $fromExe"; exit 1 }
+          "taskbar files OK: $exe, $count icons"
 
       - name: Find the installer
         id: installer
