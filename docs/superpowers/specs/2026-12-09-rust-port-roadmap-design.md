@@ -41,6 +41,7 @@ fork が Rust 版に移っても、fork だけの機能（とくにタスクバ�
 - `fork/rust` を作って push する。
 - fork だけの CI を足す: `windows-latest` で `rust/` の `cargo test` を回すワークフローを、`fork/rust` への push と PR で動かす。本家の CI は `npm test` だけで、Rust のテストを回していない。
 - 実機確認用のビルドを足す: `fork/rust` の任意のブランチから、手で起動して Windows 用のインストーラー（ベータの名前のまま、Electron 版と並べて入る形）を Actions の成果物として作るワークフロー（今の `build.yml` の Rust 版）。リリースは作らない。本家の `rust-release.yml` は `v3*` のタグでしか動かず、Release の下書きを作るので、これには使わない。署名鍵が無いと更新のファイルに署名できないので、ここでは更新の署名を作らない形にする（詳しくはタスク 0 で決める）。
+- このビルドは本家の更新を受け取らないようにする。`v3.0.0-beta.1` のままだと、インストールしたものは本家のリリース（ベータと 3.0.0）を確認し、本家の鍵で署名された更新を入れてしまう（`rust/app/src/updater.rs`、`rust/app/installer/hooks.nsh` の manifest、`tauri.conf.json` の確認先と公開鍵）。本家の 3.0.0 のインストーラーは Electron 版を消すので、PC の fork 版まで本家版に置き換わる。止め方はタスク 0 の spec で決める。止まっていることを確かめるまで、PC には入れない。fork の Releases から更新する仕組みはタスク 3 で作る。
 - 手元: WSL に rustup を入れ、`cargo test -p hub-core` が通るかを見る。通らなければ、Rust のテストは CI（Windows）だけにする。
 - `docs/fork.md` に `fork/rust` の運用（上の「ブランチと取り込み」）を書く。
 
@@ -51,7 +52,7 @@ fork が Rust 版に移っても、fork だけの機能（とくにタスクバ�
 - つなぎ方の第一案: fork 側で store を 1 秒ごとに読み、送る 1 行が変わったときだけ exe に送る。`main.rs` へのつなぎは起動の 1 行にする（Rust 版の store には Electron 版のような包める書き込み関数の入口がないため）。最終的な決め方はタスク 1 の spec で決める。
 - exe のビルドと Tauri のインストーラーへの同梱。
 - 設定画面のスイッチ（`taskbarBattery`）と訳（`src/renderer/index.html` の `fork:` の所、`i18n-fork.js`、`i18n-strings.js` のつなぎ）を fork の `main` から `fork/rust` に持ってくる。`v3.0.0-beta.1` にはこれらが無い。Tauri は画面に `src/renderer` を使い、Rust の store は知らない設定キーを残すので、持ってくれば動くはず。タスク 1 で確かめる。
-- 実機確認: タスク 0 のビルドで作ったインストーラーを PC に入れ、Electron の fork 版を閉じた状態で動かす（2 つのアプリが同じデバイスを読むと止まることがあるため）。
+- 実機確認: タスク 0 のビルド（本家の更新を受け取らないもの）で作ったインストーラーを PC に入れ、Electron の fork 版を閉じた状態で動かす（2 つのアプリが同じデバイスを読むと止まることがあるため）。
 
 ### タスク 2: 診断の版数比較
 
