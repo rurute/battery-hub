@@ -38,7 +38,7 @@ Electron 版は store の書き込み関数を包み、書き込みのたびに 
 
 ### ロジックの置き場所（Claude の判断）
 
-- **表示のロジック（どれを出すか、並び順、1 行の形）は `hub-core`、exe の管理は `rust/app`**（採用）。ロジックが使う部品（`Card`、`estimate::urgency_compare`、`icons::device_icon_name`）は `hub-core` にあり、ロジックは Tauri に頼らずテストできる。
+- **表示のロジック（どれを出すか、並び順、1 行の形）は `hub-core`、exe の管理は `rust/app`**（採用）。ロジックが使う部品（`Card`、`estimate::urgency_compare`、`icons::icon_for`）は `hub-core` にあり、ロジックは Tauri に頼らずテストできる。
 
 ## 設計
 
@@ -110,7 +110,7 @@ fork の `main` の次の変更を `fork/rust` に持ってくる。中身は同
   - アイコン名と充電中の印
   - 1 行の形
   
-  「アイコン名が画面と同じ」のテストは、Electron 版では `icons.js` を読んでいた。Rust 版では `device_icon_name` を使うので、Electron 版のテストと同じ入力で同じ名前になることを確かめる形にする。
+  「アイコン名が画面と同じ」のテストは、Electron 版では `icons.js` を読んでいた。Rust 版では、設計 1 の fork の写し（`deviceIconName` の写し）を使い、Electron 版のテストと同じ 4 つの入力で同じ名前になることを確かめる。加えて、本家の `device_icon_name` と違いが出る入力（`customIcon: "flash"` の G502 → `flash`、`deviceType` が `ICON_PATHS` にあって 9 個に無い名前のとき、その名前）でも Electron 版と同じ名前になること、写した `ICON_PATHS` の名前の一覧と `SAVED_EMOJI` が `src/renderer/icons.js` と一致することを確かめる。
   
   残量を収めるテストは、Rust の `capacity: u8` で作れる入力（`101` → `100`、ほかに `0` と `100`）は同じ期待値で移す。`u8` で作れない入力（`-1` → `0`、`49.6` → `50`）は移さない。
 - exe の管理: `test/taskbar.test.js` のうち、Rust 版にも当てはまるものを移す。
