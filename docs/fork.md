@@ -11,6 +11,7 @@
 | 本家に出す変更 | `upstream/main` | 本家に PR し、fork の `main` にも入れる | 本家に入ったあと、取り込みで衝突したら本家の版を採る |
 | fork だけの変更 | fork の `main` | fork（`gh pr create -R rurute/battery-hub`） | 新しいファイルに置く。本家のファイルへの変更は数行のつなぎだけにし、`// fork:`（言語に合わせたコメント）の目印を付ける |
 | 本家の取り込み | fork の `main` | fork | `chore/merge-upstream-X.Y.Z`。下の手順 |
+| fork の Rust 版 | `fork/rust` | fork の `fork/rust`（`--base fork/rust`、squash） | 本家の Rust 版に合わせる fork の変更。下の「`fork/rust`（本家の Rust 版）」と全体計画 `docs/superpowers/specs/2026-12-09-rust-port-roadmap-design.md` |
 
 `gh pr create` は何も付けないと本家を向くので、fork への PR には必ず `-R rurute/battery-hub` を付ける。
 
@@ -42,6 +43,7 @@
 | `src/main/diagnostics.js` の `isNewer`（`// fork:`） | 診断の版数比較で `-fork.N` を無視する（`2.0.7-fork.1` を本家 `2.0.7` と同じとみなす） | `npm test`。fork 版の診断で Version が通る |
 | タスクバーの残量表示（fork Issue #16）: `src/main/taskbar.js` `src/main/taskbar-model.js` `src/main/batteries/taskbar/` `scripts/build-taskbar-battery.js` `scripts/make-taskbar-icons.js` `assets/taskbar/` `src/renderer/i18n-fork.js`（テスト `test/taskbar.test.js` `test/taskbar-model.test.js` `test/taskbar-icons.test.js` `test/taskbar-wiring.test.js` `test/taskbar-exe.test.js`）。本家のファイルへのつなぎ（`fork:`）は `src/main/main.js` 2 行、`scripts/build-batteries.js` 1 行、`src/renderer/index.html` 2 か所、`src/renderer/i18n-strings.js` 1 行、`.gitignore` 1 か所（`# fork:` の行と exe の行） | 設定で ON にすると、Windows 11 のタスクバーのトレイのすぐ左に、接続中のデバイスごとに絵と残量を並べて出す（既定は OFF） | `npm test`。Windows では `src\main\taskbar-battery.exe --self-test --assets assets\taskbar`（CI の `build.yml` と `fork-release.yml` でも走る） |
 | `docs/superpowers/` の spec と plan、この `docs/fork.md` | 設計と運用の記録 | — |
+| `fork/rust` だけ: `rust/app/src/updater.rs` の `installed()`（`// fork:`）、`rust/app/src/fork_updates.rs`、`rust/app/src/main.rs` の `mod fork_updates;`（`// fork:`）、`.github/workflows/fork-rust.yml` | Rust のテストを Windows で回し、本家の更新を確認しないテスト用インストーラーを作る（下の「`fork/rust`（本家の Rust 版）」） | `fork/rust` の CI（`fork-rust.yml`） |
 
 ### タスクバーの残量表示を本家に出すときの宿題
 
@@ -60,6 +62,19 @@ fork のリポジトリの設定で止めている。設定なので、本家を
 - `release.yml`: 本家のリリース。トリガーの `v*` が fork のタグにも当たり、本家の Releases に出そうとするので止めている（`gh workflow disable release.yml -R rurute/battery-hub`）。
 
 本家の取り込みでワークフローが増えたら、fork で動いてよいかを見て、だめなら止める。取り込みのあと、`gh workflow list -R rurute/battery-hub --all` で、止めたものが `disabled_manually` のままかも確かめる。
+
+## `fork/rust`（本家の Rust 版）
+
+本家は Electron 版を Rust（Tauri）版に置き換える（3.0.0 で切り替え）。fork の機能を Rust 版でも使えるようにする作業は `fork/rust` で行う。全体計画は `docs/superpowers/specs/2026-12-09-rust-port-roadmap-design.md`、影響の調査は fork Issue #34。fork の Rust 版がそろうまで、PC は Electron の fork 版のまま。
+
+- `fork/rust` は本家のタグ `v3.0.0-beta.1` から切った。fork の `main` の変更（タスクバーの残量表示など）は入っていない。Rust 版に要るものは、各タスクで `fork/rust` に持ってくる。`fork/rust` に `main` は入れない。
+- 作業は `fork/rust` から feature ブランチを切り、`gh pr create -R rurute/battery-hub --base fork/rust` で PR にして squash で merge する。
+- 本家の Rust 版の新しい版（新しいベータ、v3 のタグ、Rust 版が入ったあとの本家の `main`）は `fork/rust` に取り込む。`fork/rust` から `chore/merge-upstream-<版>` を切って merge し、merge commit の PR にする。**本家の `main` に Rust 版が入ったら、その本家の `main` は fork の `main` には取り込まない**（fork の Rust 版がそろう前に fork の `main` が Rust 版になる）。fork の `main` への合流は、全体計画のタスク 4 で行う。
+- CI `fork-rust.yml`（`fork/rust` とそこから切ったブランチへの push、`fork/rust` 向けの PR で動く）: Windows で `cargo test`、印ありの `installed()` のテスト、テスト用インストーラーのビルド。インストーラーは成果物 `battery-hub-rust-fork-<短い SHA>` に入る（`gh run download -R rurute/battery-hub <run id> -D <フォルダ>`）。
+- テスト用インストーラーはビルドのときに印 `BATTERY_HUB_FORK_NO_UPDATES` を付けてあり、インストールしても本家の更新を確認しない。**手元で印を付けずにビルドしたものは、本家のベータや 3.0.0 に自動で更新されるので PC に入れない**（本家の 3.0.0 のインストーラーは Electron 版を消すので、fork 版まで置き換わる）。
+- PC での確かめ方: Electron の fork 版を閉じてから起動する（2 つのアプリが同じデバイスを読むと止まることがある）。設定画面の「更新を確認」が開発版（dev）の扱いになることを見る。Rust 版は最初の起動で Electron 版の設定をコピーし、「Windows の起動時に開く」もコピーされるので、確かめ終わったらアンインストールする（起動時の登録もアンインストーラーが消す）。
+- 本家の `rust-release.yml` も `fork/rust` にあり、`v3*` のタグで動く。fork では v3 のタグを打たない（止め方は全体計画のタスク 3 で決める）。
+- 手元（WSL）の Rust のテスト: `cargo test -p hub-core` は、hidapi のビルドに `libudev-dev` が要り、入っていないと失敗する（2026-12-09 に確認）。`sudo apt install libudev-dev pkg-config` で入れれば通る見込みだが、まだ確かめていない。確かめは CI で行う。
 
 ## 本家の取り込み
 
