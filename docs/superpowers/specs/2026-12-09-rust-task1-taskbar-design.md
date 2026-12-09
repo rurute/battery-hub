@@ -8,7 +8,7 @@ fork の Electron 版にあるタスクバーの残量表示（fork Issue #16。
 
 ## ゴール / 非ゴール / アンチゴール
 
-- ゴール: Rust 版でも、Electron 版と同じものが同じ並びで出る（HUMAN の決定: 現状維持で移す）。出すデバイス、並び順、アイコン、残量、充電中、20% 以下の「少ない」の判定がすべて同じ。
+- ゴール: Rust 版でも、Electron 版と同じものが同じ並びで出る（HUMAN の決定: 現状維持で移す）。出すデバイス、並び順、アイコン、残量、充電中、20% 以下の「少ない」の判定がすべて同じ。「同じ」の範囲は下の「移植の決まり」による。
 - ゴール: 設定画面の「Taskbar battery levels」スイッチで ON / OFF でき、既定は OFF。訳も Electron 版と同じ。
 - ゴール: exe が落ちたときのやり直しとあきらめ方、exe のログの取り込みが Electron 版と同じ。
 - ゴール: Electron 版のテスト（`test/taskbar-model.test.js`、`test/taskbar.test.js`）のうち、Rust 版にも当てはまるものを Rust に移し、同じ結果になる。
@@ -20,6 +20,15 @@ fork の Electron 版にあるタスクバーの残量表示（fork Issue #16。
 - アンチゴール: タスクバー表示の失敗（exe が無い、落ちる、送れない）で、残量の読み取り、トレイ、通知が止まること。失敗はログに書いて飲み込む（Electron 版と同じ）。
 - アンチゴール: 本家の Rust 版のファイルへの変更が増えること。fork のコードは新しいファイルに置き、本家のファイルは `// fork:` の目印を付けた数行のつなぎだけにする。
 - アンチゴール: スイッチが OFF のときに、目に見える負担がかかること。
+
+## 移植の決まり（HUMAN の決定）
+
+使う人が実際に出会う動きは Electron 版と同じにする。ふつうに使っていて起こらない入力（設定ファイルを手で書き換えたときなど）では、Electron 版に合わせず、本家の Rust 版のやり方と関数に従う。fork に写すコードを減らし、Rust 版の中（トレイとタスクバーなど）で決め方が二重にならないようにするため。このあとのタスクの移植にも使う。
+
+この決まりで、次の 2 つは本家の Rust 版に従う。
+
+- アイコン名: 本家の `hub_core::icons::device_icon_name` を使う。Electron 版の `deviceIconName` は `icons.js` の絵の名前ならなんでも受け付け（画面のボタン用の `flash`、`grid`、`settings` なども）、本家の関数はデバイスに付けられる 9 個（`mouse` `keyboard` `headset` `mic` `speaker` `camera` `controller` `pen` `plug`）に絞っている。デバイスのアイコンになる値は、アプリで選べる 8 個（`src/renderer/app.js` の `ICON_CHOICES`）と、Windows やレシーバーが教えるデバイスの種類だけなので、違いが出るのは設定ファイルを手で書き換えたときだけ。
+- スイッチの判定: 本家の `Store::setting_bool("taskbarBattery")` を使う。fork の Electron 版は `=== true` で判定していたが、設定画面のスイッチは必ず `true` か `false` を保存するので、違いが出るのは手で書き換えたときだけ。本家は Electron 版のときから、ほかの設定（`trayEnabled` など）を「真とみなせる値なら ON」で判定していて、`setting_bool` はそれを写したもの。
 
 ## 検討した案
 
@@ -38,7 +47,7 @@ Electron 版は store の書き込み関数を包み、書き込みのたびに 
 
 ### ロジックの置き場所（Claude の判断）
 
-- **表示のロジック（どれを出すか、並び順、1 行の形）は `hub-core`、exe の管理は `rust/app`**（採用）。ロジックが使う部品（`Card`、`estimate::urgency_compare`、`icons::icon_for`）は `hub-core` にあり、ロジックは Tauri に頼らずテストできる。
+- **表示のロジック（どれを出すか、並び順、1 行の形）は `hub-core`、exe の管理は `rust/app`**（採用）。ロジックが使う部品（`Card`、`estimate::urgency_compare`、`icons::device_icon_name`）は `hub-core` にあり、ロジックは Tauri に頼らずテストできる。
 
 ## 設計
 
@@ -57,7 +66,7 @@ Electron 版の `src/main/taskbar-model.js` を移す。`hub-core/src/lib.rs` �
   Electron 版の「`capacity` が数で有限」は、Rust では `capacity: u8` なので、`last_reading` があれば満たす。
 - 並び順: 設定 `sortMode` が `"manual"` なら `order` の小さい順（無いものは `1e9` 扱い）、それ以外は `urgency_compare`。同じなら id の文字列順。
 - 1 件の中身: `icon`、`level`、`charging`、`low`。
-  - `icon`: Electron 版の `deviceIconName`（`src/renderer/icons.js`）とすべての入力で同じ名前にする。本家の `hub_core::icons::device_icon_name` は使わない。これは選べる名前を 9 個（`mouse` `keyboard` `headset` `mic` `speaker` `camera` `controller` `pen` `plug`）に絞っていて、`icons.js` の `ICON_PATHS` にある `flash` などを `customIcon` や `deviceType` に持つデバイスで名前が変わる（例: `customIcon: "flash"` の G502 は Electron 版で `flash`、本家の関数で `mouse`。`assets/taskbar` には `flash` の絵がある）。fork のロジックに `deviceIconName` を写す: `SAVED_EMOJI`（8 個の絵文字から名前）で読み替えた `customIcon` が `ICON_PATHS` の名前ならそれ、次に `deviceType` が `ICON_PATHS` の名前ならそれ、どちらでもなければ `hub_core::icons::icon_for(product, driver_id)`。`ICON_PATHS` の名前の一覧（`checkOk` `checkWarn` `checkFail` `mic` `speaker` `camera` `pen` `flash` `grid` `add` `settings` `headset` `keyboard` `controller` `plug` `mouse`）と `SAVED_EMOJI` は fork のロジックに写し、`src/renderer/icons.js` と一致していることをテストで確かめる（`icons.js` が変わったら気づけるように）。
+  - `icon`: `hub_core::icons::device_icon_name(product, driver_id, custom_icon, device_type)`（「移植の決まり」）。
   - `level`: `capacity` を 0..100 に収めた整数。`charging`: `charging == Some(true)`。`low`: `level <= LOW_AT`（充電中も）。
 - 1 行の形: `{"devices":[{"icon":"mouse","level":82,"charging":false,"low":false}]}`。キーの順もこの順（exe の `Protocol.cs` は順に頼らないが、Electron 版と同じ文字列にする）。
 - 公開する関数（名前は実装で決めてよい）: カードの一覧、`sortMode`、起動の時刻から 1 行を作る関数。純粋な関数にする。
@@ -67,7 +76,7 @@ Electron 版の `src/main/taskbar-model.js` を移す。`hub-core/src/lib.rs` �
 Electron 版の `src/main/taskbar.js` を移す。`main.rs` に `mod fork_taskbar; // fork:` と、`setup` の中で store と exe の場所を渡して起動する 1 行（`// fork:`）を足す。起動は、`Shared` が `manage` されたあと、`updater::schedule` の近く。
 
 - 起動の時刻を覚え、専用のスレッドで 1 秒ごとに回る。
-- 毎回: store の設定 `taskbarBattery` が JSON の `true` そのもの（`store.setting("taskbarBattery") == Value::Bool(true)`）かを見る。Electron 版の `settings.taskbarBattery !== true` と同じ判定にするため、文字列や数を真とみなす `setting_bool` は使わない。
+- 毎回: store の `setting_bool("taskbarBattery")` を見る（「移植の決まり」）。
   - **OFF**: exe が動いていれば止め、やり直しの待ちを消し、落ちた回数とあきらめを戻す。デバイスは読まない。
   - **ON**: カードの一覧と `sortMode` から 1 行を作る。exe が動いていて、前に送った 1 行と違えば送る。exe が動いておらず、やり直しを待っておらず、あきらめてもいなければ起動する。
 - exe の場所: `taskbar-battery.exe` とアイコンのフォルダは Tauri の resource フォルダの中（下の「CI」）。exe は、自分の場所から見て `../../assets/taskbar` にあるアイコンのフォルダしか受け付けない（`Program.cs` の `AssetsPath.Expected`。ほかの場所だと警告を出し、絵なしで残量だけ出す）。そこで resource フォルダの中に、リポジトリと同じ並び（exe は `src/main/taskbar-battery.exe`、アイコンは `assets/taskbar/`）で置き、`--assets` にはその `assets/taskbar` を渡す。exe が無いか Windows でなければ、`INFO` で 1 回ログに書き、何もしない（スレッドも回さない）。
@@ -110,7 +119,7 @@ fork の `main` の次の変更を `fork/rust` に持ってくる。中身は同
   - アイコン名と充電中の印
   - 1 行の形
   
-  「アイコン名が画面と同じ」のテストは、Electron 版では `icons.js` を読んでいた。Rust 版では、設計 1 の fork の写し（`deviceIconName` の写し）を使い、Electron 版のテストと同じ 4 つの入力で同じ名前になることを確かめる。加えて、本家の `device_icon_name` と違いが出る入力（`customIcon: "flash"` の G502 → `flash`、`deviceType` が `ICON_PATHS` にあって 9 個に無い名前のとき、その名前）でも Electron 版と同じ名前になること、写した `ICON_PATHS` の名前の一覧と `SAVED_EMOJI` が `src/renderer/icons.js` と一致することを確かめる。
+  「アイコン名が画面と同じ」のテストは、Electron 版では `icons.js` を読んでいた。Rust 版では `device_icon_name` を使い、Electron 版のテストと同じ 4 つの入力（`customIcon: "keyboard"`、古い絵文字 `🎧`、名前から推す `G502 Mouse`、`customIcon: "nonsense"` で `plug`）で同じ名前になることを確かめる。4 つとも、本家の関数でも Electron 版と同じ名前になる。
   
   残量を収めるテストは、Rust の `capacity: u8` で作れる入力（`101` → `100`、ほかに `0` と `100`）は同じ期待値で移す。`u8` で作れない入力（`-1` → `0`、`49.6` → `50`）は移さない。
 - exe の管理: `test/taskbar.test.js` のうち、Rust 版にも当てはまるものを移す。
@@ -163,3 +172,4 @@ Codex（`codex exec`、read-only、MCP サーバなし、起動ログの確認�
 - 3 回目: run `20261209-141030-spec`、対象 `30adc78`、比較元 `b012868`、APPROVE。新しい指摘なし。
 - S と H: なし。
 - 残る限界: レビュアは Rust と Electron のテスト、C# のビルド、インストーラー、PC での確認をしていない。HUMAN の決定は Claude Code が列挙したもので、漏れがありうる。APPROVE は要求との整合の判定であり、HUMAN の承認ではない。
+- HUMAN との相談（3 回目のあと）: F2 と F5 で Electron 版に合わせた 2 点は本家のバグではないかと HUMAN が問い、調べた結果、違いが出るのは手で書き換えた設定ファイルのときだけとわかった。HUMAN が「移植の決まり」（使う人が出会う動きは Electron 版と同じ、出会わない入力は本家の Rust 版に従う）を選び、2 点とも本家の関数に戻した。この改訂をもう一度レビューにかける。
