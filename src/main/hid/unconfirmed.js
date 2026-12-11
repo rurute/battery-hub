@@ -3,6 +3,7 @@
 // is right, so an owner can confirm it in one click. Add every new device here; take it out once
 // someone confirms it (and drop "not confirmed yet" from the README and the site).
 const IDS = new Set([
+  '093a:eb01', // Ninjutso TEN / TEN AIR receiver (#445, table.js)
   '03f0:018b', // HyperX Cloud II Wireless HP-era dongle (README, CHANGELOG, table.js)
   '04a5:800a', // BenQ ZOWIE DW mice 4K receiver (README, CHANGELOG, zowie.js)
   '04a5:800d', // BenQ ZOWIE EC-DW cable (README, CHANGELOG, zowie.js)
@@ -28,7 +29,6 @@ const IDS = new Set([
   '10f5:5002', // Turtle Beach Burst II Air cable (README, CHANGELOG, turtle-beach.js)
   '10f5:5004', // Turtle Beach Burst II Air receiver (README, CHANGELOG, turtle-beach.js)
   '1532:052c', // Razer Kraken V3 Pro
-  '1532:051e', // Razer Nari Essential dongle (#412, table.js)
   '1532:0536', // Razer Barracuda X (2021) 2.4 GHz dongle (README, CHANGELOG, table.js)
   '1532:0550', // Razer Barracuda X (2022) dongles, own request (CHANGELOG 'not confirmed here yet', barracuda-x.js; unsure, README lists it plain)
   '1532:0552', // Razer Barracuda X (2022) dongles, own request (CHANGELOG 'not confirmed here yet', barracuda-x.js; unsure, README lists it plain)
@@ -50,6 +50,8 @@ const IDS = new Set([
   '24ae:14a1', // Rapoo VT0 Air MAX dongle (#388, rapoo.js)
   '24ae:46a1', // Rapoo VT0 Air MAX on its cable (#388, rapoo.js)
   '24ae:186a', // Rapoo MT760PRO NearLink receiver (#413, rapoo.js BB frame)
+  '24ae:1905', // Rapoo V700DIY-98 receiver (#439, rapoo.js BD frame)
+  '24ae:1906', // Rapoo V700-DIY 87 receiver (#446, rapoo.js BD frame)
   '258a:2033', // Glorious Model O 2 PRO 1K receiver (#423, sinowealth.js)
   '258a:2034', // Glorious Model D 2 PRO 1K receiver (#423, sinowealth.js)
   '258a:2035', // Glorious Model O 2 PRO 4K/8K receiver (#423, sinowealth.js)
@@ -62,12 +64,29 @@ const IDS = new Set([
   '258a:201d', // Glorious Series 2 PRO cable (#423, sinowealth.js)
   '260d:1174', // DAREU A950 Air (#392, kysona.js since 2.0.10)
   '260d:1175', // DAREU A950 Air receiver (#392, kysona.js)
+  '25a7:2420', // Akko 2.4G Wireless Keyboard receiver (#456, Akko web driver FD/FB feature report 0)
   '25a7:fa4a', // Ardor Gaming Renegade receiver (#406, kysona.js tenths)
   '25a7:fa07', // Redragon M901P-KS receiver/cable (CHANGELOG 2.0.11 'not confirmed yet', ledger; README no longer marks it; unsure)
   '25a7:fa08', // Redragon M901P-KS receiver/cable (CHANGELOG 2.0.11 'not confirmed yet', ledger; README no longer marks it; unsure)
   '33e4:3908', // G-Wolves VUK cable (README, CHANGELOG, table.js)
   '3554:fc0a', // Zebronics receiver: level only ever seen at 100 % (table.js, TaskbarVitals)
   '3537:100f', // GameSir Nova 2 Lite / Nova 2 / Nova Lite receiver and cable (README, CHANGELOG, table.js)
+  '260d:0042', // DAREU 2.4G receiver, TG firmware (#434, table.js, dr.dareu.com)
+  '39a5:3ff1', // Misiom Alpha Pro through Misiom's audio driver (#421, SystemBatteries.cs, card id audio:39a5:3ff1)
+  '37d7:6001', // Flydigi Controller Charging Dock 2 Pro (#373, controllers.js, Space Station 4.2.3.1)
+  '3206:7015', // Misiom Scorpio through Misiom's audio driver (#451, SystemBatteries.cs, card id audio:3206:7015)
+  '35bb:a22b', // HECATE G3 Max dock base (#453, table.js, HECATE 1.2.0 / 5.1.3)
+  '35bb:a226', // HECATE G3 Max receiver (#453)
+  '35bb:a22a', // HECATE G3 Max dock edition on its cable (#453)
+  '35bb:a225', // HECATE G3 Max on its cable (#453)
+  '3738:00ee', // ENDORFY Viro Wireless (#401, table.js, Viro Studio 1.0.0.4)
+  '0db0:0d4c', // MSI GM41 receiver (#155, msi-gm41.js, MSI Center 2.0.76)
+  '0db0:0d4b', // MSI GM41 on its cable (#155)
+  '12d1:10db', // HUAWEI CD28-S NearLink receiver (#319, table.js, HUAWEI GoPlay 13.0.5.185)
+  '258a:0150', // BASIKE BA-KEY391 / RK receiver (#89, compx, RK Keyboard Software 4.6)
+  '3299:2736', // KRUX Drox dongle (#332, PMO AA frames from Krux's web driver)
+  '372e:106c', // keyboards on BY Tech's 8K Wireless Receiver (#273, bytech-8k.js, AULA HUB)
+  '373b:11ff', // ATK YOGO 75 PRO 2.4G dongle (#444, table.js, ATK HUB)
   '3537:103e', // GameSir Super Nova receiver (#430, table.js)
   '3537:1098', // GameSir Nova 2 Lite / Nova 2 / Nova Lite receiver and cable (README, CHANGELOG, table.js)
   '35bb:d3fb', // HECATE G3M PRO receiver (#391, kysona.js)
@@ -85,7 +104,10 @@ const IDS = new Set([
   '379a:0921', // Icefall PRO G375, I-CHIP (#297, table.js)
   '379a:a006', // HATOR HELLYBERRY HK75WL dongle (README, CHANGELOG, compx.js)
   '3837:3033', // MCHOSE G75 V2/G87 V2/K87S/K99 V3 2.4G receiver, command 5 (CHANGELOG, table.js; unsure, README lists it plain)
+  '3837:4245', // MCHOSE G3 V2 / G3 V2 Pro receiver (#443, yjx.js)
+  '3837:418c', // MCHOSE G3 V2 / G3 V2 Pro on its cable (#443, yjx.js)
   '3837:6013', // MCHOSE R9 headset (README, CHANGELOG, table.js)
+  '3837:600d', // MCHOSE V9 Turbo headset dongle (#442, table.js)
   '391d:2a03', // VGN V98Pro V4 2.4G dongles (README, CHANGELOG, table.js)
   '391d:2a04', // VGN V98Pro V4 2.4G dongles (README, CHANGELOG, table.js)
   '391d:2a0a', // VGN V98Pro V4 2.4G dongles (README, CHANGELOG, table.js)
@@ -101,6 +123,8 @@ const IDS = new Set([
 // 'vvvv:pppp' (lowercase hex) for a saved device id ("vendor:product:serial", decimal), or null for
 // a device that isn't a USB one (Bluetooth, Xbox wireless).
 function hardwareOf(deviceId) {
+  const audio = /^audio:([0-9a-f]{4}:[0-9a-f]{4})$/.exec(String(deviceId || '')); // read through its maker's audio driver
+  if (audio) return audio[1];
   const m = /^(\d+):(\d+)(?::|$)/.exec(String(deviceId || ''));
   if (!m) return null;
   const hex = (n) => Number(n).toString(16).padStart(4, '0');

@@ -13,7 +13,7 @@
 
 <p>
   <a href="https://github.com/battery-hub/battery-hub/releases/latest"><img src=".github/readme/download-en.svg" height="44" alt="Download for Windows" /></a>
-  <a href="https://buymeacoffee.com/batteryhub"><img src=".github/readme/coffee-en.svg" height="44" alt="Buy me a coffee" /></a>
+  <a href="https://battery-hub.github.io/battery-hub/coffee.html?from=readme"><img src=".github/readme/coffee-en.svg" height="44" alt="Buy me a coffee" /></a>
 </p>
 
 <p>
@@ -109,17 +109,17 @@ Battery Hub reads the devices below directly, plus any Bluetooth device that rep
 
 | Family | Devices |
 | --- | --- |
-| Bluetooth | Any paired device that reports its battery to Windows |
+| Bluetooth | Any paired device that reports its battery to Windows; not confirmed yet: AirPods Max and Beats headphones (Studio3, Solo3, BeatsX, Powerbeats3) while connected, in steps of 10 % |
 | Xbox | Wireless controllers |
 | PlayStation | DualSense, DualSense Edge, DualShock 4 (USB and Bluetooth) |
 | Sony | INZONE Buds (USB dongle), INZONE H5, INZONE H9 II; PULSE 3D, Gold and Platinum wireless headsets |
 | Nintendo | Switch Pro Controller and clones, Joy-Con (Bluetooth) |
-| Flydigi | Vader 4 Pro, Vader 5 Pro, Apex 4, 5 and 6 |
+| Flydigi | Vader 4 Pro, Vader 5 Pro, Apex 4, 5 and 6; not confirmed yet: Controller Charging Dock 2 Pro (37d7:6001, the docked controller's level in steps of 20 %) |
 | 8BitDo | Ultimate 2 Wireless and Bluetooth, Ultimate 3 (D-input mode). Not the Ultimate 2C: it doesn't report its battery (8BitDo's own software doesn't show it either) |
 | Valve | Steam Controller (2015, on its receiver) and Steam Controller (2026) |
 | Other controllers | NVIDIA SHIELD controller, Amazon Luna (Bluetooth), SInput pads such as the ProGCC |
 | Logitech | Mice and keyboards using HID++ 2.0 (Bolt, Unifying, Lightspeed, including the newest receiver of the PRO X3 SUPERSTRIKE); G PRO, G PRO X 2, G325, G533, G535, G633, G733, G735, G933, G935 headsets; not confirmed yet: G321 LIGHTSPEED headset (046d:0b39) |
-| Razer | 90 wireless mice and keyboards (including the Basilisk V4 Pro and HyperSpeed, Naga V3 Pro, Orochi V2 and BlackWidow V4 Low Profile TKL); BlackShark V3, V3 Pro, V3 X HyperSpeed, V2 HyperSpeed, V2 Pro (2020), Kraken V3 Pro, Kraken V4, Kraken V4 Pro (cable), Nari, Barracuda X (2022, 2.4 GHz) and Barracuda X Chroma headsets, mice on the Mouse Dock Pro; not confirmed yet: Barracuda X (2021, 2.4 GHz), Nari Essential |
+| Razer | 90 wireless mice and keyboards (including the Basilisk V4 Pro and HyperSpeed, Naga V3 Pro, Orochi V2 and BlackWidow V4 Low Profile TKL); BlackShark V3, V3 Pro, V3 X HyperSpeed, V2 HyperSpeed, V2 Pro (2020), Kraken V3 Pro, Kraken V4, Kraken V4 Pro (cable), Nari, Barracuda X (2022, 2.4 GHz) and Barracuda X Chroma headsets, Nari Essential, mice on the Mouse Dock Pro; not confirmed yet: Barracuda X (2021, 2.4 GHz) |
 | SteelSeries | Arctis 1, 7, 7+, 9, Nova 3P, Nova 5, Nova 7, Nova Pro Wireless, Nova Pro Omni, Nova Elite headsets, Arctis GameBuds; Aerox, Aerox 3 Wireless Gen 2, Prime, Rival 3 Wireless, Rival 650 Wireless and Rival Pro mice; Apex Pro TKL Wireless and Apex Pro Mini Wireless keyboards |
 | HyperX | Cloud Alpha Wireless, Cloud Alpha 2 Wireless, Cloud Core Wireless, Cloud Flight (also for PlayStation), Cloud Flight S, Cloud II Wireless, Cloud II Core Wireless, Cloud III Wireless, Cloud III S Wireless, Cloud Stinger 2 Wireless headsets (not confirmed yet: the HP-era Cloud II Wireless dongle 03f0:018b, Cloud Flight 2 Wireless); Pulsefire Haste 2 Wireless, Haste 2 Core and Dart mice |
 | Corsair | Void, Void Wireless v2 (also on its cable), HS80 MAX, HS80 RGB, Virtuoso, Virtuoso SE, XT and MAX headsets; SABRE v3 PRO; Slipstream receivers and the Dark Core RGB Pro, Ironclaw, Harpoon and Katar Pro dongles; M65, M75, Dark Core, Scimitar, Nightsabre, NIGHTSWORD v2, Sabre and other wireless mice on their cable; K65 PLUS (and its dongle), K70 CORE TKL, K100 AIR, K70 PRO MINI and MAKR 75 keyboards on their cable; not confirmed yet: K63 Wireless (on its receiver, in 4 steps) |
@@ -133,12 +133,16 @@ Battery Hub reads the devices below directly, plus any Bluetooth device that rep
 | EPOS | headsets on the BTD 800 Bluetooth dongle |
 | Lenovo | Wireless VoIP Headset |
 | FIFINE | HT6 |
-| MCHOSE | V9 Turbo+, V9 PRO, V9 Pro 2, X9 headsets; A7 V2 Ultra, A7 V2 Pro, A5 Ultra, K7 Ultra, A7 Ultra, G3 A mice; G75 V2, G87 V2, K87S, K99 V3, K87, K87 V3, G87 V3, G98 Pro keyboards; A5 V3, A7 V3, A7X Ultra, K7 V2, R7 Ultra, V7 Pro, G3 V3, G3 Ultra and A5 V2 Ultra mice; not confirmed yet: R9 headset |
+| MCHOSE | V9 Turbo+, V9 PRO, V9 Pro 2, X9 headsets; A7 V2 Ultra, A7 V2 Pro, A5 Ultra, K7 Ultra, A7 Ultra, G3 A mice; G75 V2, G87 V2, K87S, K99 V3, K87, K87 V3, G87 V3, G98 Pro keyboards; A5 V3, A7 V3, A7X Ultra, K7 V2, R7 Ultra, V7 Pro, G3 V3, G3 Ultra and A5 V2 Ultra mice; not confirmed yet: R9 and V9 Turbo headsets, G3 V2 and G3 V2 Pro mice (3837:4245, cable 418c) |
+| Misiom | not confirmed yet: Alpha Pro (39a5:3ff1) and Scorpio (3206:7015) headsets on their 2.4G dongles, read through Misiom's own audio driver (installed with O HUB) |
 | VXE, ATK, MADLIONS | Dragonfly R1 Pro, NordicMouse and other mice on Compx receivers; ATK NearLink and BitMouse receivers, X1 NearLink; ATK 8K Nano and 1K/8K dongles; Pulsar 8K Dongle Gen.2 and CrazyLight mice, Pulsar Xlite V4, X3 and Feinmann (Fusion2), G-Wolves 8K receiver, Endgame Gear XM2we, ATK A9 PRO MAX and Duckbill ELITE, ATK NearLink 8K dongle, A9 Ultimate and F1 NearLink, iRocks M31R, Zebronics receiver, HATOR Quasar 3 PRO Wireless, Pulsar 3 PRO Wireless and Pulsar 3 Wireless |
 | Glorious, LAMZU | Model O, O-, D, D- Wireless; Model O 2 PRO and D 2 PRO, 1K and 4K/8K (not confirmed yet); Maya X, Atlantis OG and Mini, TACHI, INCA, PARO, THORN and other LAMZU mice; WLmouse mice (Beast X Max and others), Attack Shark R5 Ultra |
 | Beken/Xenta 2.4G receiver | Attack Shark (X1, X3 Max, X6, X11, R1, V3 Pro, V6), IO Nova SE, ARDOR GAMING Fury V2 and other mice on 1d57:fa60, fa61 and fa55; Delux M900 Pro and Inphic IN10 on fa65 |
 | ASUS | ROG Delta II (2.4 GHz), Strix Go 2.4 and TUF Gaming H3 Wireless headsets (not confirmed yet: ROG Pelta and Cetra SpeedNova); ROG Claymore II, Azoth, Azoth X, Azoth Extreme, Falchion, Falchion RX LP, Strix Scope II 96 and Scope RX TKL Wireless keyboards; ROG Gladius III, Gladius III AimPoint (and EVA-02), Chakram X, Harpe Ace, Harpe II Ace, Keris AimPoint, Keris II, Spatha X, TUF Gaming M4 and Mini, ProArt MD301, MD200 and mice on the ROG OMNI receiver (not confirmed yet: ROG Chakram, ROG Strix Impact II Wireless; keyboards on the ROG OMNI receiver) |
-| MSI | VERSA 300 Elite Wireless, VERSA PRO Wireless |
+| MSI | VERSA 300 Elite Wireless, VERSA PRO Wireless; not confirmed yet: GM41 Lightweight Wireless (receiver 0db0:0d4c and cable) |
+| HUAWEI | not confirmed yet: CD28-S mouse on its NearLink receiver (12d1:10db) |
+| ENDORFY | not confirmed yet: Viro Wireless headset on its 2.4G receiver (3738:00ee) |
+| XP-Pen | not confirmed yet: pen tablets over Bluetooth, such as the Deco mini7W V2 (read the way XP-Pen's own driver reads them) |
 | Bloody | R73 Pro and other Bloody wireless mice |
 | Waizowl | OGM 8K |
 | NZXT | Lift Elite Wireless |
@@ -147,35 +151,37 @@ Battery Hub reads the devices below directly, plus any Bluetooth device that rep
 | G-Wolves | VUK on its 8K Receiver-N; not confirmed yet: VUK on its cable |
 | Turtle Beach | not confirmed yet: Burst II Air (receiver and cable) |
 | BenQ ZOWIE | not confirmed yet: DW mice (EC-DW, FK-DW, S-DW, U2-DW, ZA-DW) on the 4K receiver, EC-DW on its cable |
-| Ninjutso | Sora V3 |
+| Ninjutso | Sora V3; not confirmed yet: Sora V3 on its 2.4G receiver (093a:eb02), TEN / TEN AIR receiver (093a:eb01) |
 | CROCIRIS | X7 |
 | DARKRIM | SHADOW |
 | Delux | M800 Pro |
-| NuPhy | WH80 on its cable; not confirmed yet: the WH80 dongle, Node 75 and Node 100 on their cables, and Node series keyboards on the U1 dongle |
+| NuPhy | WH80 on its cable; not confirmed yet: the WH80 dongle, Node 75 and Node 100 on their cables, and Node series keyboards on the U1 dongle. The Air75 V3 gives no battery level over the U1 dongle (19f5:2620) |
 | AJAZZ | AJ200 and AJ200P (NL AI) mice, AJ179 V2 (2.4G receiver); not confirmed yet: AJ159 NL, AJ159 NL P and AJ179 NL P (NearLink dongle and cable) |
-| HECATE | G5 Max headset (receiver and cable); not confirmed yet: the dock edition (base and cable), the G5 MAX v2, and the G3M PRO mouse on its receiver (35bb:d3fb) |
+| HECATE | G5 Max headset (receiver and cable); not confirmed yet: the dock edition (base and cable), the G5 MAX v2, the G3 Max (dock base, receiver and cable), and the G3M PRO mouse on its receiver (35bb:d3fb) |
 | ATK headsets | N9 PRO, N9 Ultra (first generation) |
+| ATK keyboards | not confirmed yet: YOGO 75 PRO on its 2.4G dongle (373b:11ff) |
 | GameSir | not confirmed yet: Nova 2 Lite and Nova 2 (receiver 3537:1098), Super Nova (receiver 3537:103e). The Nova Lite on its receiver 3537:1040 can't be read yet |
 | Redragon | M690 PRO (receiver), M901P-KS; M913 and other mice on Compx receivers; not confirmed yet: M602-KS (receiver) |
 | Darmoshark | M3, N5 and other Darmoshark mice and receivers |
-| AULA, EWEADN, AJAZZ | Keyboards on their SONiX 2.4G receivers, AULA F108 Pro dongle, AJAZZ AF82 (2.4G dongle); not confirmed yet: AULA S75 Pro (2.4G dongle), AJAZZ AK820 MAX, AULA F87 Pro V2C, AULA MINI60 HE (cable), Weikav NUT75, NUT65 V2 and MOX65 (2.4G receiver 0c45:fef9) and EWEADN DK87, DK68, DK75 and T75 (2.4G receiver 056d:c077) |
+| AULA, EWEADN, AJAZZ | Keyboards on their SONiX 2.4G receivers, AULA F108 Pro dongle, AJAZZ AF82 (2.4G dongle); not confirmed yet: AULA S75 Pro (2.4G dongle), AJAZZ AK820 MAX, AULA F87 Pro V2C, AULA MINI60 HE (cable), AULA keyboards on BY Tech's 8K Wireless Receiver (372e:106c, such as the HERO 68 XS), Weikav NUT75, NUT65 V2 and MOX65 (2.4G receiver 0c45:fef9) and EWEADN DK87, DK68, DK75 and T75 (2.4G receiver 056d:c077) |
 | Lofree | Flow Lite84 |
 | GANSS | GS3075T (2.4G) |
 | Alienware | Pro Wireless Gaming Keyboard |
 | Red Square | Alumix TKL |
 | CHERRY | MX 3.0S Wireless, XTRFY K63W Pro and other EVision wireless keyboards |
-| 1EA7 2.4G receiver | Generic 2.4G mice on 1ea7:0064 and 0066 |
-| Rapoo | VT7 and VT9 Pro / VT3 MAX mice (24ae:1413, 1417), VT9 Pro V2, VT7 on its cable (not confirmed yet: VT0 Air MAX, MT760PRO on its NearLink receiver 24ae:186a) |
-| DAREU | not confirmed yet: A950 Air mouse (260d:1174, its receiver 1175) |
+| 1EA7 2.4G receiver | Generic 2.4G mice on 1ea7:0064 and 0066: shows whether the mouse is on; this receiver gives no battery level |
+| Rapoo | VT7 and VT9 Pro / VT3 MAX mice (24ae:1413, 1417), VT9 Pro V2, VT7 on its cable (not confirmed yet: VT0 Air MAX, MT760PRO on its NearLink receiver 24ae:186a, V700DIY-98 keyboard 24ae:1905, V700-DIY 87 keyboard 24ae:1906) |
+| DAREU | not confirmed yet: A950 Air mouse (260d:1174, its receiver 1175), keyboards on the 2.4G receiver 260d:0042 |
+| KRUX | not confirmed yet: Drox keyboard on its 2.4G dongle (3299:2736) |
 | I-CHIP | not confirmed yet: Icefall PRO G375 (379a:0921) |
 | YICHIP 2.4G receiver | AJAZZ AJ159 APEX, AJ179 PRO, Lingbao M5 Pro, Attack Shark R2 and other mice and keyboards on YICHIP and Rongyuan receivers (also MonsGeek, Epomaker, MSI, Trust and VGN ones) |
 | BY Tech | PIAO 8K, EWEADN S9 and other BY Tech mice |
-| Akko, Telink, Wobkey | Mice on the Akko 8K receiver, and Telink mice and Wobkey keyboards on the same platform |
+| Akko, Telink, Wobkey | Mice on the Akko 8K receiver, and Telink mice and Wobkey keyboards on the same platform, and keyboards on Akko's 2.4G receiver (not confirmed yet) |
 | Ardor Gaming | not confirmed yet: Renegade mouse (2.4G receiver 25a7:fa4a) |
 | VGN | Dragonfly 3 MasterGT, Dragonfly Y2 / F1 V2, F1 V2 Extreme, Falcon3 Extreme and other VGN mice; N75 V2, V108, V87 V2, V98pro V3 keyboard dongles; not confirmed yet: V98Pro V4 (2.4G dongle) |
 | Keychron, SKN | Mice on the Ultra-Link 8K receiver; Nape Pro trackball |
 | YJX-chip 2.4G receiver | AJAZZ, XCTECH and other mice on YJX receivers (the same platform as MCHOSE G-series mice) |
-| Compx 2.4G receiver | AULA F87 Pro and F99 Pro, Lingbao K98, MCHOSE G75 keyboards; not confirmed yet: HATOR HELLYBERRY HK75WL, the Zebronics mouse receiver (3554:fc0a) |
+| Compx 2.4G receiver | AULA F87 Pro and F99 Pro, Lingbao K98, MCHOSE G75 keyboards; not confirmed yet: HATOR HELLYBERRY HK75WL, BASIKE BA-KEY391 and Royal Kludge keyboards on the receiver 258a:0150, the Zebronics mouse receiver (3554:fc0a) |
 
 </details>
 
@@ -228,7 +234,7 @@ The device protocols build on the work of these open-source projects, and each d
 
 ## Support the project
 
-Battery Hub is free and will stay free. If it saved you from a dead mouse mid-game, you can [buy it a coffee](https://buymeacoffee.com/batteryhub). It helps keep the project going and add support for more devices.
+Battery Hub is free and will stay free. If it saved you from a dead mouse mid-game, you can [buy it a coffee](https://battery-hub.github.io/battery-hub/coffee.html?from=readme). It helps keep the project going and add support for more devices.
 
 ## License
 

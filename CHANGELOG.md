@@ -6,6 +6,44 @@ All notable changes to this project are documented here. Versions follow
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-10
+
+### Added
+- MCHOSE V9 Turbo headset on its dongle (3837:600d, issue #442): level and charging, asked the way MCHOSE's M HUB asks the V9 Turbo+ (the owner's scan shows the same answer, 50 %). Not confirmed on hardware yet.
+- Rapoo V700DIY-98 keyboard on its 2.4G receiver (24ae:1905, issue #439): Battery Hub listens for the level and charging the keyboard sends by itself (the same byte its owner's Set up profile reads), and writes nothing to it. No Set up needed. Not confirmed on hardware yet.
+- Rapoo V700-DIY 87 keyboard on its 2.4G receiver (24ae:1906, issue #446): read the same way as the V700DIY-98, from the level byte its owner's Set up profile reads. No Set up needed. Not confirmed on hardware yet.
+- MCHOSE G3 V2 and G3 V2 Pro mice on their receiver and cable (3837:4245 / 418c, issue #443): level and charging, asked the way MCHOSE's gmouse web driver asks its G-series mice (the same read as the G3 A; another project checked it on a real G3 V2). Not confirmed on hardware yet.
+- ATK YOGO 75 PRO keyboard on its 2.4G dongle (373b:11ff, issue #444): level and charging, asked the way ATK's own ATK HUB asks it. Not confirmed on hardware yet.
+- DAREU keyboards on the 2.4G receiver 260d:0042 (issue #434): level and charging, asked the way DAREU's own web driver asks the keyboard behind this receiver. Not confirmed on hardware yet.
+- Ninjutso TEN / TEN AIR on its receiver (093a:eb01, issue #445): level and charging, read the same way as the Sora V3 (from Ninjutso's NinjaForce web panel, as another project read it). Not confirmed on hardware yet.
+- AULA keyboards on BY Tech's 8K Wireless Receiver (372e:106c, such as the AULA HERO 68 XS, issues #273, #337): level and charging, asked the way AULA's own web driver (AULA HUB) asks them. The battery message in one owner's scan decodes to the level they saw. Not confirmed on hardware yet.
+- BASIKE BA-KEY391 and Royal Kludge keyboards on the 2.4G receiver 258a:0150 (issue #89): level and charging, asked the way Royal Kludge's own RK software asks this receiver. Not confirmed on hardware yet.
+- Misiom Alpha Pro headset on its 2.4G dongle (39a5:3ff1, issue #421): level, read the way Misiom's own O HUB reads it, through Misiom's audio driver (so that driver, installed with O HUB, must be there). It appears in Add device. Not confirmed on hardware yet.
+- AirPods Max and Beats headphones (Studio3, Solo3, BeatsX, Powerbeats3; issues #452, #286): Windows gets no level for them, so Battery Hub now listens, while they are connected, to the short status signal they send out (the one an iPhone's battery pop-up uses), and shows the level in steps of 10 %, with charging. Nothing is sent to them. Not confirmed on hardware yet.
+- Misiom Scorpio headset on its 2.4G dongle (3206:7015, issue #451): read like the Alpha Pro, through Misiom's audio driver, the way Misiom's O HUB reads it. Not confirmed on hardware yet.
+- HECATE G3 Max headset on its dock base, receiver and cable (35bb:a22b, a226, a22a, a225; issue #453): level and charging, asked the way Edifier's HECATE app asks it (the same as the G5 Max). Not confirmed on hardware yet.
+- ENDORFY Viro Wireless headset on its 2.4G receiver (3738:00ee, issue #401): level and charging, asked the way ENDORFY's own Viro Studio asks it. Not confirmed on hardware yet.
+- HUAWEI CD28-S (星跃鼠标 GT) mouse on its NearLink receiver (12d1:10db, issue #319): level and charging, asked the way HUAWEI GoPlay asks it. Not confirmed on hardware yet.
+- MSI GM41 Lightweight Wireless on its receiver and cable (0db0:0d4c / 0d4b, issue #155): level and charging, from the message the mouse sends by itself, read the way MSI Center reads it. Nothing is written to it. Not confirmed on hardware yet.
+- Flydigi Controller Charging Dock 2 Pro (37d7:6001, issue #373): while a controller sits on the dock, the dock's card shows its level in steps of 20 %, as Flydigi Space Station shows it. Nothing is written to it. Not confirmed on hardware yet.
+- Akko keyboards on Akko's "2.4G Wireless Keyboard" receiver (25a7:2420, issue #456), read the way Akko's own web driver reads them. Not confirmed on hardware yet.
+- XP-Pen pen tablets over Bluetooth, such as the Deco mini7W V2 (issue #329): level and charging, asked over XP-Pen's own Bluetooth channel the way XP-Pen's driver asks it (Windows shows no level for them). Not confirmed on hardware yet.
+- KRUX Drox keyboard on its 2.4G dongle (3299:2736, issue #332): level, asked in the commands of Krux's own web driver, read the way PMO's hub (the same software) reads it. Not confirmed on hardware yet.
+
+### Changed
+- The Razer Nari Essential on its USB dongle (1532:051e, issue #412) is confirmed: its owner reports it works.
+- Logitech G733 (046d:0ab5, 0afe, 0b1f, issue #402): the level now follows Logitech's own battery curve for each G733 model, from G HUB. On one owner's headset the same voltage showed 54 % and now shows 83 %, close to what G HUB shows.
+- Razer devices that give Windows no name (the Mouse Dock Pro, the DeathAdder V3 Pro dongle; issues #336, #259) are named from Battery Hub's Razer list instead of "Unknown device"; saved cards take the name too.
+
+### Fixed
+- Settings → Run check: when Windows took too long to list the USB devices, the check said the device reader didn't start and suggested reinstalling Battery Hub (issue #355). It now says Windows was slow, and suggests restarting Battery Hub and unplugging unused USB hubs or receivers.
+- Generic 2.4G mice on the 1EA7 receiver (1ea7:0064 / 0066, issues #447, #457, #395, #48): the card showed a level that never changed. The byte it came from only says whether the mouse is on (seen in dumps of a real Fantech Raigor III), and this receiver gives no battery level. The card now says so, and shows when the mouse is off.
+- Razer wireless mice (issue #411, also #336): when Razer Synapse or Chroma answered first, or the dongle said "failed", Battery Hub gave up with "device did not accept the request". It now asks again, the way Razer's own software does, and if it still fails, the card says what the dongle answered.
+- Ninjutso Sora V3 on its 2.4G receiver (093a:eb02, issue #379): the card said it could not send to the device. Battery Hub asked the receiver on one collection only; it now tries the others too, as Ninjutso's NinjaForce panel does, and first asks the receiver whether the mouse is on. Not confirmed on hardware yet.
+- Rapoo MT760PRO on its NearLink receiver (24ae:186a, issue #413): the card said "mouse is not answering". This mouse sends its level only now and then, and nothing can ask it for one (Rapoo's own web driver only listens too), so the card now waits for it and keeps the last level. Not confirmed on hardware yet.
+- NuPhy Air75 V3 on its U1 dongle (19f5:2620, issue #448): the card said the keyboard wasn't answering. The dongle does answer, but it refuses NuPhy IO's battery read (an error and no data, seen on a real Air75 V3), and NuPhy IO itself shows no battery for this keyboard. The card now says the keyboard gives no battery level over its dongle. Thanks @fanatic789 (PR #450), who found it on a real keyboard.
+- NuPhy keyboards: when a keyboard didn't answer the mode question, the second try checked its answer against the wrong place (the product id was taken as the battery's offset), so it could never read a level. It now checks offset 0x20, as intended (found by fanatic789 in PR #450). Not confirmed on hardware yet.
+
 ## [2.0.13] - 2026-12-08
 
 ### Added
@@ -638,7 +676,8 @@ First stable release, consolidating the 1.0.x and 1.1.x series.
 Initial public release: live battery monitoring for wireless HID devices, per-device tray
 icons, low-battery notifications, history sparklines and the guided calibration wizard.
 
-[Unreleased]: https://github.com/battery-hub/battery-hub/compare/v2.0.13...HEAD
+[Unreleased]: https://github.com/battery-hub/battery-hub/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/battery-hub/battery-hub/compare/v2.0.13...v2.1.0
 [2.0.13]: https://github.com/battery-hub/battery-hub/compare/v2.0.12...v2.0.13
 [2.0.12]: https://github.com/battery-hub/battery-hub/compare/v2.0.11...v2.0.12
 [2.0.11]: https://github.com/battery-hub/battery-hub/compare/v2.0.10...v2.0.11
