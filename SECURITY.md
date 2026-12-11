@@ -2,15 +2,18 @@
 
 ## Supported versions
 
-Fixes are released against the latest version only. Please update to the
-[current release](https://github.com/battery-hub/battery-hub/releases/latest) before
+This repository is a fork of [battery-hub/battery-hub](https://github.com/battery-hub/battery-hub)
+and publishes its own builds, tagged `v*-fork.*`. Fixes are released against the latest fork
+build only. Please update to the
+[current fork release](https://github.com/rurute/battery-hub/releases/latest) before
 reporting an issue.
 
 ## Reporting a vulnerability
 
-Report vulnerabilities privately through GitHub's
-[security advisory form](https://github.com/battery-hub/battery-hub/security/advisories/new)
-rather than opening a public issue.
+For a fork build, report vulnerabilities privately through this fork's
+[security advisory form](https://github.com/rurute/battery-hub/security/advisories/new)
+rather than opening a public issue. For an official Battery Hub release, report to the
+[upstream project](https://github.com/battery-hub/battery-hub/security/advisories/new) instead.
 
 Please include the affected version, what an attacker could achieve, and the steps to
 reproduce it. This is a small hobby project, so expect an initial response within a couple
