@@ -121,6 +121,16 @@ pub(super) fn entries() -> Vec<Entry> {
         hecate("HECATE G5 MAX v2", &[0xa23f], 0xd0, "(?i)mi_04&col03", "(?i)mi_04&col04"),
         // On the cable: the G5 Max a211, the dock edition's headset a229 and the G5 MAX v2 a23e.
         Entry { wired: true, ..hecate("HECATE G5 Max (cable)", &[0xa211, 0xa229, 0xa23e], 0xe0, "(?i)mi_03&col02", "(?i)mi_03&col03") },
+        // HECATE G3 Max (issue #453): Edifier's HECATE 1.2.0 and 5.1.3 drive the g3max and g3maxdock
+        // device files with the G5 Max code (Connecter_G5Max), on these collections: the dock base a22b
+        // and the receiver a226 (asked on col03, woken on col04); on the cable a22a and a225 (col02 /
+        // col03). Read 2026-12-10. Not confirmed on hardware.
+        Entry { family: Some("HECATE G3 Max".to_string()), ..hecate("HECATE G3 Max", &[0xa22b, 0xa226], 0xd0, "(?i)mi_03&col03", "(?i)mi_03&col04") },
+        Entry {
+            family: Some("HECATE G3 Max".to_string()),
+            wired: true,
+            ..hecate("HECATE G3 Max (cable)", &[0xa22a, 0xa225], 0xe0, "(?i)mi_03&col02", "(?i)mi_03&col03")
+        },
         // ATK NearLink mice and dongles (issue #129), as ATK's own hub reads them (hub.atk.pro
         // 3.2.34, EVISION controller, class qr extends Aee; read 2026-12-01): every id on collection
         // 0xFFB2/1; <request code lo hi> 1a = power info; the reply starts with the same request
@@ -220,11 +230,29 @@ pub(super) fn entries() -> Vec<Entry> {
             steps: vec![Step::new(pad(&[0x55, 0x65, 0x01], 64), mchose_status)],
             ..Entry::new("MCHOSE V9 PRO", "headset", 0x291d, &[0x385d])
         },
+        // ENDORFY Viro Wireless on its 2.4G receiver 3738:00ee (issue #401), as ENDORFY's own Viro
+        // Studio 1.0.0.4 reads it (C-Media's CmHidra SDK; read 2026-12-10): it writes 55 65 01 (64 bytes)
+        // to the collection with report 0x55 ("Set Battery HID") and takes 55 65 <level> <state> back,
+        // state 3 = charging, 0x1A = no level yet. The same C-Media message as the MCHOSE V9 PRO. Not
+        // confirmed on hardware.
+        Entry {
+            channel: Some(vec![Rule::page(0xff13).usage(0x01)]),
+            steps: vec![Step::new(pad(&[0x55, 0x65, 0x01], 64), mchose_status)],
+            ..Entry::new("ENDORFY Viro Wireless", "headset", 0x3738, &[0x00ee])
+        },
         Entry {
             channel: Some(vec![LOGITECH_CHANNEL]),
             steps: vec![hidpp_voltage_step([0x08, 0x0a], &G633_CURVE)],
-            ..Entry::new("Logitech G633, G733, G933", "headset", LOGITECH, &[0x0a5c, 0x0a89, 0x0a5b, 0x0a87, 0x0ab5, 0x0afe, 0x0b1f])
+            ..Entry::new("Logitech G633, G933", "headset", LOGITECH, &[0x0a5c, 0x0a89, 0x0a5b, 0x0a87])
         },
+    ]);
+    // The G733, one entry per model with its own G HUB curve (G733_CURVES, #402).
+    v.extend(G733_CURVES.iter().map(|(product_id, points)| Entry {
+        channel: Some(vec![LOGITECH_CHANNEL]),
+        steps: vec![hidpp_voltage_step([0x08, 0x0a], points)],
+        ..Entry::new("Logitech G733", "headset", LOGITECH, &[*product_id])
+    }));
+    v.extend([
         Entry {
             channel: Some(vec![Rule { interface: Some(3), ..LOGITECH_CHANNEL }]),
             steps: vec![hidpp_voltage_step([0x07, 0x01], &G533_CURVE)],
@@ -336,6 +364,35 @@ pub(super) fn entries() -> Vec<Entry> {
                 5,
             )],
             ..Entry::new("Razer BlackShark V2 Pro (2020), Nari, Barracuda X (2021)", "headset", 0x1532, &[0x0528, 0x051c, 0x0536])
+        },
+        // Razer Nari Essential dongle 1532:051e (issue #412; headset 051f). Synapse's device bundles register
+        // 051A, 051C and 051E as the same AudioAvneraDevice (A1mAssist/OpenSynapse, RazerAvnera65Protocol.cs,
+        // from Synapse 4's module): the Nari's request, reply FF 0F 05 FE 12 04 1F 08 05. Synapse shows byte 14
+        // (in steps 100/80/50/30/10; TaskbarVitals and ferloom razer_nari.rs read it too), not the millivolts,
+        // so that is the level here; millivolts are the fallback. Owner's scan has the Nari's collections.
+        // Not confirmed on hardware.
+        Entry {
+            channel: Some(vec![Rule::page(0xff00).usage(0x01)]),
+            steps: vec![avnera_step(
+                &[0xff, 0x0a, 0x00, 0xfd, 0x04, 0x12, 0xf1, 0x02, 0x05],
+                |f, _, _| {
+                    if f.len() < 15 || f[0] != 0xff || f[1] != 0x0f || f[3] != 0xfe {
+                        return None;
+                    }
+                    let mv = (u32::from(f[12]) << 8) | u32::from(f[13]);
+                    if mv == 0 {
+                        return Some(OFFLINE);
+                    }
+                    if f[11] == 0x06 {
+                        return Some(Fields::new(100, false).with_voltage(mv).into());
+                    }
+                    let level = if (1..=100).contains(&f[14]) { f[14] } else { from_voltage(f64::from(mv), &LI_ION) };
+                    Some(Fields::new(level, f[11] == 0x09).with_voltage(mv).into())
+                },
+                100,
+                5,
+            )],
+            ..Entry::new("Razer Nari Essential", "headset", 0x1532, &[0x051e])
         },
         // Razer BlackShark V3 X HyperSpeed, dongle and cable (HaloBattery blackshark_v3x.py, #280 on
         // hardware; everyoneexe/blackshark-linux PROTOCOL.md): feature report 7 on 0xFF82 only, XOR
@@ -635,7 +692,7 @@ mod tests {
     #[test]
     fn every_entry_is_found_for_each_id() {
         let mine = entries();
-        assert_eq!(mine.len(), 45);
+        assert_eq!(mine.len(), 52);
         for e in &mine {
             for &p in &e.product_ids {
                 let d = test_device(e.vendor_id, p, "", &[]);
@@ -705,11 +762,13 @@ mod tests {
     fn entries_keep_the_js_order_and_fields() {
         let mine = entries();
         let names: Vec<&str> = mine.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(&names[..13], &[
+        assert_eq!(&names[..15], &[
             "HECATE G5 Max",
             "HECATE G5 Max (dock base)",
             "HECATE G5 MAX v2",
             "HECATE G5 Max (cable)",
+            "HECATE G3 Max",
+            "HECATE G3 Max (cable)",
             "ATK X1 NearLink",
             "ATK X1 NearLink",
             "EWEADN DK87 / DK68 / DK75 / T75 (2.4 GHz receiver)",
@@ -720,15 +779,23 @@ mod tests {
             "SKN Ultra-Link 8K",
             "VGN (Keychron platform)",
         ]);
-        assert_eq!(names[43], "Lenovo Wireless VoIP Headset");
-        assert_eq!(names[44], "Logitech G321");
+        assert_eq!(names[50], "Lenovo Wireless VoIP Headset");
+        assert_eq!(names[51], "Logitech G321");
+        let v9 = names.iter().position(|n| *n == "MCHOSE V9 PRO").unwrap();
+        assert_eq!(names[v9 + 1..v9 + 3], ["ENDORFY Viro Wireless", "Logitech G633, G933"]);
+        let g633 = names.iter().position(|n| *n == "Logitech G633, G933").unwrap();
+        assert_eq!(names[g633 + 1..g633 + 5], ["Logitech G733", "Logitech G733", "Logitech G733", "Logitech G533"]);
+        let g733_ids: Vec<&[u16]> = mine[g633 + 1..g633 + 4].iter().map(|e| e.product_ids.as_slice()).collect();
+        assert_eq!(g733_ids, [&[0x0ab5][..], &[0x0afe], &[0x0b1f]], "JS Object.entries order: integer keys ascending");
+        let nari = names.iter().position(|n| *n == "Razer Nari Essential").unwrap();
+        assert_eq!(names[nari - 1], "Razer BlackShark V2 Pro (2020), Nari, Barracuda X (2021)", "table.js puts it right after");
         let wired: Vec<&str> = mine.iter().filter(|e| e.wired).map(|e| e.name.as_str()).collect();
-        assert_eq!(wired, ["HECATE G5 Max (cable)", "AJAZZ AJ159 NearLink (cable)", "Corsair HS80 RGB, Virtuoso XT (cable)", "Corsair SABRE v3 PRO (cable)", "ASUS ROG Strix Go 2.4 (cable)"]);
+        assert_eq!(wired, ["HECATE G5 Max (cable)", "HECATE G3 Max (cable)", "AJAZZ AJ159 NearLink (cable)", "Corsair HS80 RGB, Virtuoso XT (cable)", "Corsair SABRE v3 PRO (cable)", "ASUS ROG Strix Go 2.4 (cable)"]);
         assert!(mine.iter().all(|e| e.wake.is_some() == e.name.starts_with("HECATE")));
         assert_eq!(entry(0x1b1c, 0x0a62).family.as_deref(), Some("Corsair HS80 RGB, Virtuoso XT"));
         assert_eq!(entry(0x35bb, 0xa211).family.as_deref(), Some("HECATE G5 Max"));
         let kinds = |k: &str| mine.iter().filter(|e| e.kind == k).count();
-        assert_eq!((kinds("mouse"), kinds("headset")), (9, 34));
+        assert_eq!((kinds("mouse"), kinds("headset")), (9, 41));
         // the step options the JS sets
         let s = &entry(0x1532, 0x0528).steps[0];
         assert_eq!((s.via, s.report_id, s.length, s.wait_ms, s.tries), (Via::Feature, 0xff, 64, Some(100), Some(5)));
@@ -987,13 +1054,37 @@ mod tests {
         assert_eq!(parse(g733, &pad(&[0x11, 0xff, 0x04, 0x0a, 0x0f, 0xa0, 1], 20)), None);
         assert_eq!(parse(g733, &pad(&[0x11, 0xff, 0x08, 0x1a, 0x0f, 0xa0, 1], 20)), None);
         // 0x0fa0 = 4000 mV on the G633 curve (between 4100 = 100 and 3950 = 80: 86.67 -> 87)
-        assert_eq!(parse(g733, &pad(&[0x11, 0xff, 0x08, 0x0a, 0x0f, 0xa0, 0x03], 20)), fields(87, true, 4000));
+        let g633 = &entry(0x046d, 0x0a5c).steps[0];
+        assert_eq!(parse(g633, &pad(&[0x11, 0xff, 0x08, 0x0a, 0x0f, 0xa0, 0x03], 20)), fields(87, true, 4000));
+        // and on the 0ab5 G733's own curve (between 4001 = 80 and 3968 = 75: 79.85 -> 80)
+        assert_eq!(parse(g733, &pad(&[0x11, 0xff, 0x08, 0x0a, 0x0f, 0xa0, 0x03], 20)), fields(80, true, 4000));
+    }
+
+    // test/research-1210.test.js 'Logitech G733: G HUB curve per model (#402)'
+    #[test]
+    fn logitech_g733_g_hub_curve_per_model() {
+        let level = |product_id: u16, mv: u32| {
+            let e = entry(0x046d, product_id);
+            parse(&e.steps[0], &pad(&[0x11, 0xff, 0x08, 0x0a, (mv >> 8) as u8, (mv & 0xff) as u8, 0x01], 20))
+        };
+        let capacity = |product_id: u16, mv: u32| level(product_id, mv).and_then(|p| p.fields().and_then(|f| f.capacity));
+        assert_eq!(capacity(0x0afe, 3820), Some(83));
+        assert_eq!(capacity(0x0afe, 3802), Some(73));
+        assert_eq!(capacity(0x0afe, 3870), Some(100));
+        assert_eq!(capacity(0x0ab5, 3820), Some(50));
+        assert_eq!(capacity(0x0b1f, 3820), Some(55));
+        assert_eq!(level(0x0afe, 3400), Some(OFFLINE));
+        assert_eq!(capacity(0x0a5c, 3820), Some(54)); // the G633 keeps its curve
+        for id in [0x0ab5, 0x0afe, 0x0b1f] {
+            assert_eq!(entry(0x046d, id).name, "Logitech G733");
+        }
+        assert_eq!(entry(0x046d, 0x0a87).name, "Logitech G633, G933");
     }
 
     // test/protocols.test.js 'Logitech headsets convert voltage through the model curve'
     #[test]
     fn logitech_headsets_convert_voltage_through_the_model_curve() {
-        let g733 = &entry(0x046d, 0x0ab5).steps[0];
+        let g733 = &entry(0x046d, 0x0a5c).steps[0]; // the JS test moved to the G633 (f976486)
         let at = |mv: u32, state: u8| parse(g733, &pad(&[0x11, 0xff, 8, 0x0a, (mv >> 8) as u8, (mv & 0xff) as u8, state], 20));
         assert_eq!(at(4100, 1), fields(100, false, 4100));
         assert_eq!(at(3750, 1), fields(40, false, 3750));
@@ -1090,6 +1181,41 @@ mod tests {
         assert_eq!(id(&g733), Some("tabled"));
     }
 
+    // test/research-1210.test.js 'HECATE G3 Max (#453), ENDORFY Viro (#401), HUAWEI CD28-S (#319), MSI
+    // GM41 (#155)': the HECATE and ENDORFY parts (CD28-S in devices2, GM41 in msi_gm41.rs)
+    #[test]
+    fn hecate_g3_max_and_endorfy_viro() {
+        let hex = |s: &str| s.split_whitespace().map(|b| u8::from_str_radix(b, 16).unwrap()).collect::<Vec<u8>>();
+        let g3 = entry(0x35bb, 0xa22b);
+        assert_eq!((g3.name.as_str(), g3.family.as_deref()), ("HECATE G3 Max", Some("HECATE G3 Max")));
+        assert_eq!(request(&g3.steps[0]), [0xd0, 0x35, 0xbb, 0x01, 0x00]);
+        assert_eq!(parse(&g3.steps[0], &hex("d0 35 bb 04 00 01 5a 00")), Some(Part::new(90, false)));
+        assert!(!g3.wired);
+        assert_eq!(entry(0x35bb, 0xa226).name, "HECATE G3 Max");
+        let cable = entry(0x35bb, 0xa22a);
+        assert!(cable.wired);
+        assert_eq!((cable.name.as_str(), cable.family.as_deref()), ("HECATE G3 Max (cable)", Some("HECATE G3 Max")));
+        assert_eq!(request(&cable.steps[0])[0], 0xe0);
+        assert_eq!(entry(0x35bb, 0xa225).name, "HECATE G3 Max (cable)");
+        // the collections HECATE's device files name
+        let path = |e: &Entry| match &e.channel.as_ref().unwrap()[0].path {
+            Some(re) => re.as_str().to_string(),
+            None => String::new(),
+        };
+        let wake = |e: &Entry| e.wake.as_ref().unwrap().channel[0].path.as_ref().map(|re| re.as_str().to_string());
+        assert_eq!((path(g3), wake(g3).as_deref()), ("(?i)mi_03&col03".to_string(), Some("(?i)mi_03&col04")));
+        assert_eq!((path(cable), wake(cable).as_deref()), ("(?i)mi_03&col02".to_string(), Some("(?i)mi_03&col03")));
+
+        let viro = entry(0x3738, 0x00ee);
+        assert_eq!((viro.name.as_str(), viro.kind), ("ENDORFY Viro Wireless", "headset"));
+        assert_eq!(request(&viro.steps[0])[..4], [0x55, 0x65, 0x01, 0x00]);
+        assert_eq!(request(&viro.steps[0]).len(), 64);
+        assert_eq!(parse(&viro.steps[0], &hex("55 65 4b 02")), Some(Part::new(75, false)));
+        assert_eq!(parse(&viro.steps[0], &hex("55 65 32 03")), Some(Part::new(50, true)));
+        let rule = &viro.channel.as_ref().unwrap()[0];
+        assert_eq!((rule.usage_page, rule.usage), (Some(0xff13), crate::drivers::table::UsageRule::Is(0x01)));
+    }
+
     // test/check-1201b.test.js 'Barracuda X (2021) 0536 takes the Avnera read; EPOS BTD 800 reads
     // the Capricorn battery datagram'
     #[test]
@@ -1126,6 +1252,35 @@ mod tests {
         assert_eq!(parse(s, &reply(0x06, 3800)), fields(100, false, 3800));
         assert_eq!(parse(s, &reply(0x09, 3755)), fields(46, true, 3755));
         assert_eq!(parse(s, &reply(0x01, 3000)), fields(0, false, 3000));
+    }
+
+    // test/check-1203 'Razer Nari Essential 1532:051e (#412): the level Synapse shows (byte 14), millivolts as fallback'
+    #[test]
+    fn razer_nari_essential_reads_byte_14_millivolts_as_fallback() {
+        let d = test_device(0x1532, 0x051e, "Razer Hid Interface", &[(0xff00, 0x01)]);
+        let e = find(&d).unwrap();
+        assert_eq!(e.name, "Razer Nari Essential");
+        let s = &e.steps[0];
+        assert_eq!(s.via, Via::Feature);
+        assert_eq!(&request(s)[..9], &[0xff, 0x0a, 0x00, 0xfd, 0x04, 0x12, 0xf1, 0x02, 0x05]);
+        // Modzeleczek/RazerNariBatteryLevel's Synapse capture (64 bytes, zero-padded): 3552 mV, byte 14 = 30.
+        let reply = frame(&[0xff, 0x0f, 0x05, 0xfe, 0x12, 0x04, 0x1f, 0x08, 0x05, 0x03, 0x05, 0x02, 0x0d, 0xe0, 0x1e]);
+        assert_eq!(parse(s, &reply), fields(30, false, 3552));
+        let mut off = reply.clone();
+        off[12] = 0;
+        off[13] = 0;
+        assert_eq!(parse(s, &off), Some(OFFLINE));
+        // byte 14 out of range: the millivolts; charge complete: 100
+        let mut no_level = reply.clone();
+        no_level[14] = 0;
+        assert_eq!(parse(s, &no_level), fields(from_voltage(3552.0, &LI_ION), false, 3552));
+        let mut full = reply.clone();
+        full[11] = 0x06;
+        assert_eq!(parse(s, &full), fields(100, false, 3552));
+        let mut charging = reply;
+        charging[11] = 0x09;
+        assert_eq!(parse(s, &charging), fields(30, true, 3552));
+        assert_eq!(parse(s, &frame(&[0xff, 0x0f, 0x05, 0xfe])[..14]), None, "too short");
     }
 
     // test/headsets-2026-11-27.test.js 'Razer BlackShark V3 X: feature report 7, checksum over bytes 3-60'

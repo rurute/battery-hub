@@ -3,17 +3,20 @@
 //! is right, so an owner can confirm it in one click. Add every new device here; take it out once
 //! someone confirms it (and drop "not confirmed yet" from the README and the site).
 //!
-//! Port of src/main/hid/unconfirmed.js (upgrade-electron 9c9d46a).
+//! Port of src/main/hid/unconfirmed.js (upgrade-electron 6f0fc94).
 
 /// 'vvvv:pppp' (lowercase hex), as in unconfirmed.js IDS.
 pub const IDS: &[&str] = &[
+    "093a:eb01", // Ninjutso TEN / TEN AIR receiver (#445, table.js)
     "03f0:018b", // HyperX Cloud II Wireless HP-era dongle (README, CHANGELOG, table.js)
     "04a5:800a", // BenQ ZOWIE DW mice 4K receiver (README, CHANGELOG, zowie.js)
     "04a5:800d", // BenQ ZOWIE EC-DW cable (README, CHANGELOG, zowie.js)
     "056d:c077", // EWEADN DK87/DK68/DK75/T75 receiver (README, CHANGELOG, table.js)
-    "05ac:024f", // AJAZZ AF82 2.4G dongle (CHANGELOG, table.js)
+    "05ac:024f", // AULA S75 Pro on its 2.4G dongle (#81, table.js); the AJAZZ AF82 on this id is confirmed
     "03f0:0ac1", // HyperX Cloud Flight 2 Wireless (#150, table.js)
     "046d:0b39", // Logitech G321 LIGHTSPEED receiver (#84, table.js)
+    "0b05:18e5", // ASUS ROG Chakram receiver (#437, table.js, quarters)
+    "0b05:18e3", // ASUS ROG Chakram cable (#437)
     "0b05:1949", // ASUS ROG Strix Impact II Wireless (README, CHANGELOG, table.js)
     "0b05:1ad3", // ASUS ROG Cetra SpeedNova (README, CHANGELOG, ledger)
     "0b05:1afa", // ASUS ROG Delta II
@@ -29,7 +32,6 @@ pub const IDS: &[&str] = &[
     "1038:225d", // SteelSeries Arctis Nova Pro Wireless (table.js 'Not confirmed on hardware here'; unsure, README may list plain)
     "10f5:5002", // Turtle Beach Burst II Air cable (README, CHANGELOG, turtle-beach.js)
     "10f5:5004", // Turtle Beach Burst II Air receiver (README, CHANGELOG, turtle-beach.js)
-    "1532:00a4", // Razer Mouse Dock Pro (README, CHANGELOG, razer-devices.js)
     "1532:052c", // Razer Kraken V3 Pro
     "1532:0536", // Razer Barracuda X (2021) 2.4 GHz dongle (README, CHANGELOG, table.js)
     "1532:0550", // Razer Barracuda X (2022) dongles, own request (CHANGELOG 'not confirmed here yet', barracuda-x.js; unsure, README lists it plain)
@@ -51,15 +53,45 @@ pub const IDS: &[&str] = &[
     "1b1c:1b50", // CORSAIR K63 Wireless receiver (README, CHANGELOG, corsair-nxp.js)
     "24ae:14a1", // Rapoo VT0 Air MAX dongle (#388, rapoo.js)
     "24ae:46a1", // Rapoo VT0 Air MAX on its cable (#388, rapoo.js)
+    "24ae:186a", // Rapoo MT760PRO NearLink receiver (#413, rapoo.js BB frame)
+    "24ae:1905", // Rapoo V700DIY-98 receiver (#439, rapoo.js BD frame)
+    "24ae:1906", // Rapoo V700-DIY 87 receiver (#446, rapoo.js BD frame)
+    "258a:2033", // Glorious Model O 2 PRO 1K receiver (#423, sinowealth.js)
+    "258a:2034", // Glorious Model D 2 PRO 1K receiver (#423, sinowealth.js)
+    "258a:2035", // Glorious Model O 2 PRO 4K/8K receiver (#423, sinowealth.js)
+    "258a:2036", // Glorious Model D 2 PRO 4K/8K receiver (#423, sinowealth.js)
+    "258a:2039", // Glorious Series 2 PRO receiver (#423, sinowealth.js)
+    "258a:2019", // Glorious Model O 2 PRO 1K cable (#423, sinowealth.js)
+    "258a:201a", // Glorious Model D 2 PRO 1K cable (#423, sinowealth.js)
+    "258a:201b", // Glorious Model O 2 PRO 4K/8K cable (#423, sinowealth.js)
+    "258a:201c", // Glorious Model D 2 PRO 4K/8K cable (#423, sinowealth.js)
+    "258a:201d", // Glorious Series 2 PRO cable (#423, sinowealth.js)
     "260d:1174", // DAREU A950 Air (#392, kysona.js since 2.0.10)
     "260d:1175", // DAREU A950 Air receiver (#392, kysona.js)
+    "25a7:2420", // Akko 2.4G Wireless Keyboard receiver (#456, Akko web driver FD/FB feature report 0)
+    "25a7:fa4a", // Ardor Gaming Renegade receiver (#406, kysona.js tenths)
     "25a7:fa07", // Redragon M901P-KS receiver/cable (CHANGELOG 2.0.11 'not confirmed yet', ledger; README no longer marks it; unsure)
     "25a7:fa08", // Redragon M901P-KS receiver/cable (CHANGELOG 2.0.11 'not confirmed yet', ledger; README no longer marks it; unsure)
     "33e4:3908", // G-Wolves VUK cable (README, CHANGELOG, table.js)
-    "33e4:3917", // G-Wolves VUK 8K Receiver-N (README, CHANGELOG, table.js)
     "3554:fc0a", // Zebronics receiver: level only ever seen at 100 % (table.js, TaskbarVitals)
     "3537:100f", // GameSir Nova 2 Lite / Nova 2 / Nova Lite receiver and cable (README, CHANGELOG, table.js)
-    "3537:1040", // GameSir Nova Lite 2 (said by other projects; README, table.js)
+    "260d:0042", // DAREU 2.4G receiver, TG firmware (#434, table.js, dr.dareu.com)
+    "39a5:3ff1", // Misiom Alpha Pro through Misiom's audio driver (#421, SystemBatteries.cs, card id audio:39a5:3ff1)
+    "37d7:6001", // Flydigi Controller Charging Dock 2 Pro (#373, controllers.js, Space Station 4.2.3.1)
+    "3206:7015", // Misiom Scorpio through Misiom's audio driver (#451, SystemBatteries.cs, card id audio:3206:7015)
+    "35bb:a22b", // HECATE G3 Max dock base (#453, table.js, HECATE 1.2.0 / 5.1.3)
+    "35bb:a226", // HECATE G3 Max receiver (#453)
+    "35bb:a22a", // HECATE G3 Max dock edition on its cable (#453)
+    "35bb:a225", // HECATE G3 Max on its cable (#453)
+    "3738:00ee", // ENDORFY Viro Wireless (#401, table.js, Viro Studio 1.0.0.4)
+    "0db0:0d4c", // MSI GM41 receiver (#155, msi-gm41.js, MSI Center 2.0.76)
+    "0db0:0d4b", // MSI GM41 on its cable (#155)
+    "12d1:10db", // HUAWEI CD28-S NearLink receiver (#319, table.js, HUAWEI GoPlay 13.0.5.185)
+    "258a:0150", // BASIKE BA-KEY391 / RK receiver (#89, compx, RK Keyboard Software 4.6)
+    "3299:2736", // KRUX Drox dongle (#332, PMO AA frames from Krux's web driver)
+    "372e:106c", // keyboards on BY Tech's 8K Wireless Receiver (#273, bytech-8k.js, AULA HUB)
+    "373b:11ff", // ATK YOGO 75 PRO 2.4G dongle (#444, table.js, ATK HUB)
+    "3537:103e", // GameSir Super Nova receiver (#430, table.js)
     "3537:1098", // GameSir Nova 2 Lite / Nova 2 / Nova Lite receiver and cable (README, CHANGELOG, table.js)
     "35bb:d3fb", // HECATE G3M PRO receiver (#391, kysona.js)
     "35bb:a00b", // HECATE G5 Max receiver
@@ -76,7 +108,10 @@ pub const IDS: &[&str] = &[
     "379a:0921", // Icefall PRO G375, I-CHIP (#297, table.js)
     "379a:a006", // HATOR HELLYBERRY HK75WL dongle (README, CHANGELOG, compx.js)
     "3837:3033", // MCHOSE G75 V2/G87 V2/K87S/K99 V3 2.4G receiver, command 5 (CHANGELOG, table.js; unsure, README lists it plain)
+    "3837:4245", // MCHOSE G3 V2 / G3 V2 Pro receiver (#443, yjx.js)
+    "3837:418c", // MCHOSE G3 V2 / G3 V2 Pro on its cable (#443, yjx.js)
     "3837:6013", // MCHOSE R9 headset (README, CHANGELOG, table.js)
+    "3837:600d", // MCHOSE V9 Turbo headset dongle (#442, table.js)
     "391d:2a03", // VGN V98Pro V4 2.4G dongles (README, CHANGELOG, table.js)
     "391d:2a04", // VGN V98Pro V4 2.4G dongles (README, CHANGELOG, table.js)
     "391d:2a0a", // VGN V98Pro V4 2.4G dongles (README, CHANGELOG, table.js)
@@ -91,8 +126,13 @@ pub const IDS: &[&str] = &[
 
 /// 'vvvv:pppp' (lowercase hex) for a saved device id ("vendor:product:serial", decimal), or None for
 /// a device that isn't a USB one (Bluetooth, Xbox wireless). unconfirmed.js hardwareOf:
-/// `/^(\d+):(\d+)(?::|$)/`.
+/// `/^(\d+):(\d+)(?::|$)/`; a device read through its maker's audio driver, "audio:vvvv:pppp"
+/// (dddee42), is that id.
 pub fn hardware_of(device_id: &str) -> Option<String> {
+    if let Some(hw) = device_id.strip_prefix("audio:") {
+        let hex = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        return hw.split_once(':').filter(|(v, p)| hex(v) && hex(p)).map(|_| hw.to_string());
+    }
     let mut parts = device_id.splitn(3, ':');
     let vendor = parts.next()?;
     let product = parts.next()?;
@@ -144,8 +184,39 @@ mod tests {
         }
     }
 
+    // upgrade-electron 63d261c..094dd7c (2026-12-09): the new devices are asked about; the Razer Nari
+    // Essential is confirmed by its owner (#412) and GameSir 3537:1040 is no longer read (#428, #438).
+    #[test]
+    fn the_devices_added_on_2026_12_09_are_asked_about() {
+        for id in ["093a:eb01", "24ae:1905", "24ae:1906", "260d:0042", "373b:11ff", "3837:4245", "3837:418c", "3837:600d"] {
+            assert!(IDS.contains(&id), "{id}");
+        }
+        assert!(!IDS.contains(&"1532:051e") && !IDS.contains(&"3537:1040"));
+    }
+
+    // upgrade-electron f976486 (2026-12-10): the BASIKE / RK receiver, KRUX Drox and the AULA 8K receiver.
+    #[test]
+    fn the_devices_added_on_2026_12_10_are_asked_about() {
+        for id in ["258a:0150", "3299:2736", "372e:106c"] {
+            assert!(IDS.contains(&id), "{id}");
+        }
+    }
+
+    // test/research-1210 'Misiom Alpha Pro through Misiom's driver is a Windows route and not
+    // confirmed yet (#421)'; unconfirmed.js hardwareOf `/^audio:([0-9a-f]{4}:[0-9a-f]{4})$/`
+    #[test]
+    fn a_device_read_through_its_makers_audio_driver_is_its_usb_id() {
+        assert_eq!(hardware_of("audio:39a5:3ff1").as_deref(), Some("39a5:3ff1"));
+        assert_eq!(hardware_of("audio:39A5:3ff1"), None, "lowercase only, as the JS pattern");
+        assert_eq!(hardware_of("audio:39a5:3ff1:0"), None);
+        assert_eq!(hardware_of("audio:39a5"), None);
+        assert_eq!(hardware_of("audio:"), None);
+        assert!(is_unconfirmed("audio:39a5:3ff1"));
+        assert!(is_unconfirmed("audio:3206:7015"));
+    }
+
     #[test]
     fn the_list_matches_unconfirmed_js() {
-        assert_eq!(IDS.len(), 80);
+        assert_eq!(IDS.len(), 115);
     }
 }

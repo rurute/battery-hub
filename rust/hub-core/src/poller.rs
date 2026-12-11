@@ -93,6 +93,8 @@ pub struct WinDevice {
     pub connected: bool,
     /// "keyboard" or "mouse": what Windows made of a Bluetooth device (issue #378).
     pub device_type: Option<String>,
+    /// Whether it charges, when the reader says (Apple and XP-Pen over Bluetooth LE).
+    pub charging: Option<bool>,
 }
 
 /// The Windows battery watcher the poller reads Windows routes from (system-batteries.js API).
@@ -168,7 +170,9 @@ pub enum Command {
     Headset { id: String, msg: HeadsetMsg },
     /// Run something that needs the HID devices to itself (a calibration scan, the Add device
     /// list). It gets the HID handle and a fresh device list (fresh = receivers asked again).
-    WithHid { fresh: bool, job: HidJob },
+    /// `started`, if given, hears when the poller thread takes it up (before the device list), so
+    /// a caller can time the work itself apart from the wait behind a poll.
+    WithHid { fresh: bool, started: Option<Sender<()>>, job: HidJob },
 }
 
 /// The poller thread's handle.
@@ -194,6 +198,7 @@ impl PollerHandle {
         let (tx, rx) = mpsc::channel();
         self.send(Command::WithHid {
             fresh,
+            started: None,
             job: Box::new(move |hid, live| {
                 let _ = tx.send(job(hid, live));
             }),
@@ -389,7 +394,10 @@ impl Poller {
                 HeadsetMsg::Reading { capacity, charging } => self.on_headset_reading(&id, Reading { capacity, charging, voltage_mv: None, parts: None }),
                 HeadsetMsg::Status(state) => self.on_headset_status(&id, &state),
             },
-            Command::WithHid { fresh, job } => {
+            Command::WithHid { fresh, started, job } => {
+                if let Some(started) = started {
+                    let _ = started.send(());
+                }
                 if fresh {
                     self.invalidate_live_cache();
                 }
@@ -785,7 +793,14 @@ impl Poller {
         }
         match self.windows.get(id) {
             Some(found) if found.connected => match found.capacity {
-                Some(capacity) => Attempt { status: "ok", reading: Some(Reading::level(capacity)), bluetooth: found.kind == "bluetooth", ..Default::default() },
+                // eef765b: a reader that knows whether it charges passes that on.
+                Some(capacity) => {
+                    let reading = match found.charging {
+                        Some(charging) => Reading::new(capacity, charging),
+                        None => Reading::level(capacity),
+                    };
+                    Attempt { status: "ok", reading: Some(reading), bluetooth: found.kind == "bluetooth", ..Default::default() }
+                }
                 None => Attempt { status: "no-candidates", ..Default::default() },
             },
             // "bluetooth" covers the Windows Bluetooth scan (bt:) and the LE reader (ble:); xinput
@@ -823,6 +838,7 @@ impl Poller {
     fn poll_all_devices(&mut self, only: Option<&[String]>, system_scan: &mut Option<JoinHandle<()>>) {
         let mut live = self.live_devices(false);
         self.reconcile(&live);
+        name_unknown_cards(&mut self.store.lock().unwrap(), &live);
         let saved = self.cards();
         let system_ids = |c: &Card| routes_of(c).iter().any(|r| identity::is_windows_route(&r.id));
         let uses_windows = saved.iter().any(|c| !c.hidden && system_ids(c));
@@ -994,10 +1010,20 @@ impl Poller {
                 } else {
                     let expected = is_expected_failure(&message, current.last_reading_at.is_some_and(|t| t != 0.0));
                     let failed = if expected { 0 } else { current.failed_reads + 1 };
+                    // A device whose receiver gives no level at all: an old reading (the 1EA7 link
+                    // flag read as a percent before 2.1.0) would only mislead.
+                    let forget = gives_no_level(&message) && current.last_reading.is_some();
+                    if forget {
+                        self.trend.remove(&id);
+                    }
                     let card = self.upsert(&id, |c| {
                         c.last_error = Some(message.clone());
                         c.online = Some(true);
                         c.failed_reads = failed;
+                        if forget {
+                            c.last_reading = None;
+                            c.last_reading_at = None;
+                        }
                     });
                     self.emit(&card);
                     if is_napping(&message, current.last_reading_at, now) {
@@ -1011,6 +1037,22 @@ impl Poller {
             self.nap = Some((Instant::now() + NAP_RECHECK, napping));
         }
     }
+}
+
+/// poller.js: a card saved as "Unknown device" takes the name the device list now gives it (Razer
+/// ids, #336). Only cards that exist; nothing is emitted (the next reading shows it).
+fn name_unknown_cards(store: &mut Store, live: &[LogicalDevice]) {
+    for d in live {
+        let unknown = store.get(&d.id).is_some_and(|c| c.product.as_deref() == Some("Unknown device"));
+        if unknown && d.product != "Unknown device" {
+            store.upsert(&d.id, |c| c.product = Some(d.product.clone()));
+        }
+    }
+}
+
+/// poller.js `/ no battery level /`: the device answers but its receiver passes no level on.
+fn gives_no_level(message: &str) -> bool {
+    message.contains(" no battery level ")
 }
 
 /// poller.js `isClaimed(device)`: a connected device that already belongs to a card, so Add
@@ -1051,6 +1093,28 @@ mod tests {
         assert!(is_napping("mouse is off", Some((now - 30_000) as f64), now));
         assert!(!is_napping("mouse is asleep", Some((now - 30_000) as f64), now));
         assert!(!is_away("timeout waiting for battery response", Some(1.0), now));
+    }
+
+    // poller.js pollAllDevices (#336, #447): saved "Unknown device" cards take the new name; a
+    // receiver that gives no level is told by its message
+    #[test]
+    fn unknown_device_cards_take_the_name_the_device_list_gives() {
+        let mut store = Store::in_memory(serde_json::json!({ "uiV2": true, "devices": {
+            "5426:164:": { "product": "Unknown device" },
+            "5426:165:": { "product": "My dock" },
+            "1:2:": { "product": "Unknown device" }
+        }}));
+        let live = |id: &str, product: &str| LogicalDevice { id: id.into(), ..crate::device::test_device(0x1532, 0x00a4, product, &[]) };
+        let devices = [live("5426:164:", "Razer Mouse Dock Pro"), live("5426:165:", "Razer Mouse Dock Pro"), live("1:2:", "Unknown device"), live("9:9:", "Razer X")];
+        name_unknown_cards(&mut store, &devices);
+        let product = |id: &str| store.get(id).and_then(|c| c.product);
+        assert_eq!(product("5426:164:").as_deref(), Some("Razer Mouse Dock Pro"));
+        assert_eq!(product("5426:165:").as_deref(), Some("My dock")); // a name of its own stays
+        assert_eq!(product("1:2:").as_deref(), Some("Unknown device"));
+        assert!(store.get("9:9:").is_none()); // no card is made
+        assert!(gives_no_level("mouse gives no battery level over this receiver"));
+        assert!(gives_no_level("keyboard gives no battery level over its 2.4 GHz dongle"));
+        assert!(!gives_no_level("mouse is not answering"));
     }
 
     #[test]
@@ -1102,6 +1166,7 @@ mod tests {
             capacity: Some(60),
             connected,
             device_type: None,
+            charging: (kind == "xinput").then_some(false),
         };
         let windows = SomeWindows(vec![entry("bt:A", "bluetooth", true), entry("ble:B", "bluetooth", false), entry("xinput:0", "xinput", true)]);
         let store = Arc::new(Mutex::new(Store::in_memory(serde_json::json!({"uiV2": true}))));
@@ -1115,6 +1180,9 @@ mod tests {
         let pad = p.read_windows_route("xinput:0");
         assert_eq!(pad.status, "ok");
         assert!(!pad.bluetooth);
+        // eef765b: a reader that says whether it charges passes it on; one that doesn't, doesn't
+        assert_eq!(pad.reading.unwrap().charging, Some(false));
+        assert_eq!(bt.reading.unwrap().charging, None);
         // A sleeping LE device: what Windows remembers, and that it is a Bluetooth entry.
         assert_eq!(p.read_windows_route("ble:B").remembered, Some((60, true)));
         // An earlier "not here" doesn't lend its route to a later reading, nor the other way.
