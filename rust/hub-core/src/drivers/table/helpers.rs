@@ -337,6 +337,17 @@ pub const G633_CURVE: [(f64, f64); 8] = [
     (3450.0, 5.0),
     (3300.0, 0.0),
 ];
+/// table.js `G733_CURVES`: the G733's own curves, one per model, from G HUB's battery models
+/// (battery_0afe.xml, battery.xml in the g733_0ab5 and g733_0b1f depots, read 2026-12-10, issue #402):
+/// state of charge = 1 - the energy used down to that voltage / the total, sampled at 5 % steps
+/// (within 3 points of the full tables). G HUB also averages samples and learns an offset, so it can
+/// differ by a few percent. In JS key order (`Object.entries` lists integer keys ascending), which
+/// is the order of the table entries.
+pub const G733_CURVES: [(u16, [(f64, f64); 21]); 3] = [
+    (0x0ab5, [(4175.0, 100.0), (4127.0, 95.0), (4086.0, 90.0), (4054.0, 85.0), (4001.0, 80.0), (3968.0, 75.0), (3944.0, 70.0), (3914.0, 65.0), (3875.0, 60.0), (3840.0, 55.0), (3818.0, 50.0), (3800.0, 45.0), (3783.0, 40.0), (3771.0, 35.0), (3759.0, 30.0), (3744.0, 25.0), (3725.0, 20.0), (3695.0, 15.0), (3675.0, 10.0), (3630.0, 5.0), (3341.0, 0.0)]),
+    (0x0afe, [(3871.0, 100.0), (3850.0, 95.0), (3836.0, 90.0), (3825.0, 85.0), (3814.0, 80.0), (3805.0, 75.0), (3797.0, 70.0), (3790.0, 65.0), (3783.0, 60.0), (3777.0, 55.0), (3768.0, 50.0), (3755.0, 45.0), (3745.0, 40.0), (3736.0, 35.0), (3725.0, 30.0), (3709.0, 25.0), (3688.0, 20.0), (3683.0, 15.0), (3678.0, 10.0), (3626.0, 5.0), (3460.0, 0.0)]),
+    (0x0b1f, [(4107.0, 100.0), (4063.0, 95.0), (4024.0, 90.0), (3978.0, 85.0), (3961.0, 80.0), (3934.0, 75.0), (3902.0, 70.0), (3860.0, 65.0), (3837.0, 60.0), (3819.0, 55.0), (3804.0, 50.0), (3791.0, 45.0), (3780.0, 40.0), (3769.0, 35.0), (3752.0, 30.0), (3734.0, 25.0), (3719.0, 20.0), (3693.0, 15.0), (3681.0, 10.0), (3640.0, 5.0), (3309.0, 0.0)]),
+];
 pub const GPRO_CURVE: [(f64, f64); 6] = [(4150.0, 100.0), (3830.0, 50.0), (3780.0, 30.0), (3740.0, 20.0), (3670.0, 5.0), (3320.0, 0.0)];
 
 /// HID++ 11 FF <feature index> <function> asking a Logitech headset for its voltage. HeadsetControl
@@ -603,16 +614,24 @@ pub fn nuphy_offset(reading: &Partial) -> u16 {
     mode.wrapping_mul(64).wrapping_add(32) as u16
 }
 
+/// What the NuPhy U1 dongle's refusal means (the AK820 Pro's words too).
+pub const NUPHY_NO_LEVEL: &str = "keyboard gives no battery level over its 2.4 GHz dongle";
+
+/// table.js `nuphyRefused`: the U1 dongle 19f5:2620 refuses NuPhy IO's reads: on a real Air75 V3
+/// ISO Dongle it answered GetBase and GetFunc (offsets 20, 60, A0) with AA <cmd> FF <the request's
+/// bytes 3-7> and no data, and pushed nothing (found by fanatic789, PR #450).
+pub fn nuphy_refused(f: &[u8], cmd: u8, product_id: u16) -> bool {
+    product_id == 0x2620 && f.len() >= 3 && f[0] == 0xaa && f[1] == cmd && f[2] == 0xff
+}
+
 /// NuPhy IO's GetFunc 05 reply for the battery byte at offset `off` (see the NuPhy entry):
 /// AA 05 00 <sum of bytes 4..> 01 <off lo> <off hi> 00 <value>: percent in bits 0-6, charging in
-/// bit 7. JS default `off` 0x20 (mode 0).
-///
-/// Note for the NuPhy entry's fallback step (`parse: nuphyBattery`, used bare): tabled.js calls a
-/// parse as `parse(frame, productId, reading)`, so there `off` is the product id, not 0x20, and the
-/// reply to the 0x20 request never matches (for a011, 8f01 and 2620 alike). test/scan-1129 calls
-/// that parse with the frame alone, so it gets 0x20. `|f, _, _| nuphy_battery(f, 0x20)` is what the
-/// request asks for; `|f, pid, _| nuphy_battery(f, pid)` is what the Electron app does at run time.
-pub fn nuphy_battery(f: &[u8], off: u16) -> Option<Part> {
+/// bit 7. JS default `off` 0x20 (mode 0). The U1 dongle's refusal fails the read
+/// ([`NUPHY_NO_LEVEL`], JS throws it).
+pub fn nuphy_battery(f: &[u8], off: u16, product_id: u16) -> Option<Part> {
+    if nuphy_refused(f, 0x05, product_id) {
+        return Some(Part::fail(NUPHY_NO_LEVEL));
+    }
     if f.len() < 9
         || f[0] != 0xaa
         || f[1] != 0x05
@@ -906,6 +925,33 @@ pub fn ninjutso_step(command: u8, parse: impl Fn(u8) -> Option<Part> + Send + Sy
     })
 }
 
+/// table.js `NINJUTSO_CHANNELS`: report 6 on 0xFF01, then 0xFF00, then 0xFF02 (Windows refused it
+/// on a receiver's 0xFF01, #379).
+pub fn ninjutso_channels() -> Vec<Rule> {
+    vec![Rule::page(0xff01), Rule::page(0xff00), Rule::page(0xff02)]
+}
+
+/// table.js `NINJUTSO_STEPS`: 06 12 the level, 06 11 charging (NinjaForce: any non-zero value is
+/// charging).
+pub fn ninjutso_steps() -> Vec<Step> {
+    vec![
+        ninjutso_step(0x12, |v| (1..=100).contains(&v).then(|| Part::level(v))),
+        ninjutso_step(0x11, |v| Some(Part::charging(v != 0))),
+    ]
+}
+
+/// table.js `NINJUTSO_ONLINE`: receivers first ask 06 13 whether the mouse is online (1).
+pub fn ninjutso_online() -> Step {
+    ninjutso_step(0x13, |v| Some(if v == 1 { Part::empty() } else { OFFLINE }))
+}
+
+/// table.js `[NINJUTSO_ONLINE, ...NINJUTSO_STEPS]`.
+pub fn ninjutso_receiver_steps() -> Vec<Step> {
+    let mut steps = vec![ninjutso_online()];
+    steps.extend(ninjutso_steps());
+    steps
+}
+
 /// JS `deluxSeq`: the sequence byte of [`delux_request`] (module state).
 static DELUX_SEQ: AtomicU8 = AtomicU8::new(0);
 
@@ -916,30 +962,35 @@ pub fn delux_request() -> Vec<u8> {
     pad(&[0x0c, 0x01, 0x20, 0x00, seq], 33)
 }
 
+/// One [`ASUS_MICE`] row: `(wireless, cable, name, interface, 64-byte cable report, level in quarters)`.
+pub type AsusMouseRow = (Option<u16>, Option<u16>, &'static str, i32, bool, bool);
+
 /// ASUS ROG and TUF mice in G-Helper's lists (AsusMouse.cs, Models/*.cs) with a percent-level
 /// battery, read like the Gladius III AimPoint: 12 07 on interface N, page 0xFF01 when Windows shows
 /// it, else the interface's collection. Some take a 64-byte report on the cable (+ in G-Helper).
-/// `(wireless, cable, name, interface, 64-byte cable report)`.
-pub const ASUS_MICE: &[(Option<u16>, Option<u16>, &str, i32, bool)] = &[
-    (Some(0x1a1a), Some(0x1a18), "ROG Chakram X", 0, false),
-    (Some(0x197f), Some(0x197d), "ROG Gladius III Wireless", 0, false),
-    (None, Some(0x1a70), "ROG Gladius III AimPoint", 0, false),
-    (Some(0x1b0c), Some(0x1b0a), "ROG Gladius III AimPoint EVA-02", 0, false),
-    (Some(0x1a94), Some(0x1a92), "ROG Harpe Ace Aim Lab Edition", 0, false),
-    (None, Some(0x1b67), "ROG Harpe Ace Extreme", 0, false),
-    (None, Some(0x1b63), "ROG Harpe Ace Mini", 0, true),
-    (None, Some(0x1c69), "ROG Harpe II Ace", 0, true),
-    (None, Some(0x1b16), "ROG Keris II Ace", 0, false),
-    (None, Some(0x1c0c), "ROG Keris II Origin", 0, true),
-    (None, Some(0x1d4c), "ROG Keris II Origin", 0, true),
-    (Some(0x1a68), Some(0x1a66), "ROG Keris Wireless AimPoint", 0, false),
-    (Some(0x1a24), None, "ASUS MD200", 2, false),
-    (Some(0x1cd3), Some(0x1cd5), "ProArt MD301", 3, false),
-    (Some(0x1979), Some(0x1977), "ROG Spatha X", 0, false),
-    (Some(0x19f4), None, "TUF Gaming M4 Wireless", 0, false),
-    (Some(0x1a8d), None, "TX Gaming Mouse", 0, false),
-    (Some(0x1af5), Some(0x1af3), "TX Gaming Mouse Mini", 0, false),
-    (Some(0x1c57), Some(0x1c56), "TUF Gaming Mini Miku Edition", 0, false),
+/// `(wireless, cable, name, interface, 64-byte cable report, level in quarters)`.
+pub const ASUS_MICE: &[AsusMouseRow] = &[
+    (Some(0x1a1a), Some(0x1a18), "ROG Chakram X", 0, false, false),
+    // The first ROG Chakram (G-Helper Chakram.cs, #437): receiver 18e5, cable 18e3; level in quarters.
+    (Some(0x18e5), Some(0x18e3), "ROG Chakram", 0, false, true),
+    (Some(0x197f), Some(0x197d), "ROG Gladius III Wireless", 0, false, false),
+    (None, Some(0x1a70), "ROG Gladius III AimPoint", 0, false, false),
+    (Some(0x1b0c), Some(0x1b0a), "ROG Gladius III AimPoint EVA-02", 0, false, false),
+    (Some(0x1a94), Some(0x1a92), "ROG Harpe Ace Aim Lab Edition", 0, false, false),
+    (None, Some(0x1b67), "ROG Harpe Ace Extreme", 0, false, false),
+    (None, Some(0x1b63), "ROG Harpe Ace Mini", 0, true, false),
+    (None, Some(0x1c69), "ROG Harpe II Ace", 0, true, false),
+    (None, Some(0x1b16), "ROG Keris II Ace", 0, false, false),
+    (None, Some(0x1c0c), "ROG Keris II Origin", 0, true, false),
+    (None, Some(0x1d4c), "ROG Keris II Origin", 0, true, false),
+    (Some(0x1a68), Some(0x1a66), "ROG Keris Wireless AimPoint", 0, false, false),
+    (Some(0x1a24), None, "ASUS MD200", 2, false, false),
+    (Some(0x1cd3), Some(0x1cd5), "ProArt MD301", 3, false, false),
+    (Some(0x1979), Some(0x1977), "ROG Spatha X", 0, false, false),
+    (Some(0x19f4), None, "TUF Gaming M4 Wireless", 0, false, false),
+    (Some(0x1a8d), None, "TX Gaming Mouse", 0, false, false),
+    (Some(0x1af5), Some(0x1af3), "TX Gaming Mouse Mini", 0, false, false),
+    (Some(0x1c57), Some(0x1c56), "TUF Gaming Mini Miku Edition", 0, false, false),
 ];
 
 /// table.js `asusMice()`: the entries for [`ASUS_MICE`] (wireless, then cable, per row), then the
@@ -949,12 +1000,13 @@ pub const ASUS_MICE: &[(Option<u16>, Option<u16>, &str, i32, bool)] = &[
 /// (HaloBattery: 03 12 07 00 00 35 02 14 fd 0e = 53 %).
 pub fn asus_mice() -> Vec<Entry> {
     let mut entries = Vec::new();
-    for &(wireless, cable, name, iface, short) in ASUS_MICE {
+    for &(wireless, cable, name, iface, short, quarters) in ASUS_MICE {
         let channel = vec![Rule::page(0xff01).interface(iface), Rule::any().interface(iface)];
+        let parse = if quarters { asus_mouse_quarters } else { asus_mouse };
         if let Some(wireless) = wireless {
             entries.push(Entry {
                 channel: Some(channel.clone()),
-                steps: vec![Step::new(pad(&[0x00, 0x12, 0x07], 65), asus_mouse)],
+                steps: vec![Step::new(pad(&[0x00, 0x12, 0x07], 65), parse)],
                 ..Entry::new(&format!("ASUS {name}"), "mouse", 0x0b05, &[wireless])
             });
         }
@@ -970,7 +1022,7 @@ pub fn asus_mice() -> Vec<Entry> {
                 family,
                 wired: true,
                 channel: Some(channel),
-                steps: vec![Step::new(pad(&[0x00, 0x12, 0x07], if short { 64 } else { 65 }), asus_mouse)],
+                steps: vec![Step::new(pad(&[0x00, 0x12, 0x07], if short { 64 } else { 65 }), parse)],
                 ..Entry::new(&format!("ASUS {name} (cable)"), "mouse", 0x0b05, &[cable])
             });
         }
@@ -1399,13 +1451,13 @@ mod tests {
         let mut nu = vec![0u8; 64];
         nu[..9].copy_from_slice(&[0xaa, 0x05, 0x00, 0, 0x01, 0x20, 0x00, 0x00, 0x80 | 50]);
         nu[3] = nu[4..].iter().fold(0u8, |a, b| a.wrapping_add(*b));
-        assert_eq!(nuphy_battery(&nu, 0x20), Some(Part::new(50, true)));
-        assert_eq!(nuphy_battery(&nu, nuphy_offset(&with_mode(0))), Some(Part::new(50, true)));
-        // what the bare `parse: nuphyBattery` gets at run time: the product id as the offset
-        assert_eq!(nuphy_battery(&nu, 0x2620), None);
+        assert_eq!(nuphy_battery(&nu, 0x20, 0x2620), Some(Part::new(50, true)));
+        assert_eq!(nuphy_battery(&nu, nuphy_offset(&with_mode(0)), 0x2620), Some(Part::new(50, true)));
+        // another offset's reply is not this one's
+        assert_eq!(nuphy_battery(&nu, 0x60, 0x2620), None);
         let mut bad = nu.clone();
         bad[3] ^= 1;
-        assert_eq!(nuphy_battery(&bad, 0x20), None);
+        assert_eq!(nuphy_battery(&bad, 0x20, 0x2620), None);
         // NuPhy IO reads the battery of the current mode: mode 1 (Windows on a WH80) at offset 96
         assert_eq!(nuphy_func_request(nuphy_offset(&with_mode(1))), [0x00, 0x55, 0x05, 0x00, 0x61, 0x01, 0x60, 0x00, 0x00]);
         assert_eq!(nuphy_func_request(nuphy_offset(&none())), [0x00, 0x55, 0x05, 0x00, 0x21, 0x01, 0x20, 0x00, 0x00]);
@@ -1413,9 +1465,9 @@ mod tests {
         let mut m1 = vec![0u8; 64];
         m1[..9].copy_from_slice(&[0xaa, 0x05, 0x00, 0, 0x01, 0x60, 0x00, 0x00, 77]);
         m1[3] = m1[4..].iter().fold(0u8, |a, b| a.wrapping_add(*b));
-        assert_eq!(nuphy_battery(&m1, nuphy_offset(&with_mode(1))), Some(Part::new(77, false)));
-        assert_eq!(nuphy_battery(&m1, nuphy_offset(&with_mode(0))), None, "another mode's byte");
-        assert_eq!(nuphy_battery(&m1[..8], 0x60), None, "short");
+        assert_eq!(nuphy_battery(&m1, nuphy_offset(&with_mode(1)), 0x2620), Some(Part::new(77, false)));
+        assert_eq!(nuphy_battery(&m1, nuphy_offset(&with_mode(0)), 0x2620), None, "another mode's byte");
+        assert_eq!(nuphy_battery(&m1[..8], 0x60, 0x2620), None, "short");
     }
 
     // test/scan-1130.test.js 'MCHOSE K87 V3: QHW request and reply (#305)'
@@ -1718,9 +1770,33 @@ mod tests {
         let rules = md200.channel.as_ref().unwrap();
         assert_eq!((rules[0].usage_page, rules[0].interface, rules[1].usage_page, rules[1].interface), (Some(0xff01), Some(2), None, Some(2)));
         // one entry per id, wireless before cable per row, the receiver last
-        assert_eq!(entries.len(), 12 + 16 + 2, "the Strix Impact II and the Harpe II Ace receiver");
+        assert_eq!(entries.len(), 13 + 17 + 2, "the Strix Impact II and the Harpe II Ace receiver");
         assert_eq!(entries.last().unwrap().product_ids, [0x1ad0]);
         assert!(find(0x1a72).is_none(), "the Gladius III AimPoint's own receiver entry is elsewhere");
+    }
+
+    // test/check-1208-evening.test.js 'ASUS ROG Chakram (#437): 12 07 like the other ROG mice, level in
+    // quarters'
+    #[test]
+    fn asus_rog_chakram_reads_12_07_level_in_quarters() {
+        let rx = super::super::find(&test_device(0x0b05, 0x18e5, "ROG CHAKRAM", &[])).unwrap();
+        let cable = super::super::find(&test_device(0x0b05, 0x18e3, "ROG CHAKRAM", &[])).unwrap();
+        assert_eq!((rx.name.as_str(), cable.name.as_str()), ("ASUS ROG Chakram", "ASUS ROG Chakram (cable)"));
+        assert!(cable.wired && !rx.wired);
+        assert_eq!((rx.family.as_deref(), cable.family.as_deref()), (None, None), "it has a receiver of its own");
+        assert!(crate::unconfirmed::IDS.contains(&"0b05:18e5") && crate::unconfirmed::IDS.contains(&"0b05:18e3"));
+        assert_eq!(request(&rx.steps[0])[..3], [0x00, 0x12, 0x07]);
+        assert_eq!((request(&rx.steps[0]).len(), request(&cable.steps[0]).len()), (65, 65));
+        // The reporter's mouse was at 50 %: level 2 of 4.
+        assert_eq!(run(&rx.steps[0], &frame(&[0x12, 0x07, 0, 0, 2, 0, 0, 0, 0, 0])), Some(Part::new(50, false)));
+        assert_eq!(run(&cable.steps[0], &frame(&[0x12, 0x07, 0, 0, 4, 0, 0, 0, 0, 1])), Some(Part::new(100, true)));
+        assert_eq!(run(&rx.steps[0], &frame(&[0x12, 0x07, 0, 0, 50, 0, 0, 0, 0, 0])), None);
+        // The Chakram X still reads percent.
+        let x = super::super::find(&test_device(0x0b05, 0x1a1a, "ROG CHAKRAM X", &[])).unwrap();
+        assert_eq!(run(&x.steps[0], &frame(&[0x12, 0x07, 0, 0, 64, 0, 0, 0, 0, 0])), Some(Part::new(64, false)));
+        let mut d = test_device(0x0b05, 0x18e5, "", &[(0x000c, 1), (0x0001, 0x80), (0xff00, 1), (0xff01, 1), (0x0001, 5), (0x0001, 6)]);
+        d.channels.iter_mut().for_each(|c| c.interface = 0);
+        assert_eq!(crate::drivers::detect(&d).map(|drv| drv.id()), Some("tabled"));
     }
 
     // test/webdrivers-2026-11-27.test.js 'MCHOSE 0x4D, VGN ldMs and king, Pulsar Fusion2'

@@ -17,6 +17,7 @@ mod tray;
 mod updater;
 mod fork_updates; // fork: fork Issue #34
 mod fork_taskbar; // fork: fork Issue #34
+mod window_snap;
 mod winreg;
 
 use std::path::PathBuf;
@@ -90,11 +91,37 @@ fn with_hid<T: Send + 'static>(app: &AppHandle, fresh: bool, job: impl FnOnce(&m
     let (tx, rx) = std::sync::mpsc::channel();
     app.state::<Shared>().send(Command::WithHid {
         fresh,
+        started: None,
         job: Box::new(move |hid, live| {
             let _ = tx.send(job(hid, live));
         }),
     });
     rx.recv().ok()
+}
+
+/// [`with_hid`], given up on as hid-client.js `call` gives up on its worker: `limit` after the HID
+/// thread takes it up (its device list included). The wait before that, behind a poll of every
+/// card or a calibration scan, doesn't count against `limit`; it has `queue_limit` of its own, so
+/// a stuck thread still ends in a Timeout. A job given up on still runs later; its result is
+/// dropped.
+fn with_hid_within<T: Send + 'static>(
+    app: &AppHandle,
+    fresh: bool,
+    queue_limit: Duration,
+    limit: Duration,
+    job: impl FnOnce(&mut hub_core::Hid, &[LogicalDevice]) -> T + Send + 'static,
+) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.state::<Shared>().send(Command::WithHid {
+        fresh,
+        started: Some(started_tx),
+        job: Box::new(move |hid, live| {
+            let _ = tx.send(job(hid, live));
+        }),
+    });
+    started.recv_timeout(queue_limit)?;
+    rx.recv_timeout(limit)
 }
 
 fn devices_object(cards: &[Card]) -> Value {
@@ -210,10 +237,12 @@ fn create_main_window(app: &AppHandle, show: bool) {
         return;
     }
     let theme = theme_setting(app);
+    // The width settles on whole device cards (window_snap.rs): it opens with three in a row.
+    let density = app.state::<Shared>().store.lock().unwrap().setting_str("density");
     let built = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::App("index.html".into()))
         .title(identity::get().name.as_str())
-        .inner_size(1000.0, 880.0)
-        .min_inner_size(720.0, 500.0)
+        .inner_size(window_snap::opening_width(&density), 880.0)
+        .min_inner_size(window_snap::MIN_WIDTH, 500.0)
         .decorations(false)
         .shadow(true)
         .visible(false)
@@ -232,8 +261,24 @@ fn create_main_window(app: &AppHandle, show: bool) {
         }
     };
     apply_theme(app);
+    window_snap::install(&win);
+    // The opening size can land a fraction of a pixel off at some scales.
+    window_snap::resnap(&win);
     let h = app.clone();
     win.on_window_event(move |event| {
+        match event {
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(w) = h.get_webview_window(MAIN) {
+                    window_snap::resnap_later(&w);
+                }
+            }
+            WindowEvent::Resized(_) => {
+                if let Some(w) = h.get_webview_window(MAIN) {
+                    window_snap::resized(&w);
+                }
+            }
+            _ => {}
+        }
         if let WindowEvent::CloseRequested { api, .. } = event {
             let shared = h.state::<Shared>();
             if shared.quitting.load(Ordering::SeqCst) {
@@ -391,6 +436,7 @@ async fn devices_list_live(app: AppHandle) -> Result<Vec<Value>, String> {
             let source = match d.kind.as_str() {
                 "bluetooth" => "Bluetooth",
                 "xinput" => "Xbox wireless",
+                "misiom" => "Misiom driver", // main.js SYSTEM_SOURCE (dddee42)
                 _ => "",
             };
             let mut v = json!({ "id": d.id, "product": d.name, "manufacturer": source, "channelCount": 0, "suggestedDriver": "system" });
@@ -611,9 +657,10 @@ fn settings_set(app: AppHandle, patch: Map<String, Value>) -> Value {
     }
     if has("trayEnabled") {
         if b("trayEnabled") {
+            shared.tray.lock().unwrap().start(&app);
             restart_poller(&app);
         } else {
-            shared.tray.lock().unwrap().destroy_all(&app);
+            shared.tray.lock().unwrap().hide_all(&app);
         }
     }
     if has("trayShowType") {
@@ -633,7 +680,7 @@ fn settings_set(app: AppHandle, patch: Map<String, Value>) -> Value {
         let mut tray = shared.tray.lock().unwrap();
         tray.set_mode(&app, &mode);
         if !b("trayEnabled") {
-            tray.destroy_all(&app); // switching mode rebuilds icons; keep them off
+            tray.hide_all(&app); // switching mode repaints the icons; keep them off
         }
     }
     Value::Object(after)
@@ -770,6 +817,15 @@ fn window_drag(window: tauri::WebviewWindow) {
     let _ = window.start_dragging();
 }
 
+/// design.js: the device cards' size and gap and the rest of the window's width, measured from
+/// the page's styles, for the window's width to snap to whole cards (window_snap.rs).
+#[tauri::command]
+fn window_grid(window: tauri::WebviewWindow, card: f64, gap: f64, chrome: f64) {
+    if window.label() == MAIN {
+        window_snap::set_grid(&window, card, gap, chrome);
+    }
+}
+
 #[tauri::command]
 fn window_toggle_maximize(window: tauri::WebviewWindow) {
     if window.is_maximized().unwrap_or(false) {
@@ -831,7 +887,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         poller: Mutex::new(None),
         windows: windows.clone(),
         notifier: Mutex::new(Notifier::new()),
-        tray: Mutex::new(tray::Tray::new("perDevice", show_type, &sort_mode, lang)),
+        tray: Mutex::new(tray::Tray::new(&tray_mode, show_type, &sort_mode, lang)),
         flyout: flyout::Flyout::default(),
         capture_cancelled: Arc::new(AtomicBool::new(false)),
         quitting: AtomicBool::new(false),
@@ -840,9 +896,10 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     });
     // tray.js watchTaskbarTheme: dark-ink pictures on a light taskbar (#377).
     app.state::<Shared>().tray.lock().unwrap().set_light_taskbar(&handle, taskbar::light());
-    // tray.js setMode: in list mode the face shows at once, even with no devices.
+    // The icons show at once (list mode: the face; per-device: the app icon until a device reads),
+    // painted for the taskbar above; with the tray off nothing shows until it is turned on.
     if tray_enabled {
-        app.state::<Shared>().tray.lock().unwrap().set_mode(&handle, &tray_mode);
+        app.state::<Shared>().tray.lock().unwrap().start(&handle);
     }
     if let Err(e) = autostart::apply(login, start_minimized) {
         applog::error(&format!("start with Windows failed: {e}"));
@@ -977,6 +1034,7 @@ fn main() {
             window_close,
             window_drag,
             window_toggle_maximize,
+            window_grid,
         ])
         .on_menu_event(|app, event| match event.id().as_ref() {
             tray::MENU_OPEN => tray_action(app, TrayAction::Open),
