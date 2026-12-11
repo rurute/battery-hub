@@ -79,9 +79,15 @@ async function checkPackage(root, packaged) {
   });
 }
 
-async function checkVersion(current, fetchLatest) {
+async function checkVersion(current, fetchLatest, fromStore = false) {
   try {
     const latest = await fetchLatest();
+    // The Store hands a new version out a few days after GitHub, once Microsoft has checked it.
+    if (fromStore && isNewer(latest, current)) {
+      return check('version', 'Version', 'warn', `You have ${current}. The latest is ${latest}.`, {
+        side: PC, fix: 'Updates come from the Microsoft Store. Open it and check for updates.',
+      });
+    }
     if (isNewer(latest, current)) {
       return check('version', 'Version', 'fail', `You have ${current}. The latest is ${latest}.`, {
         side: PC, fix: 'Update first: this problem may already be fixed.',
@@ -112,6 +118,12 @@ async function checkDeviceReader(enumerate) {
     const devices = await enumerate();
     return check('hid', 'Device reader', 'ok', `Working: found ${count(devices.length, 'device')} in ${Date.now() - started} ms.`);
   } catch (e) {
+    // It did start, but Windows took too long to list the USB devices (issue #355): reinstalling won't help.
+    if (/timed out|timeout/i.test(e.message)) {
+      return check('hid', 'Device reader', 'fail', 'Windows took too long to list your USB devices.', {
+        side: PC, fix: 'Restart Battery Hub and press Run check again. If it keeps happening, unplug USB hubs or receivers you don\'t use.', error: e.message,
+      });
+    }
     return check('hid', 'Device reader', 'fail', "The part that talks to your devices didn't start.", {
       side: PC, fix: 'Reinstall Battery Hub. If that doesn\'t help, antivirus software may be blocking it.', error: e.message,
     });
@@ -155,12 +167,14 @@ const ASLEEP = /^(not connected|waiting\b)|\bis (off|asleep)$/i;
 const TURNED_OFF_IN_SETTINGS = /in Settings$/;
 const NEEDS_PYTHON = /^needs Python/;
 const NO_ANSWER = /timeout|timed out|not answering/i;
+// The device answers but its receiver doesn't pass a level on (the 1EA7 receiver, NuPhy's U1 dongle).
+const NO_LEVEL = / no battery level /;
 const OFF_OR_ASLEEP = /\bis (off|not answering)$/i;
 
 // A failed read that doesn't count against the device: it is off, or it has worked before and
 // has gone quiet, which usually means it's asleep.
 function isExpectedFailure(error, everRead) {
-  return ASLEEP.test(error) || TURNED_OFF_IN_SETTINGS.test(error) || (NO_ANSWER.test(error) && everRead);
+  return ASLEEP.test(error) || TURNED_OFF_IN_SETTINGS.test(error) || NO_LEVEL.test(error) || (NO_ANSWER.test(error) && everRead);
 }
 
 function checkDevice(device, now = Date.now()) {
@@ -249,7 +263,7 @@ function verdictOf(checks) {
 function formatReport({ checks, verdict, facts, errors }) {
   const lines = [
     `Verdict: ${verdict.title}`, '',
-    `Battery Hub ${facts.version}${facts.packaged ? '' : ' (from source)'}`,
+    `Battery Hub ${facts.version}${facts.packaged ? '' : ' (from source)'}${facts.store ? ' (Microsoft Store)' : ''}`,
     `Windows ${facts.windows} ${facts.arch}, Electron ${facts.electron}`,
   ];
   const pack = checks.find((c) => c.id === 'package');
@@ -473,7 +487,7 @@ async function runChecks(deps) {
   const errors = readLog(deps.logFile);
   const checks = [
     await checkPackage(deps.root, deps.packaged),
-    await checkVersion(deps.version, () => fetchLatestVersion(deps.fetcher)),
+    await checkVersion(deps.version, () => fetchLatestVersion(deps.fetcher), deps.store),
     checkStorage(deps.userData),
     await checkDeviceReader(deps.enumerate),
     await checkWindowsAccess(deps.windowsSelfTest),
@@ -482,10 +496,10 @@ async function runChecks(deps) {
     ...devices.map((d) => checkDevice(d)),
   ].filter(Boolean);
   const verdict = verdictOf(checks);
-  const facts = { version: deps.version, packaged: deps.packaged, windows: os.release(), arch: os.arch(), electron: process.versions.electron };
+  const facts = { version: deps.version, packaged: deps.packaged, ...(deps.store ? { store: true } : {}), windows: os.release(), arch: os.arch(), electron: process.versions.electron };
   const report = formatReport({ checks, verdict, facts, errors: splitForcedCloses(errors).crashes });
   const shown = checks.map(({ device, files, error, fingerprint, ...rest }) => rest);
   return { checks: shown, verdict, report, ...requestUrl(report) };
 }
 
-module.exports = { fetchLatestVersion, runChecks, deviceReport, worksReport, isExpectedFailure, verdictOf, formatReport, requestUrl, sanitize, isNewer, checkDevice, checkPython, readLog, checkPackage, splitForcedCloses, checkCrashes };
+module.exports = { fetchLatestVersion, checkVersion, runChecks, deviceReport, worksReport, isExpectedFailure, verdictOf, formatReport, requestUrl, sanitize, isNewer, checkDevice, checkDeviceReader, checkPython, readLog, checkPackage, splitForcedCloses, checkCrashes };

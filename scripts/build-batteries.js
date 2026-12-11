@@ -42,10 +42,27 @@ if (!(fs.existsSync(BLE_OUT) && fs.statSync(BLE_OUT).mtimeMs >= fs.statSync(BLE_
   try {
     execFileSync(CSC, ['/nologo', '/optimize+', '/target:exe', '/platform:anycpu', `/out:${BLE_OUT}`,
       ...['Windows.Devices', 'Windows.Foundation', 'Windows.Storage'].map((m) => `/r:${path.join(WINMD, m + '.winmd')}`),
-      `/r:${path.join(path.dirname(CSC), 'System.Runtime.dll')}`, BLE_SOURCE], { stdio: 'inherit' });
+      `/r:${path.join(path.dirname(CSC), 'System.Runtime.dll')}`,
+      // for the advertisement watcher's event (WinRT events need it)
+      `/r:${path.join(path.dirname(CSC), 'System.Runtime.InteropServices.WindowsRuntime.dll')}`, BLE_SOURCE], { stdio: 'inherit' });
     console.log(`Wrote ${path.relative(ROOT, BLE_OUT)} (${Math.round(fs.statSync(BLE_OUT).size / 1024)} KB)`);
   } catch (e) {
     console.log('build-batteries: could not build the Bluetooth LE reader, skipping it');
+  }
+}
+
+// "Start with Windows" for the Microsoft Store copy (src/main/msix.js). Only the Store copy runs it;
+// without it that copy's startup switch does nothing.
+const STARTUP_SOURCE = path.join(ROOT, 'src', 'main', 'batteries', 'StartupTask.cs');
+const STARTUP_OUT = path.join(ROOT, 'src', 'main', 'startup-task.exe');
+if (!(fs.existsSync(STARTUP_OUT) && fs.statSync(STARTUP_OUT).mtimeMs >= fs.statSync(STARTUP_SOURCE).mtimeMs)) {
+  try {
+    execFileSync(CSC, ['/nologo', '/optimize+', '/target:exe', '/platform:anycpu', `/out:${STARTUP_OUT}`,
+      ...['Windows.ApplicationModel', 'Windows.Foundation'].map((m) => `/r:${path.join(WINMD, m + '.winmd')}`),
+      `/r:${path.join(path.dirname(CSC), 'System.Runtime.dll')}`, STARTUP_SOURCE], { stdio: 'inherit' });
+    console.log(`Wrote ${path.relative(ROOT, STARTUP_OUT)} (${Math.round(fs.statSync(STARTUP_OUT).size / 1024)} KB)`);
+  } catch (e) {
+    console.log('build-batteries: could not build the startup task helper, skipping it');
   }
 }
 require('./build-taskbar-battery'); // fork: taskbar battery levels (fork Issue #16)

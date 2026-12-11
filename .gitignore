@@ -17,3 +17,4 @@ src/main/ble-batteries.exe
 # fork: taskbar battery levels
 src/main/taskbar-battery.exe
 src/main/usb-watch.exe
+src/main/startup-task.exe

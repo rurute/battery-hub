@@ -123,6 +123,15 @@ const curve = (mv, pct) => mv.map((v, i) => [v, pct[i]]);
 const G533_CURVE = curve([4200, 3850, 3790, 3750, 3680, 3330], [100, 50, 30, 20, 5, 0]);
 const G535_CURVE = curve([4175, 3817, 3766, 3730, 3664, 3310], [100, 50, 30, 20, 5, 0]);
 const G633_CURVE = curve([4100, 3950, 3850, 3750, 3650, 3500, 3450, 3300], [100, 80, 60, 40, 20, 10, 5, 0]);
+// The G733's own curves, one per model, from G HUB's battery models (battery_0afe.xml, battery.xml in the
+// g733_0ab5 and g733_0b1f depots, read 2026-12-10, issue #402): state of charge = 1 - the energy used down
+// to that voltage / the total, sampled at 5 % steps (within 3 points of the full tables). G HUB also
+// averages samples and learns an offset, so it can differ by a few percent.
+const G733_CURVES = {
+  0x0afe: [[3871, 100], [3850, 95], [3836, 90], [3825, 85], [3814, 80], [3805, 75], [3797, 70], [3790, 65], [3783, 60], [3777, 55], [3768, 50], [3755, 45], [3745, 40], [3736, 35], [3725, 30], [3709, 25], [3688, 20], [3683, 15], [3678, 10], [3626, 5], [3460, 0]],
+  0x0ab5: [[4175, 100], [4127, 95], [4086, 90], [4054, 85], [4001, 80], [3968, 75], [3944, 70], [3914, 65], [3875, 60], [3840, 55], [3818, 50], [3800, 45], [3783, 40], [3771, 35], [3759, 30], [3744, 25], [3725, 20], [3695, 15], [3675, 10], [3630, 5], [3341, 0]],
+  0x0b1f: [[4107, 100], [4063, 95], [4024, 90], [3978, 85], [3961, 80], [3934, 75], [3902, 70], [3860, 65], [3837, 60], [3819, 55], [3804, 50], [3791, 45], [3780, 40], [3769, 35], [3752, 30], [3734, 25], [3719, 20], [3693, 15], [3681, 10], [3640, 5], [3309, 0]],
+};
 const GPRO_CURVE = curve([4150, 3830, 3780, 3740, 3670, 3320], [100, 50, 30, 20, 5, 0]);
 
 function hidppVoltageStep(command, points) {
@@ -292,9 +301,52 @@ const nuphyFuncRequest = (off) => [0x00, 0x55, 0x05, 0x00, (1 + (off & 0xff) + (
 // The battery byte of the keyboard's current mode (NuPhy IO getBatteryState: mode x 64 + 32).
 const nuphyOffset = (reading) => ((reading && reading._nuphyMode) || 0) * 64 + 32;
 
+// DAREU's TG firmware reply (tgdevice.js): a 65-byte read or one whose first byte has no low nibble starts
+// with the report id, which is dropped; then byte 0's low nibble 2 = ok, [6] status, [7] level.
+function dareuTgBattery(f) {
+  const g = f.length === 65 || (f.length > 0 && (f[0] & 0x0f) === 0) ? f.slice(1) : f;
+  if (g.length < 8 || (g[0] & 0x0f) !== 2) return null;
+  const charging = g[6] === 1 || g[6] === 2;
+  if (g[7] === 0) return charging ? { charging } : OFFLINE;
+  return { capacity: Math.min(g[7], 100), charging };
+}
+
+// Akko's 2.4G keyboard receiver (the Akko entry): feature report 0 comes back with the report-id byte first;
+// Akko's own byte numbers start after it.
+const akkoData = (f) => (f.length > 0 && f[0] === 0 ? f.slice(1) : f);
+const akkoMode = (f) => { const g = akkoData(f); return g.length >= 2 && g[0] === 0xaa && g[1] === 0x55 ? {} : null; };
+function akkoBattery(f) {
+  const g = akkoData(f);
+  if (g.length < 3 || g[0] !== 1) return null;
+  if (g[2] !== 0) return OFFLINE;
+  return g[1] >= 1 && g[1] <= 100 ? { capacity: g[1], charging: false } : null;
+}
+
+// ATK HUB's EVISION_V2 keyboard replies (the YOGO 75 PRO entry): AA, byte 2 = FF an error, the request code
+// echoed at bytes 5-6, data from byte 8.
+const atkEvisionReply = (f, code) => f.length >= 10 && f[0] === 0xaa && f[5] === code && f[6] === 0;
+const atkEvisionStart = (f) => (!atkEvisionReply(f, 0x01) ? null : f[2] === 0xff ? OFFLINE : {});
+function atkEvisionPower(f) {
+  if (!atkEvisionReply(f, 0x02)) return null;
+  if (f[2] === 0xff) return OFFLINE;
+  const charging = f[9] === 2;
+  if (f[8] === 0 && !charging) return OFFLINE;
+  return f[8] === 0 ? { charging } : { capacity: Math.min(f[8], 100), charging };
+}
+
+// PMO's SDK replies (KRUX Drox): AA <cmd> echoed, 55 at byte 7 when done.
+const pmoReply = (f, cmd) => f.length >= 9 && f[0] === 0xaa && f[1] === cmd && f[7] === 0x55;
+
+// The U1 dongle 19f5:2620 refuses NuPhy IO's reads: on a real Air75 V3 ISO Dongle it answered GetBase and
+// GetFunc (offsets 20, 60, A0) with AA <cmd> FF <the request's bytes 3-7> and no data, and pushed nothing
+// (found by fanatic789, PR #450).
+const nuphyRefused = (f, cmd, productId) => productId === 0x2620 && f.length >= 3 && f[0] === 0xaa && f[1] === cmd && f[2] === 0xff;
+const NUPHY_NO_LEVEL = 'keyboard gives no battery level over its 2.4 GHz dongle';
+
 // NuPhy IO's GetFunc 05 reply for the battery byte at offset off (see the NuPhy entry):
 // AA 05 00 <sum> 01 <off lo> <off hi> 00 <value>.
-function nuphyBattery(f, off = 0x20) {
+function nuphyBattery(f, off = 0x20, productId) {
+  if (nuphyRefused(f, 0x05, productId)) throw new Error(NUPHY_NO_LEVEL);
   if (f.length < 9 || f[0] !== 0xaa || f[1] !== 0x05 || f[2] !== 0 || f[4] !== 1 || f[5] !== (off & 0xff) || f[6] !== (off >> 8) || f[7] !== 0) return null;
   let sum = 0;
   for (let i = 4; i < f.length; i++) sum += f[i];
@@ -450,6 +502,12 @@ function ninjutsoStep(command, parse) {
     parse: (f) => (f.length < 9 || f[0] !== 0x06 || f[1] !== command ? null : parse(f[8])),
   };
 }
+const NINJUTSO_CHANNELS = [{ usagePage: 0xff01 }, { usagePage: 0xff00 }, { usagePage: 0xff02 }];
+const NINJUTSO_STEPS = [
+  ninjutsoStep(0x12, (v) => (v >= 1 && v <= 100 ? { capacity: v } : null)),
+  ninjutsoStep(0x11, (v) => ({ charging: v !== 0 })), // NinjaForce: any non-zero value is charging
+];
+const NINJUTSO_ONLINE = ninjutsoStep(0x13, (v) => (v === 1 ? {} : OFFLINE)); // receivers: is the mouse online
 
 let deluxSeq = 0;
 function deluxRequest() {
@@ -792,6 +850,15 @@ const DEVICES = [
     }],
   },
   {
+    // MCHOSE V9 Turbo (3837:600d, issue #442): the V9 Turbo+'s M HUB read (55 65 01 on FF90). The
+    // owner's scan has 55 65 32 02 at 50 % and 55 65 00 1a asleep; Wireless-Device-Battery-Monitor
+    // (mchose_x9.rs, via HaloBattery #193/#215) reads 600D the same way, 60 % as M HUB showed. M HUB
+    // itself was not reachable to re-read. Not confirmed on hardware here.
+    name: 'MCHOSE V9 Turbo', kind: 'headset', vendorId: 0x3837, productIds: [0x600d],
+    channel: { usagePage: 0xff90, usage: 0x01 },
+    steps: [{ request: pad([0x55, 0x65, 0x01], 64), parse: mchoseStatus }],
+  },
+  {
     // MCHOSE's "MC" headset protocol (MC_HEADSET_BATTERY above; issue #229).
     name: 'MCHOSE V9 Pro 2', kind: 'headset', vendorId: 0x3837, productIds: [0x6011],
     channel: { usagePage: 0xff07, usage: 0x0222 },
@@ -924,18 +991,22 @@ const DEVICES = [
     }],
   },
   {
-    // 2.4G mice on the 1EA7 receiver (issue #48), as TaskbarVitals reads them (raigor.cpp, checked on
-    // a 1ea7:0066 dongle; 0064 is in its list): report B5 on 0xFFB5/0x0001, 8 bytes. B5 05 makes the
-    // dongle send its registers as B5 05 <address> 04 ..; the one at address 0x94 has the percent in
-    // byte 6. The heartbeat it sends on its own, B5 67 .. .. .. .. <state> <percent>, has it too.
+    // 2.4G mice on the 1EA7 receiver (issues #48, #447, #457, #395): report B5 on 0xFFB5/0x0001, 8 bytes.
+    // B5 05 makes the dongle send its registers as B5 05 <address> 04 ..; the heartbeat it sends on its
+    // own, B5 67 .., ends in the same byte as register 0x94's byte 6. TaskbarVitals took that byte for the
+    // percent, but it is a link flag: full status-page dumps of a Raigor III on 1ea7:0066 (ferloom issue
+    // #904) keep it at 0x40 from nearly empty to full and drop it to 00 when the mouse is switched off,
+    // and #447's card stayed at 49 % for days. So the receiver tells only whether the mouse is on.
     name: '2.4G mouse (1EA7 receiver)', kind: 'mouse', vendorId: 0x1ea7, productIds: [0x0064, 0x0066],
     channel: { usagePage: 0xffb5, usage: 0x01 },
     steps: [{
       request: [0xb5, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
       parse(f) {
         if (f.length < 8 || f[0] !== 0xb5) return null;
-        const level = f[1] === 0x05 && f[2] === 0x94 ? f[6] : f[1] === 0x67 ? f[7] : null;
-        return level >= 1 && level <= 100 ? { capacity: level } : null;
+        const link = f[1] === 0x05 && f[2] === 0x94 ? f[6] : f[1] === 0x67 ? f[7] : null;
+        if (link === null) return null;
+        if (link === 0) return OFFLINE;
+        throw new Error('mouse gives no battery level over this receiver');
       },
     }],
   },
@@ -945,6 +1016,20 @@ const DEVICES = [
     name: 'ASUS ROG Gladius III AimPoint', kind: 'mouse', vendorId: 0x0b05, productIds: [0x1a72],
     channel: { usagePage: 0xff01 },
     steps: [{ request: pad([0x00, 0x12, 0x07], 65), parse: asusMouse }],
+  },
+  {
+    // HUAWEI 星跃鼠标 GT 竞技版 CD28-S on its NearLink receiver 12d1:10db (issue #319), as HUAWEI GoPlay 13.0.5.185
+    // reads it (HidReadDevicePowerInfo; read 2026-12-10): output report 5 (4 off the receiver) on 0xFFB3/1,
+    // 05 <sum lo hi of bytes 3-63> 1A 06; the answer repeats 1A at byte 3, FF or FE at byte 7 is an error,
+    // AA at byte 3 means no data. Level at byte 8, state at byte 9 (1 on power, 2 full). The ATK NearLink
+    // power info, framed Huawei's way. Not confirmed on hardware.
+    name: 'HUAWEI CD28-S (NearLink receiver)', kind: 'mouse', vendorId: 0x12d1, productIds: [0x10db],
+    channel: { usagePage: 0xffb3, usage: 0x01 },
+    steps: [{
+      request: pad([0x05, 0x20, 0x00, 0x1a, 0x06], 64), timeoutMs: 2000,
+      parse: (f) => (f.length < 10 || f[0] !== 0x05 || f[3] !== 0x1a || f[7] === 0xff || f[7] === 0xfe ? null
+        : f[8] === 0 ? OFFLINE : { capacity: Math.min(f[8], 100), charging: f[9] > 0 }),
+    }],
   },
   {
     // MSI VERSA 300 Elite Wireless (issue #154): the battery query MSI's GM31 answers (0F 20) on
@@ -1140,8 +1225,11 @@ const DEVICES = [
     // gives the current mode at byte 8; the battery is one byte of GetFunc (05) at mode x 64 + 32
     // (getBatteryState): percent in bits 0-6, charging in bit 7. When GetBase gets no answer, offset 0x20
     // (mode 0) is read, as TaskbarVitals nuphy.cpp does (checked on a WH80 on its cable 19f5:a011). NuPhy IO
-    // drives the WH80's dongle 8f01 as the keyboard itself (issue #300); the Node series' U1 dongle 2620
-    // (#291) it opens only to update its firmware, so that one may never answer. Dongles not yet confirmed.
+    // drives the WH80's dongle 8f01 as the keyboard itself (issue #300); the U1 dongle 2620 (#291) it opens
+    // only to update its firmware, and it shows a battery only for the WH80. On a real Air75 V3 ISO Dongle
+    // (2620; PR #450, issue #448) GetBase and GetFunc were refused (AA <cmd> FF, no data), so that answer says
+    // the dongle gives no level, as for the AK820 Pro. Not checked with the Node, Kick75 or Halo Lite on 2620.
+    // Dongles not yet confirmed.
     // The Node 75 and Node 100 on their cables (1030-103c, every layout NuPhy IO lists, read 2026-12-04;
     // issue #291) are keyboards to NuPhy IO, read the same way. Not yet confirmed.
     name: 'NuPhy keyboards (NuPhy IO)', kind: 'keyboard', vendorId: 0x19f5,
@@ -1150,12 +1238,16 @@ const DEVICES = [
     steps: [
       {
         request: [0x00, 0x55, 0x04, 0x00, 0x10, 0x10, 0x00, 0x00, 0x00],
-        parse: (f) => (f.length < 9 || f[0] !== 0xaa || f[1] !== 0x04 || f[5] !== 0 || f[6] !== 0 ? null
-          : { _nuphyMode: f[8] <= 7 ? f[8] : 0 }),
+        parse(f, p) {
+          if (nuphyRefused(f, 0x04, p)) throw new Error(NUPHY_NO_LEVEL);
+          return f.length < 9 || f[0] !== 0xaa || f[1] !== 0x04 || f[5] !== 0 || f[6] !== 0 ? null
+            : { _nuphyMode: f[8] <= 7 ? f[8] : 0 };
+        },
       },
-      { request: (reading) => nuphyFuncRequest(nuphyOffset(reading)), parse: (f, _p, reading) => nuphyBattery(f, nuphyOffset(reading)) },
+      { request: (reading) => nuphyFuncRequest(nuphyOffset(reading)), parse: (f, p, reading) => nuphyBattery(f, nuphyOffset(reading), p) },
     ],
-    fallbackSteps: [{ request: nuphyFuncRequest(0x20), parse: nuphyBattery }],
+    // The runner calls parse(frame, productId, reading): the offset is fixed here, not taken from it (PR #450).
+    fallbackSteps: [{ request: nuphyFuncRequest(0x20), parse: (f, p) => nuphyBattery(f, 0x20, p) }],
   },
   {
     // AJAZZ AJ200 / AJ200P "NL AI" mice on their receivers (vendor 0x363c, issue #293), from OpenMouse
@@ -1258,6 +1350,12 @@ const DEVICES = [
   hecate('HECATE G5 MAX v2', [0xa23f], 0xd0, /mi_04&col03/i, /mi_04&col04/i),
   // On the cable: the G5 Max a211, the dock edition's headset a229 and the G5 MAX v2 a23e.
   hecate('HECATE G5 Max (cable)', [0xa211, 0xa229, 0xa23e], 0xe0, /mi_03&col02/i, /mi_03&col03/i, { wired: true }),
+  // HECATE G3 Max (issue #453): Edifier's HECATE 1.2.0 and 5.1.3 drive the g3max and g3maxdock device files
+  // with the G5 Max code (Connecter_G5Max), on these collections: the dock base a22b and the receiver
+  // a226 (asked on col03, woken on col04); on the cable a22a and a225 (col02 / col03). Read 2026-12-10.
+  // Not confirmed on hardware.
+  hecate('HECATE G3 Max', [0xa22b, 0xa226], 0xd0, /mi_03&col03/i, /mi_03&col04/i, { family: 'HECATE G3 Max' }),
+  hecate('HECATE G3 Max (cable)', [0xa22a, 0xa225], 0xe0, /mi_03&col02/i, /mi_03&col03/i, { family: 'HECATE G3 Max', wired: true }),
   {
     // ATK NearLink mice and dongles (issue #129), as ATK's own hub reads them (hub.atk.pro 3.2.34,
     // EVISION controller, class qr extends Aee; read 2026-12-01): every id on collection 0xFFB2/1;
@@ -1385,9 +1483,22 @@ const DEVICES = [
     steps: [{ request: pad([0x55, 0x65, 0x01], 64), parse: mchoseStatus }],
   },
   {
-    name: 'Logitech G633, G733, G933', kind: 'headset', vendorId: LOGITECH, productIds: [0x0a5c, 0x0a89, 0x0a5b, 0x0a87, 0x0ab5, 0x0afe, 0x0b1f],
+    // ENDORFY Viro Wireless on its 2.4G receiver 3738:00ee (issue #401), as ENDORFY's own Viro Studio 1.0.0.4
+    // reads it (C-Media's CmHidra SDK; read 2026-12-10): it writes 55 65 01 (64 bytes) to the collection with
+    // report 0x55 ("Set Battery HID") and takes 55 65 <level> <state> back, state 3 = charging, 0x1A = no
+    // level yet. The same C-Media message as the MCHOSE V9 PRO. Not confirmed on hardware.
+    name: 'ENDORFY Viro Wireless', kind: 'headset', vendorId: 0x3738, productIds: [0x00ee],
+    channel: { usagePage: 0xff13, usage: 0x01 },
+    steps: [{ request: pad([0x55, 0x65, 0x01], 64), parse: mchoseStatus }],
+  },
+  {
+    name: 'Logitech G633, G933', kind: 'headset', vendorId: LOGITECH, productIds: [0x0a5c, 0x0a89, 0x0a5b, 0x0a87],
     channel: LOGITECH_CHANNEL, steps: [hidppVoltageStep([0x08, 0x0a], G633_CURVE)],
   },
+  ...Object.entries(G733_CURVES).map(([pid, points]) => ({
+    name: 'Logitech G733', kind: 'headset', vendorId: LOGITECH, productIds: [Number(pid)],
+    channel: LOGITECH_CHANNEL, steps: [hidppVoltageStep([0x08, 0x0a], points)],
+  })),
   {
     name: 'Logitech G533', kind: 'headset', vendorId: LOGITECH, productIds: [0x0a66],
     channel: { ...LOGITECH_CHANNEL, interface: 3 }, steps: [hidppVoltageStep([0x07, 0x01], G533_CURVE)],
@@ -1740,6 +1851,66 @@ const DEVICES = [
     ],
   },
   {
+    // DAREU's "USB 2.4G Receiver" 260D:0042 (issue #434, thought to be an EK75 Pro's), as DAREU's own web
+    // driver reads the keyboard behind it (dr.dareu.com, read 2026-12-09: products/0042 = Type 2 dongle,
+    // FwType 0 -> TgDongleHidDevice; tgdevice.js GetBatteryStatus). FwType 0 uses feature report 0 (64 bytes)
+    // on the 0x000C/0x0001 collection: <target> 03 07 80, the target 0x10 for the first slot (DAREU's
+    // default). A reply is valid when its first byte's low nibble is 2; then [6] status (1 or 2 charging),
+    // [7] the level in percent. DAREU strips a leading report-id byte first. Not confirmed on hardware.
+    name: 'DAREU 2.4G receiver (TG)', kind: 'keyboard', vendorId: 0x260d, productIds: [0x0042],
+    channel: { usagePage: 0x000c, usage: 0x01 },
+    steps: [{ via: 'feature', request: pad([0x00, 0x10, 0x03, 0x07, 0x80], 65), reportId: 0x00, length: 65, wait: 50, tries: 6, parse: dareuTgBattery }],
+  },
+  {
+    // Akko's "2.4G Wireless Keyboard" receiver 25A7:2420 (issue #456), as Akko's own web driver reads it
+    // (web.akkogear.com, read 2026-12-10: filter {type "DeviceYZW", 9639/9248, usage page 1, usage 6}, class
+    // ZF, feature report 0, 64 bytes). It sends FD and reads back AA 55 (a keyboard is on 2.4G), then every
+    // 2 s sends FB and reads back <1 = can read> <level> <0 = online> <can write>. It has no charging flag,
+    // and while the keyboard is away it keeps the last level. Not confirmed on hardware.
+    name: 'Akko 2.4G receiver', kind: 'keyboard', vendorId: 0x25a7, productIds: [0x2420],
+    channel: { usagePage: 0x0001, usage: 0x0006 },
+    steps: [
+      { via: 'feature', request: pad([0x00, 0xfd], 65), reportId: 0x00, length: 65, wait: 20, tries: 4, parse: akkoMode },
+      { via: 'feature', request: pad([0x00, 0xfb], 65), reportId: 0x00, length: 65, wait: 20, tries: 4, parse: akkoBattery },
+    ],
+  },
+  {
+    // ATK YOGO 75 PRO keyboard on its 2.4G dongle 373B:11FF (issue #444), as ATK's own ATK HUB reads it (v3.2.35,
+    // read 2026-12-09: device table "0x11ff":"yogo_75pro", EVISION_V2 keyboard controller). On 0xFF60/0x61 it
+    // writes 32-byte frames AA <cmd> <offset lo> <offset hi> <length> <request code lo> <hi> 00..: first
+    // AA 10 (start), then AA 30 (power_info). A reply echoes the request code at bytes 5-6, byte 2 = FF is an
+    // error, and its data starts at byte 8: the level (capped at 100), then 2 = charging. ATK HUB tries a
+    // 64-byte frame when 32 gets no answer. Not confirmed on hardware.
+    name: 'ATK YOGO 75 PRO (dongle)', kind: 'keyboard', vendorId: 0x373b, productIds: [0x11ff],
+    channel: { usagePage: 0xff60, usage: 0x61 },
+    steps: [
+      { request: pad([0x00, 0xaa, 0x10, 0, 0, 0, 0x01, 0x00], 33), parse: atkEvisionStart },
+      { request: pad([0x00, 0xaa, 0x30, 0, 0, 0, 0x02, 0x00], 33), parse: atkEvisionPower },
+    ],
+    fallbackSteps: [
+      { request: pad([0x00, 0xaa, 0x10, 0, 0, 0, 0x01, 0x00], 65), parse: atkEvisionStart },
+      { request: pad([0x00, 0xaa, 0x30, 0, 0, 0, 0x02, 0x00], 65), parse: atkEvisionPower },
+    ],
+  },
+  {
+    // KRUX Drox keyboard on its 2.4G dongle 3299:2736 (issue #332). Krux's web driver (krux.tech/drox-soft, read
+    // 2026-12-10) talks to this id in PMO's AA frames on 0xFF60/0x61: AA <cmd> <offset lo hi> <length>,
+    // answered with the same header and 55 (done) or 0F (failed) at byte 7. Its command list names
+    // 0x30 = battery status; PMO's own hub (pmohub.cn, the same code) reads it as start AA 10, AA 30 with
+    // length 0x18, level at byte 8, then stop AA 11. Without the start the keyboard answers 0F. Not
+    // confirmed on hardware.
+    name: 'KRUX Drox (dongle)', kind: 'keyboard', vendorId: 0x3299, productIds: [0x2736],
+    channel: { usagePage: 0xff60, usage: 0x61 },
+    steps: [
+      { request: pad([0x00, 0xaa, 0x10, 0, 0, 0], 33), parse: (f) => (pmoReply(f, 0x10) ? {} : null) },
+      {
+        request: pad([0x00, 0xaa, 0x30, 0, 0, 0x18], 33),
+        parse: (f) => (!pmoReply(f, 0x30) || f[8] < 1 ? null : { capacity: Math.min(f[8], 100) }),
+      },
+      { request: pad([0x00, 0xaa, 0x11, 0, 0, 0], 33), noReply: true, wait: 30, parse: () => null },
+    ],
+  },
+  {
     // ATK "Waizowl" mice (ATK's web hub, class Qr; vendor driver decoded, not hardware-confirmed): report
     // 2, 0E 81 01 = get control data; byte 5 the level, 6 the state (1 charging, 2 asleep or not linked).
     // ATK's hub sends and reads it as FEATURE report 2 (class I$ promiseRun: sendFeatureReport, then
@@ -1927,9 +2098,23 @@ const DEVICES = [
   {
     // Ninjutso Sora V3 (OpenMouse's ninjutso codecs; HaloBattery: both links matched NinjaForce):
     // feature report 6, 16 bytes; 06 12 = level, 06 11 = charging; the value at byte 8.
-    name: 'Ninjutso Sora V3', kind: 'mouse', vendorId: 0x093a, productIds: [0xeb02, 0xe010],
-    channel: { usagePage: 0xff01 },
-    steps: [ninjutsoStep(0x12, (v) => (v >= 1 && v <= 100 ? { capacity: v } : null)), ninjutsoStep(0x11, (v) => ({ charging: v === 1 }))],
+    // Its 2.4G receiver is eb02 (#379): NinjaForce (ninjaforce.co, read 2026-12-10) sends report 6 to whichever
+    // collection declares it and, on its receivers (eb01, eb02, eb03), first asks 06 13 whether the mouse is
+    // online (byte 8 = 1). Windows refused report 6 on the receiver's 0xFF01, so 0xFF00 and 0xFF02 follow.
+    name: 'Ninjutso Sora V3', kind: 'mouse', vendorId: 0x093a, productIds: [0xe010],
+    channel: NINJUTSO_CHANNELS, steps: NINJUTSO_STEPS,
+  },
+  {
+    name: 'Ninjutso Sora V3', kind: 'mouse', vendorId: 0x093a, productIds: [0xeb02, 0xeb03],
+    channel: NINJUTSO_CHANNELS, steps: [NINJUTSO_ONLINE, ...NINJUTSO_STEPS],
+  },
+  {
+    // Ninjutso TEN / TEN AIR receiver 093a:eb01 (issue #445): OpenMouse's mouse-protocol (from the JavaScript
+    // of Ninjutso's NinjaForce web panel; not checked on hardware there) puts it in the Sora V3's protocol
+    // group, read the same way. The owner's scan saw feature 6 all zeros, which is what it returns before
+    // a request is set. NinjaForce itself was not reachable to re-read. Not confirmed on hardware.
+    name: 'Ninjutso TEN', kind: 'mouse', vendorId: 0x093a, productIds: [0xeb01],
+    channel: NINJUTSO_CHANNELS, steps: [NINJUTSO_ONLINE, ...NINJUTSO_STEPS],
   },
   // G-Wolves VUK on its 8K Receiver-N (33e4:3917, issue #375) and its cable (3908). G-Wolves' web driver
   // (mouse.xyz) marks the VUK "old protocol"; its getOldBattery (read in a copy of that driver's code):
