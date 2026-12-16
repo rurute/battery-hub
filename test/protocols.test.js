@@ -490,8 +490,8 @@ test('Corsair Bragi headsets read the battery in tenths, and know a missing head
   const steps = entry(0x1b1c, 0x2a08).steps;
   assert.equal(entry(0x1b1c, 0x0a97), entry(0x1b1c, 0x2a08));
   const battery = steps[steps.length - 1];
-  assert.deepEqual(battery.request.slice(0, 6), [0x00, 0x02, 0x09, 0x02, 0x0f, 0x00]);
-  assert.equal(battery.request.length, 65);
+  assert.deepEqual(battery.request.slice(0, 5), [0x02, 0x09, 0x02, 0x0f, 0x00]);
+  assert.equal(battery.request.length, 64);
   assert.deepEqual(battery.parse(frame([0x01, 0x01, 0x02, 0x00, 0x52, 0x03])), { capacity: 85 }); // 850 tenths
   assert.equal(battery.parse(frame([0x01, 0x01, 0x02, 0x00, 0x1c, 0x1b])), null); // someone else's answer
   assert.equal(battery.parse(frame([0x01, 0x00, 0x02, 0x05, 0x00, 0x00])).offline, true);
@@ -506,7 +506,10 @@ test('Corsair Bragi headsets read the battery in tenths, and know a missing head
 });
 
 test('MCHOSE V9 PRO reads like the X9, and the Astro A50 Gen 4 checks the headset is linked first', () => {
-  const v9 = entry(0x291d, 0x385d).steps[0];
+  const v9 = table.find({ vendorId: 0x291d, productId: 0x385d, product: 'MCHOSE V9 PRO' }).steps[0];
+  // the same generic C-Media dongle id under other headsets' names isn't claimed (#318, #488)
+  assert.equal(table.find({ vendorId: 0x291d, productId: 0x385d, product: 'GEAR SX2 Ultra' }), null);
+  assert.equal(table.find({ vendorId: 0x291d, productId: 0x385d, product: 'Skadi HSW191B' }), null);
   assert.deepEqual(v9.request.slice(0, 3), [0x55, 0x65, 0x01]);
   assert.deepEqual(v9.parse(frame([0x55, 0x65, 0x32, 0x02])), { capacity: 50, charging: false });
   assert.deepEqual(v9.parse(frame([0x55, 0x65, 0x64, 0x04])), { capacity: 100, charging: false }); // #43's scan
@@ -877,19 +880,18 @@ test('VGN Dragonfly 3 uses the VXE protocol, VGN YJX mice use YJX, and LAMZU 0x3
   assert.equal(detectDriver({ vendorId: 0x37b0, productId: 0x0001, channels: [ch(0xffa0, 1), ch(0xffff, 1)] }).id, 'sinowealth');
 });
 
-test('ROG Claymore II asks 12 01 and the 1EA7 receiver answers at register 0x94 or in its heartbeat', () => {
+test('ROG Claymore II asks 12 01; the 1EA7 receiver\'s register 0x94 and heartbeat carry a link flag', () => {
   const rog = entry(0x0b05, 0x196b).steps[0];
   assert.deepEqual(rog.request.slice(0, 3), [0x00, 0x12, 0x01]);
   assert.deepEqual(rog.parse(frame([0x12, 0x01, 0, 0, 0, 0x4d, 0, 0, 1])), { capacity: 77, charging: true });
   assert.equal(rog.parse(frame([0x12, 0x01, 0, 0, 0, 0xff, 0xaa, 0, 0])).offline, true);
   assert.equal(rog.parse(frame([0x12, 0x02, 0, 0, 0, 50, 0, 0, 0])), null);
-  const mouse = entry(0x1ea7, 0x0064).steps[0];
-  assert.deepEqual(mouse.request, [0xb5, 0x05, 0, 0, 0, 0, 0, 0]);
-  // The byte TaskbarVitals read is a link flag (#447: Raigor III dumps, 0x40 from empty to full).
-  assert.throws(() => mouse.parse([0xb5, 0x05, 0x94, 0x04, 0xff, 0x09, 0x40, 0x38]), / no battery level /);
-  assert.throws(() => mouse.parse([0xb5, 0x67, 0x8e, 0x38, 0x89, 0xff, 0x09, 0x40]), / no battery level /);
-  assert.equal(mouse.parse([0xb5, 0x67, 0x8e, 0x38, 0x89, 0xff, 0x09, 0x00]).offline, true);
-  assert.equal(mouse.parse([0xb5, 0x05, 0x93, 0x04, 0, 0, 63, 0]), null);
+  // The 1EA7 receiver moved to hs6209.js: the byte TaskbarVitals read is a link flag (#447: Raigor III
+  // dumps, 0x40 from empty to full), the level comes from command 01.
+  const { parseFrame } = require('../src/main/hid/drivers/hs6209');
+  assert.deepEqual(parseFrame([0xb5, 0x05, 0x94, 0x04, 0xff, 0x09, 0x40, 0x38]), { link: 0x40 });
+  assert.deepEqual(parseFrame([0xb5, 0x67, 0x8e, 0x38, 0x89, 0xff, 0x09, 0x00]), { link: 0 });
+  assert.equal(parseFrame([0xb5, 0x05, 0x93, 0x04, 0, 0, 63, 0]), null);
 });
 
 test('ASUS ROG mice, MSI VERSA 300, Waizowl OGM 8K and the Void v2 on its cable', () => {
@@ -929,4 +931,18 @@ test('ASUS ROG OMNI receiver reads the mouse (report 3) and the keyboard (report
   assert.equal(omni.matches(device('\?\hid#vid_0b05&pid_1ace&mi_00#x', 0x0001)), false);
   const { familyOf } = require('../src/main/hid/cable');
   assert.deepEqual(familyOf({ vendorId: 0x0b05, productId: 0x1ace }, 'rog-omni'), { key: 'family:ASUS ROG OMNI receiver', cable: false });
+});
+
+test('Corsair Void v2 / HS80 MAX / Virtuoso MAX write report 2 at 64 bytes on FF42:0001 only (#514)', () => {
+  const max = entry(0x1b1c, 0x2a02);
+  assert.equal(max, entry(0x1b1c, 0x2a08));
+  for (const step of max.steps) { assert.equal(step.request[0], 0x02); assert.equal(step.request.length, 64); }
+  const channels = [
+    { usagePage: 0xff42, usage: 0x01, interface: 4, path: 'col01' },
+    { usagePage: 0xff42, usage: 0x02, interface: 4, path: 'col02' },
+  ];
+  assert.deepEqual(channelsFor({ channels }, max).map((c) => c.path), ['col01']);
+  const cable = entry(0x1b1c, 0x2a09);
+  assert.equal(cable.steps[0].request[0], 0x02);
+  assert.equal(cable.steps[0].request.length, 64);
 });

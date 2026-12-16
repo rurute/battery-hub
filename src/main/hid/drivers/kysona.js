@@ -77,15 +77,16 @@ function matches(logicalDevice) {
 // 0x0A, and bit 7 of the level as charging (OpenMouse-Project/mouse-protocol, Redragon M719 Pro).
 // Some receivers send 0-10 without either sign: tenths is set for those (TENTHS_RECEIVERS).
 // At 100 the mouse is full: it keeps saying "charging" while on its cable, so that is read as done.
-function parseFrame(arr, tenths = false) {
+function parseFrame(arr, tenths = false, twoCharges = false) {
   if (arr[1] !== 0x04) return null;
   if (arr[0] === 0x08) {
     let capacity = arr[6];
     // firmware sends a zeroed "not ready yet" frame sometimes; keep waiting for a real one
     if (!(capacity > 0 && capacity <= 100)) return null;
     if (tenths && capacity <= 10) capacity *= 10;
-    // charging only when byte 7 is 1, as ATK/VXE's own hub reads it (COMPX GetBatteryLevel, Jr.charging)
-    return { capacity, charging: capacity < 100 && arr[7] === 1, voltageMv: (arr[8] << 8) | arr[9] };
+    // charging only when byte 7 is 1, as ATK/VXE's own hub reads it (COMPX GetBatteryLevel, Jr.charging). DAREU's
+    // own ALL IN ONE app (1.5.8.26, PageDeviceInfoJm.BatteryCallback) draws a charging bolt for 2 as well (#392).
+    return { capacity, charging: capacity < 100 && (arr[7] === 1 || (twoCharges && arr[7] === 2)), voltageMv: (arr[8] << 8) | arr[9] };
   }
   if (arr[0] !== 0x09 || arr.length < 8) return null;
   let capacity = arr[6] & 0x7f;
@@ -113,6 +114,36 @@ function commandChannels(logicalDevice) {
   return main ? [main, ...others] : [];
 }
 
+// Pulsar's own configurator (PULSAR BIBIMBAP 1.2.3, its cMouse page, read 2026-12-12; issue #467) shows
+// a level worked out from the voltage the mouse sends (bytes 8-9), not the mouse's own level byte: 5 %
+// per step of this table (mV), straight between steps, 100 above the last (99 while charging). The
+// configurator also nudges 0 and 15 up by one. The mouse's own byte is kept when no voltage came.
+const PULSAR = 0x3710;
+// Redragon's King Pro 4K (M916-PRO-4K) software (v1.0.0.4, its HIDUsb.dll and Cfg BatteryParam; read 2026-12-13,
+// issue #432) works the level out from the voltage with this same table and the same steps, for its receivers
+// 3554:f54c / f54f and the mouse on its cable f54d. Scyrox's S-center 3.1.0 web driver (www.scyrox.net, read
+// 2026-12-14, issue #506) does the same for its receivers f517 / f5f4 / f5f7 and cables f515 / f5f6. Exact ids:
+// 3554 is also VXE's (none of these is in ATK/VXE's hub).
+const VOLTAGE_LEVEL = new Set(['3554:f54c', '3554:f54f', '3554:f54d', '3554:f517', '3554:f5f4', '3554:f5f7', '3554:f515', '3554:f5f6']);
+const usesVoltage = (d) => d.vendorId === PULSAR
+  || VOLTAGE_LEVEL.has(`${(d.vendorId || 0).toString(16).padStart(4, '0')}:${(d.productId || 0).toString(16).padStart(4, '0')}`);
+const PULSAR_MV = [3050, 3420, 3480, 3540, 3600, 3660, 3720, 3760, 3800, 3840, 3880, 3920, 3940, 3960, 3980, 4000,
+  4020, 4040, 4060, 4080, 4110];
+function pulsarLevel(mv, charging) {
+  if (!(mv > 0)) return null;
+  const step = PULSAR_MV.findIndex((top) => mv < top);
+  if (step === -1) return charging ? 99 : 100;
+  if (step === 0) return null; // below the table: the mouse's own byte says more
+  const low = PULSAR_MV[step - 1];
+  let level = (mv - low) / ((PULSAR_MV[step] - low) / 5) + 5 * (step - 1);
+  if (level === 0 || level === 15) level += 1;
+  return Math.round(level) || null;
+}
+function pulsarReading(reading) {
+  const level = pulsarLevel(reading.voltageMv, reading.charging);
+  return level ? { ...reading, capacity: level } : reading;
+}
+
 async function readBattery(logicalDevice) {
   // Cards added before the Compx keyboard receiver had its own driver are saved under this one.
   if (compx.matches(logicalDevice)) return compx.readBattery(logicalDevice);
@@ -129,9 +160,11 @@ async function readMouse(logicalDevice) {
   const failures = [];
   const answers = answerChannel(logicalDevice);
   const tenths = readsTenths(logicalDevice);
+  const twoCharges = logicalDevice.vendorId === 0x260d; // DAREU
   for (const channel of channels) {
     try {
-      return await readFrom(channel, channel === channels[0] ? answers : null, tenths);
+      const reading = await readFrom(channel, channel === channels[0] ? answers : null, tenths, twoCharges);
+      return usesVoltage(logicalDevice) ? pulsarReading(reading) : reading;
     } catch (e) {
       if (!/cannot write|could not read/i.test(e.message)) throw e;
       failures.push({ channel, error: e });
@@ -152,16 +185,16 @@ const FEATURE_WAIT_MS = 150;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const sameBytes = (a, b) => a.length >= b.length && b.every((x, i) => a[i] === x);
 
-async function readFrom(channel, answers, tenths = false) {
-  if (answers && split.has(channel.path)) return readSplit(channel, answers, tenths);
-  if (featureOnly.has(channel.path)) return readByFeature(channel, tenths);
+async function readFrom(channel, answers, tenths = false, twoCharges = false) {
+  if (answers && split.has(channel.path)) return readSplit(channel, answers, tenths, twoCharges);
+  if (featureOnly.has(channel.path)) return readByFeature(channel, tenths, twoCharges);
   try {
-    return await readByInput(channel, tenths);
+    return await readByInput(channel, tenths, twoCharges);
   } catch (e) {
     if (!/could not read/i.test(e.message)) throw e;
     if (answers) {
       try {
-        const reading = await readSplit(channel, answers, tenths);
+        const reading = await readSplit(channel, answers, tenths, twoCharges);
         split.add(channel.path);
         return reading;
       } catch (splitError) {
@@ -170,7 +203,7 @@ async function readFrom(channel, answers, tenths = false) {
     }
     featureOnly.add(channel.path);
     try {
-      return await readByFeature(channel, tenths);
+      return await readByFeature(channel, tenths, twoCharges);
     } catch (featureError) {
       if (featureError.message === ASLEEP) throw featureError;
       // Not a feature-only receiver either: report what went wrong both ways.
@@ -191,7 +224,7 @@ async function askByFeature(channel, dev, request) {
   return [];
 }
 
-async function readByFeature(channel, tenths = false) {
+async function readByFeature(channel, tenths = false, twoCharges = false) {
   try {
     const dev = await session.acquire(channel.path);
     const deadline = Date.now() + RESPONSE_TIMEOUT_MS;
@@ -202,7 +235,7 @@ async function readByFeature(channel, tenths = false) {
         if (++offInARow >= OFF_ANSWERS) throw new Error(ASLEEP);
       } else {
         offInARow = 0;
-        const reading = parseFrame(await askByFeature(channel, dev, BATTERY_REQUEST), tenths);
+        const reading = parseFrame(await askByFeature(channel, dev, BATTERY_REQUEST), tenths, twoCharges);
         if (reading) return reading;
       }
       await sleep(REPOKE_MS);
@@ -236,7 +269,7 @@ const tenthsId = (id) => { const [v, p] = String(id || '').split(':').map(Number
 const readsTenths = (d) => TENTHS_RECEIVERS.has(d.productId) || tenthsId(d.savedAs);
 const answerChannel = (logicalDevice) => logicalDevice.channels.find((c) => c.usagePage === 0xff01) || null;
 
-async function readSplit(channel, answers, tenths = false) {
+async function readSplit(channel, answers, tenths = false, twoCharges = false) {
   const out = await session.acquire(channel.path);
   const dev = await session.acquire(answers.path);
   await session.readQueued(answers.path, dev);
@@ -259,7 +292,7 @@ async function readSplit(channel, answers, tenths = false) {
       nextPoke = Date.now() + REPOKE_MS;
     }
     const frame = await session.read(answers.path, dev, READ_SLICE_MS);
-    const reading = parseFrame(frame, tenths);
+    const reading = parseFrame(frame, tenths, twoCharges);
     if (reading) return reading;
     const status = parseStatus(frame);
     if (status === true) { connected = true; offInARow = 0; }
@@ -271,7 +304,7 @@ async function readSplit(channel, answers, tenths = false) {
   throw new Error('timeout waiting for battery response');
 }
 
-async function readByInput(channel, tenths = false) {
+async function readByInput(channel, tenths = false, twoCharges = false) {
   const dev = await session.acquire(channel.path);
   await session.readQueued(channel.path, dev); // a late reply to an old request is stale
 
@@ -292,7 +325,7 @@ async function readByInput(channel, tenths = false) {
       nextPoke = Date.now() + REPOKE_MS;
     }
     const frame = await session.read(channel.path, dev, READ_SLICE_MS);
-    const reading = parseFrame(frame, tenths);
+    const reading = parseFrame(frame, tenths, twoCharges);
     if (reading) return reading;
     const status = parseStatus(frame);
     if (status === true) {
@@ -308,4 +341,4 @@ async function readByInput(channel, tenths = false) {
 }
 
 // The mouse reappears under another product id while charging over its cable.
-module.exports = { id: 'kysona', hasWiredIdentity: true, matches, parseFrame, parseStatus, readBattery, readMouse, readsTenths };
+module.exports = { id: 'kysona', hasWiredIdentity: true, matches, parseFrame, parseStatus, readBattery, readMouse, readsTenths, pulsarLevel, usesVoltage };

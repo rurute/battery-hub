@@ -23,6 +23,14 @@
 //                    'O'/'F' (taken/busy) acknowledgement with HidD_GetInputReport, which node-hid doesn't
 //                    have, so here a request that gets no reply is simply sent again.
 //
+//   0x0555 BlackShark V2 Pro (2023) dongle (issue #503): the YS-Tech frame without the CRC (bytes 3-4 stay
+//                    0) and with sequence 0, as Razer Synapse's own headset module sends it (OpenSynapse's
+//                    RazerMxicHeadsetProtocol; OpenRazer PR #2862, HaloBattery, blackshark-battery and ferloom
+//                    send the same bytes). Remote mode is sent twice, 35 ms apart, without waiting for an
+//                    answer, as Synapse does; local mode once on the way out. Captured replies: 21 01 01 4B =
+//                    75 %. The dongle also pushes 02 0D 50 49 01 C0 status reports, which don't fit a frame
+//                    and are skipped. Not confirmed on hardware yet.
+//
 // The level is the headset's own percentage and charging is its cable flag, both "customer data" GETs
 // (group 0x08) answered with op 01 and no 0x80|seq: from nightdevx/barracuda-x-battery (MIT, barracuda.py,
 // checked on a 0550) and leag/razer-barracuda (docs/PROTOCOL.md, 0552 captures: GET 21 -> 21 01 01 VV,
@@ -36,6 +44,7 @@ const session = require('../session');
 const RAZER = 0x1532;
 const MACRONIX = 0x0552;
 const YSTECH = 0x0550;
+const BLACKSHARK = 0x0555;
 const VENDOR_PAGE = 0xff00;
 const REPORT_SIZE = 64;
 const REMOTE_MODE = [0x0e, [0x02, 0xe1, 0x01]];
@@ -56,7 +65,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const channelOf = (d) => d.channels.find((c) => c.usagePage === VENDOR_PAGE) || null;
 
 function matches(logicalDevice) {
-  return logicalDevice.vendorId === RAZER && (logicalDevice.productId === MACRONIX || logicalDevice.productId === YSTECH)
+  return logicalDevice.vendorId === RAZER && [MACRONIX, YSTECH, BLACKSHARK].includes(logicalDevice.productId)
     && !!channelOf(logicalDevice);
 }
 
@@ -79,6 +88,7 @@ function frameFor(productId, race) {
   frame[1] = 0x80;
   frame[2] = race.length;
   race.forEach((b, i) => { frame[5 + i] = b; });
+  if (productId === BLACKSHARK) return frame;
   const crc = crc16Xmodem(frame);
   frame[3] = crc & 0xff;
   frame[4] = crc >> 8;
@@ -116,7 +126,7 @@ function replyIn(productId, r, group, seq, match = answers(group, seq)) {
 }
 
 async function race(channel, dev, productId, [group, body], matchFor = (seq) => answers(group, seq)) {
-  const seq = nextSequence();
+  const seq = productId === BLACKSHARK ? 0 : nextSequence();
   const match = matchFor(seq);
   const out = frameFor(productId, [0x50, 0x41, group, seq, ...body]);
   for (let send = 0; send < SENDS; send++) {
@@ -169,12 +179,26 @@ function fromSamples(samples) {
   return { capacity: Math.max(1, toPercent(mv)), charging, voltageMv: mv };
 }
 
+async function readBlackShark(channel, dev) {
+  const send = ([group, body]) => session.write(channel.path, dev, frameFor(BLACKSHARK, [0x50, 0x41, group, 0x00, ...body]));
+  try {
+    for (let i = 0; i < 2; i++) { await send(REMOTE_MODE); await sleep(35); }
+    const percent = customValue(await race(channel, dev, BLACKSHARK, customGet(PERCENT), customAnswer(PERCENT)));
+    if (percent === null || percent > 100) throw new Error('headset is off');
+    const cable = customValue(await race(channel, dev, BLACKSHARK, customGet(CABLE), customAnswer(CABLE)));
+    return { capacity: Math.max(1, percent), charging: cable === 1 };
+  } finally {
+    await send(LOCAL_MODE).catch(() => {});
+  }
+}
+
 async function readBattery(logicalDevice) {
   const channel = channelOf(logicalDevice);
   if (!channel) throw new Error('no command channel');
   const { productId } = logicalDevice;
   const dev = await session.acquire(channel.path);
   await session.readQueued(channel.path, dev);
+  if (productId === BLACKSHARK) return readBlackShark(channel, dev);
   if (productId === MACRONIX && !(await enterAppMode(channel, dev))) throw new Error('headset is not answering');
   const samples = [];
   let direct = null;

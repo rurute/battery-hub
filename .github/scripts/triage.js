@@ -80,7 +80,7 @@ function decide(report, others, latest) {
   }
   const noLead = same.find((o) => o.noLead);
   if (noLead) {
-    return { labels: [LABELS.duplicate.name], close: true, comment: `Thanks! This device (${report.hardware}) was already looked into in #${noLead.number}, and we haven't found a way to read its battery yet. If you know an app that shows its battery, or have anything new, please comment there: it reopens it.` };
+    return { labels: [LABELS.duplicate.name], close: true, comment: `Thanks! This device (${report.hardware}) was already looked into in #${noLead.number}, and we haven't found a way to read its battery yet. If you have anything new, please comment there: it reopens it.` };
   }
   const supported = same.find((o) => o.supported);
   if (supported) {
@@ -99,7 +99,7 @@ function decide(report, others, latest) {
   if (report.bytes && report.hasLevel) labels.push(LABELS.good.name);
   else if (!report.captured) {
     labels.push(LABELS.noData.name, 'needs info');
-    return { labels, close: false, comment: "Thanks! The scan didn't catch anything from this device yet. Please make sure it's on and awake, turn it off and on while the scan runs, and post the new result. If you know an app that shows its battery, tell me which." };
+    return { labels, close: false, comment: "Thanks! The scan didn't catch anything from this device yet. Please make sure it's on and awake, turn it off and on while the scan runs, and post the new result." };
   }
   return { labels, close: false, comment: null };
 }

@@ -13,10 +13,14 @@ const { pad } = require('./exchange');
 // Maxwell and Maxwell 2, PC and Xbox; 4b1e is the Xbox Maxwell on USB-C and 4ba9 the Maxwell 2 ANC
 // dongle (HeadsetControl PRs #642, #644, both checked on hardware). Skullcandy's PLYR (34f0:3210) and
 // Crusher PLYR 720 (34f0:5310) speak the same Airoha RACE framing (HaloBattery skullcandy.py, capture
-// of 70 % = Skull-HQ; patalbansishashank/Headroom on the author's PLYR 720).
+// of 70 % = Skull-HQ; patalbansishashank/Headroom on the author's PLYR 720). The Turtle Beach Stealth 500P
+// dongle (10f5:2280, issue #510) too: GhouI's tb-battery reader sends these bytes on its FF13 collection and reads
+// 05 5D 05 00 D6 0C 00 00 <percent> back from input report 7; the reporter's scan has that collection and caught
+// nothing, as a pulled reply would. Swarm II itself wasn't read. Not confirmed on hardware yet.
 const PRODUCTS = new Map([
   [0x3329, new Set([0x4b19, 0x4b18, 0x4b29, 0x4b28, 0x4b1e, 0x4ba9])],
   [0x34f0, new Set([0x3210, 0x5310])],
+  [0x10f5, new Set([0x2280])],
 ]);
 const REPORT_OUT = 0x06;
 const REPORT_SIZE = 62;

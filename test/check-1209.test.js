@@ -89,7 +89,7 @@ test('ATK YOGO 75 PRO dongle 373b:11ff: AA 10 then AA 30, level at byte 8 (ATK H
 test('Rapoo MT760PRO 186a: no frame yet means waiting, not a failure (#413)', () => {
   const { isExpectedFailure } = require('../src/main/diagnostics');
   assert.equal(isExpectedFailure('waiting for the mouse to send its level', false), true);
-  assert.match(require('fs').readFileSync(require.resolve('../src/main/hid/drivers/rapoo'), 'utf8'), /RARE_PUSHERS = new Set\(\[0x186a\]\)/);
+  assert.match(require('fs').readFileSync(require.resolve('../src/main/hid/drivers/rapoo'), 'utf8'), /RARE_PUSHERS = new Set\(\[0x186a[,\]]/);
 });
 
 test('DAREU 2.4G receiver 260d:0042: TG battery read on feature report 0 (dr.dareu.com, #434)', () => {
@@ -97,7 +97,7 @@ test('DAREU 2.4G receiver 260d:0042: TG battery read on feature report 0 (dr.dar
   const dareu = t.find({ vendorId: 0x260d, productId: 0x0042, channels: [] });
   const step = dareu.steps[0];
   assert.equal(step.via, 'feature');
-  assert.deepEqual(step.request.slice(0, 5), [0x00, 0x10, 0x03, 0x07, 0x80]);
+  assert.deepEqual(step.request.slice(0, 5), [0x00, 0x10, 0x04, 0x07, 0x80]); // ALL IN ONE 1.5.8.26 sends 04
   const reply = (status, level) => { const f = new Array(65).fill(0); f[1] = 0x12; f[2] = 3; f[3] = 7; f[4] = 0x80; f[7] = status; f[8] = level; return f; };
   assert.deepEqual(step.parse(reply(0, 87)), { capacity: 87, charging: false });
   assert.deepEqual(step.parse(reply(1, 60)), { capacity: 60, charging: true });

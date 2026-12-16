@@ -24,8 +24,12 @@ const channelOf = (d) => d.channels.find((c) => c.usagePage === 0xff60 && c.usag
 const low = (bytes) => bytes.reduce((a, b) => a + b, 0) & 0xff;
 const padded = (bytes) => bytes.concat(new Array(Math.max(0, SIZE - bytes.length)).fill(0));
 
+// ATK's 8K keyboard receivers, which ATK HUB 3.2.35 reads with this BY Tech keyboard SDK ("wireless8K",
+// ff60:0061; issue #341): A87 Ultra 373b:1242, A98 Ultra 1244, RS8 Neo 1255. Not confirmed on hardware.
+const ATK_8K = new Set([0x1242, 0x1244, 0x1255]);
+
 function matches(d) {
-  return d.vendorId === VENDOR && PRODUCTS.has(d.productId) && !!channelOf(d);
+  return ((d.vendorId === VENDOR && PRODUCTS.has(d.productId)) || (d.vendorId === 0x373b && ATK_8K.has(d.productId))) && !!channelOf(d);
 }
 
 function packet(total, index, payload, sync) {

@@ -166,6 +166,9 @@ async function wake(logicalDevice, entry) {
 }
 
 async function readBattery(logicalDevice) {
+  // Cards for HS6209 receivers (1EA7 and others) saved while the table read them have their own driver now.
+  const hs6209 = require('./hs6209');
+  if (hs6209.matches(logicalDevice)) return hs6209.readBattery(logicalDevice);
   const entry = table.find(logicalDevice);
   if (!entry) throw new Error('unsupported device');
   let lastError = new Error('no command channel');

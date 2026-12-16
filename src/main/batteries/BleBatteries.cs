@@ -184,7 +184,9 @@ static class Program
                             }
                         };
                         // Shared: XP-Pen's driver keeps its own subscription. Left on afterwards for the same reason.
-                        Wait(c.WriteClientCharacteristicConfigurationDescriptorAsync(GattClientCharacteristicConfigurationDescriptorValue.Notify), 3000);
+                        // One that fails (XP-Pen's driver reconnecting, say) doesn't stop the others (issue #329).
+                        try { Wait(c.WriteClientCharacteristicConfigurationDescriptorAsync(GattClientCharacteristicConfigurationDescriptorValue.Notify), 3000); }
+                        catch (Exception) { }
                     }
                     var writer = new DataWriter();
                     writer.WriteBytes(new byte[] { 0x02, 0xB8, 0x04, 0, 0, 0, 0, 0, 0, 0 });
@@ -324,6 +326,12 @@ static class Program
     // --all also reads devices Windows already has a level for (to check this read against Windows).
     // --only <MAC,MAC> reads just those devices: the app's timer asks only for the ones it tracks, so a
     // paired device nobody added isn't woken every few minutes.
+    static bool IsXpPen(string id, HashSet<string> xppen)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(id, @"^BTHLE\\DEV_([0-9A-F]{12})\\", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return m.Success && xppen.Contains(m.Groups[1].Value.ToUpperInvariant());
+    }
+
     static int Main(string[] args)
     {
         bool all = Array.IndexOf(args, "--all") >= 0;
@@ -340,7 +348,12 @@ static class Program
         HashSet<string> xppen;
         try { xppen = XpPenMacs(); }
         catch (Exception) { xppen = new HashSet<string>(); }
-        foreach (string id in Ids())
+        // XP-Pen tablets first, so a list of paired devices that are away can't push them past the stop
+        // (issue #329), and each find is printed at once: if the app stops this early, the last line still
+        // holds what was read.
+        var ids = new List<string>(Ids());
+        ids.Sort((a, b) => (IsXpPen(b, xppen) ? 1 : 0) - (IsXpPen(a, xppen) ? 1 : 0));
+        foreach (string id in ids)
         {
             if (DateTime.UtcNow > stopAt) break;
             var m = System.Text.RegularExpressions.Regex.Match(id, @"^BTHLE\\DEV_([0-9A-F]{12})\\", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
@@ -366,6 +379,8 @@ static class Program
             byte[] name = Read(node, NAME);
             string label = name == null ? "Bluetooth device" : Encoding.Unicode.GetString(name).TrimEnd('\0');
             found.Add("{\"id\":" + Quote("ble:" + mac) + ",\"name\":" + Quote(label) + ",\"kind\":\"bluetooth\",\"capacity\":" + level + ",\"connected\":true" + charging + "}");
+            Console.Out.WriteLine("[" + string.Join(",", found.ToArray()) + "]");
+            Console.Out.Flush();
         }
         try
         {
