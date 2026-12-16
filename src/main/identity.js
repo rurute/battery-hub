@@ -69,4 +69,27 @@ function planReceiverMoves(devices, live) {
   return moves;
 }
 
-module.exports = { identityOf, address, routesOf, planMerges, planReceiverMoves };
+// A card's id is vendor:product:serial. Some devices come back under another serial (issue #424: a ROG
+// OMNI RECEIVER card said "not connected" while the same receiver showed up in Add device as new, and
+// adding it again made a second card, over and over). Only the serial differs, so the card moves to the
+// connected device when it is the only one of that vendor and product, no card has it, and no other card
+// of that model is missing too (then which is which can't be told). Devices told apart by an identity
+// (a Bluetooth address, a receiver slot) never move this way. [{ from: card, to: live device }]
+function planSerialMoves(devices, live) {
+  const cards = Object.values(devices);
+  const claimed = new Set(cards.flatMap((c) => routesOf(c).map((r) => r.id)));
+  const liveIds = new Set(live.map((d) => d.id));
+  const missing = cards.filter((c) => !c.hidden && !liveIds.has(c.id) && /^\d+:\d+:[^:]*$/.test(String(c.id)) && !identityOf(c));
+  const moves = [];
+  for (const card of missing) {
+    const [vendorId, productId] = String(card.id).split(':').map(Number);
+    if (missing.some((c) => c !== card && c.id.startsWith(`${vendorId}:${productId}:`))) continue;
+    const same = live.filter((d) => d.vendorId === vendorId && d.productId === productId && !d.receiver);
+    if (same.length !== 1 || claimed.has(same[0].id) || identityOf(same[0])) continue;
+    moves.push({ from: card, to: same[0] });
+    claimed.add(same[0].id);
+  }
+  return moves;
+}
+
+module.exports = { identityOf, address, routesOf, planMerges, planReceiverMoves, planSerialMoves };

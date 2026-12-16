@@ -15,7 +15,7 @@ const PRODUCTS = new Set([0x1b50]);
 const GET = 0x0e;
 const BATTERY = 0x50;
 const LEVELS = [0, 15, 30, 50, 100];
-const ANSWER_WAIT_MS = 1500;
+const ANSWER_WAIT_MS = 2000; // ckb-next waits 2 s
 const READ_SLICE_MS = 100;
 
 const listenChannel = (d) => d.channels.find((c) => c.usagePage === 0xffc2 && c.usage === 0x03) || null;
@@ -43,26 +43,32 @@ async function readBattery(d) {
   const heard = latestOf(await session.readQueued(channel.path, dev));
   if (heard) return heard;
 
-  let written = false;
+  // These collections have no report ids, so Windows takes the first byte as report id 0 and drops it:
+  // ckb-next sends the bare 64-byte frame 0e 50 00.., so it goes out as 00 0e 50 .. (65 bytes; issue #387,
+  // where 0e 50 alone was never answered and only iCUE's answers were heard). The old 2-byte write is
+  // the second try.
   let lastError = null;
-  for (const target of askChannels(d)) {
-    try {
-      const handle = target.path === channel.path ? dev : await session.acquire(target.path);
-      await session.write(target.path, handle, [GET, BATTERY]);
-      written = true;
-      break;
-    } catch (e) {
-      lastError = e;
+  for (const request of [[0x00, GET, BATTERY, ...new Array(62).fill(0)], [GET, BATTERY]]) {
+    let written = false;
+    for (const target of askChannels(d)) {
+      try {
+        const handle = target.path === channel.path ? dev : await session.acquire(target.path);
+        await session.write(target.path, handle, request);
+        written = true;
+        break;
+      } catch (e) {
+        lastError = e;
+      }
     }
+    if (!written) continue;
+    const deadline = Date.now() + ANSWER_WAIT_MS;
+    while (Date.now() < deadline) {
+      const reading = parseBattery(await session.read(channel.path, dev, READ_SLICE_MS));
+      if (reading) return reading;
+    }
+    lastError = null;
   }
-  if (!written) throw lastError || new Error('no command channel');
-
-  const deadline = Date.now() + ANSWER_WAIT_MS;
-  while (Date.now() < deadline) {
-    const reading = parseBattery(await session.read(channel.path, dev, READ_SLICE_MS));
-    if (reading) return reading;
-  }
-  throw new Error('keyboard is not answering');
+  throw lastError || new Error('keyboard is not answering');
 }
 
 module.exports = { id: 'corsair-nxp', matches, readBattery, parseBattery };

@@ -6,6 +6,66 @@ All notable changes to this project are documented here. Versions follow
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-15
+
+### Added
+- Razer Mouse Dock Pro: its card now shows which mouse is on the dock under its name (such as "Basilisk V3 Pro"), as the dock reports it (issue #336, an idea and the command from its owner).
+- Genesis Zircon 660 Pro on its 2.4G dongle (331a:502e, issue #485): level (in 10 % steps) and charging, asked the way Genesis' own Zircon 660 Pro software asks it. Not confirmed on hardware yet.
+- LunaFury TYPE33 on its 8K receiver (373e:0084, issue #422): LunaFury's own web driver asks it for the battery exactly as Battery Hub asks LAMZU-style receivers, so it is now listed. Not confirmed on hardware yet.
+- Darmoshark M5 Pro on its MOJI 8K receiver (1915:0725, issue #483), read as Darmoshark's own web driver reads it. Not confirmed on hardware yet.
+- FGG MADLIONS MAD G on its MAG 1K dongle (373b:100f / 1010, issue #492), read as FGG's own FGG HUB reads it, with charging. Not confirmed on hardware yet.
+- Redragon King Pro 4K (M916-PRO-4K, 3554:f54c / f54f, issue #432): the level is worked out from the mouse's voltage, as Redragon's own software does. Not confirmed on hardware yet.
+- Glorious Series One PRO Wireless (258a:2031 and its cable 2018, issue #472), Model O PRO Wireless and Model D PRO Wireless: Glorious CORE reads them the same way as the Model O 2 PRO. Not confirmed on hardware yet.
+- Rapoo VT9 PRO 4K (the first version) on its receiver (24ae:1205, issue #466): level, from the message the mouse sends by itself, read the way Rapoo's own AHUB driver reads its Telink mice (the owner's scan reads 99 % at their 99 %). Nothing is written to it. Not confirmed on hardware yet.
+- Rapoo VT9 on its receiver (24ae:1414, issue #513) and its cable (4614): read like the other VT mice, from the level the mouse sends, as Rapoo's own web driver lists it. Not confirmed on hardware yet.
+- Rapoo MT-series mouse on receiver 24ae:187b (issue #404): Battery Hub listens for the level it sends now and then, as Rapoo's own driver does for its MT760 family. Not confirmed on hardware yet.
+- Mice on the USB Receiver 1919:1919 (issue #277), asked the way the Redragon M690 PRO family is. Not confirmed on hardware yet.
+- Keychron mice behind the Keychron Link (3434:d030, issue #72) and the Wireless Link-KM (362d:d107 / d108, issue #342), asked the way Keychron's Launcher asks them. Not confirmed on hardware yet.
+- The Logitech G PRO 2 LIGHTSPEED receiver (046d:c543, issue #489) is known as a single-device receiver, so its card joins the mouse's cable card.
+- MelGeek keyboards on the MG-Dongle (0416:e324, issue #441), asked the way MelGeek Hive asks the dongle, with charging. Not confirmed on hardware yet.
+- PMO keyboards (Aurora 80, PMO P75, WAVE 75, PMO 80) on PMO's 2.4G receiver 36b0:3002 (issue #342), read as PMOHub reads them, with charging. Not confirmed on hardware yet.
+- Dark Project ONIONITE 87 on its 2.4G receiver (342d:e411, issues #484, #486), asked the way Dark Project's own WEB LAB asks it. No charging flag. Not confirmed on hardware yet.
+- ATK A87 Ultra, A98 Ultra and RS8 Neo keyboards on their 8K receivers (373b:1242 / 1244 / 1255, issue #341), read as ATK HUB reads them. Before, the A87 Ultra's receiver was taken for an ATK mouse and showed "asleep". Not confirmed on hardware yet.
+- SONY INZONE H9 and H7, the first versions (054c:0e53, issue #475): level and charging over the dongle's serial port, the way INZONE Hub talks to it, from @xunmo1 (pull request #461), tested on a real H9. A serial port can't be shared, so the level shows while INZONE Hub is closed. The H7, which uses the same dongle, isn't confirmed yet.
+- ASUS ROG Cetra Open Wireless (0b05:1cac, issue #479): both earbuds' levels (the card shows the lower one) and charging, asked the way ASUS's own Gear Link web app asks. Not confirmed on hardware yet.
+- Logitech G522 LIGHTSPEED (046d:0b18, issue #436): level and charging, asked through the receiver the way HeadsetControl, tested on a G522, asks. Not confirmed on hardware yet.
+- ENDORFY Viro Wireless on its other receivers (3738:0072, the black headset, issue #474, and 3738:00f0), which ENDORFY's own Viro Studio installs as the same device as the 00ee already read. Not confirmed on hardware yet.
+- Maono PD100W mic through its Wireless Mic RX receiver (352f:0414, issue #408), asked the way Maono Link asks it. Not confirmed on hardware yet.
+- Yealink BT51 Bluetooth dongle (6993:b204, issue #459): the headset's level, asked the way Yealink USB Connect asks it. Not confirmed on hardware yet.
+- GameSir Cyclone 2 (3537:0575, issue #495, and the ids GameSir Connect lists for it): level and charging from the messages the controller sends by itself, read where GameSir's own GameSir Connect reads them. Nothing is written to it. Not confirmed on hardware yet.
+- GameSir G7 Pro 8K (3537:1033, 1035, 10c5, 10c6, 10b8, issue #512): its real level and charging, read the way GameSir Connect does (its 0F F2 00 heartbeat, then report 0x12). Before, only its Xbox side was seen, which always says full, so it showed 100%. Not confirmed on hardware yet.
+- MCHOSE G7 Max on its receiver (41e4:1001, also 1003 and the cable 1204; issue #511): level and charging, asked the way MCHOSE's own G7 MAX driver does. Not confirmed on hardware yet.
+- GANSS GS3104T-PRO on its 2.4G dongle (05ac:024f, issue #497), told apart from the AULA, AJAZZ and Lofree boards on the same id by its name, and asked the way GANSS's own web driver and two projects tested on this keyboard do. Not confirmed on hardware yet.
+- Glorious Model O 2 Wireless (093a:822d, issue #502), Model D 2 Wireless and Model O 2 Mini Wireless, on their receivers and cables: Battery Hub listens for the level the mouse sends about once a minute, as Glorious CORE does (nothing is written to it), so the first reading can take a minute. Not confirmed on hardware yet.
+- Turtle Beach Stealth 500P on its dongle (10f5:2280, issue #510): the level, asked with the same Airoha battery request as the Audeze Maxwell. No charging state on the dongle. Not confirmed on hardware yet.
+- Razer BlackShark V2 Pro (2023) on its 2.4 GHz dongle (1532:0555, issue #503): level and charging, asked the way Razer Synapse does. Not confirmed on hardware yet.
+- BEITONG BTP-KP70A on its XInput dongle (20bc:5130, issue #458): level and charging, as BEITONG's own iControl app reads them, instead of Windows' coarse Xbox reading. Not confirmed on hardware yet.
+
+### Changed
+- Scyrox Turbo 8K and other Scyrox mice (receivers 3554:f517, f5f4, f5f7; cables f515, f5f6; issue #506): the level is worked out from the mouse's voltage, as Scyrox's S-center does, so it matches the app instead of the mouse's rougher own number. Not confirmed on hardware yet.
+- A keyboard, mouse, headset or controller on a receiver with a plain name ("2.4G Dongle") gets its own icon instead of the plug, from what Battery Hub knows it reads (issue #499). Cards already added get it at their next reading; an icon you picked yourself stays.
+- DAREU mice on Compx receivers (such as the A950 Air, issue #392): the second charging state DAREU's own ALL IN ONE app shows with a charging bolt now shows as charging too.
+- GameSir Nova 2 Lite: a level the controller reports above 100 shows as 100, as GameSir Connect does, instead of no reading.
+- DAREU 2.4G receivers with TG firmware (issue #434): asked the way DAREU's own ALL IN ONE app asks them, which also checks the answer more strictly, and two more receivers are known: 260d:0037 (keyboards such as the EK87 PRO, Z82 PRO and A98) and 260d:1131 (mice such as the A980 PRO and A950 AIR on TG firmware). Not confirmed on hardware yet.
+- Pulsar mice (such as the TenZ 2.0 on the LINK 2 dongle, issue #467): the level is now worked out from the battery voltage the mouse sends, the way Pulsar's own configurator does, so it matches what Pulsar's software shows.
+- Logitech G PRO X 2 LIGHTSPEED (issue #256): the headset is first asked where its battery feature is, as HeadsetControl now does, and the fixed position is only the fallback.
+- KRUX Drox: charging now shows too (byte 9 of the battery answer, as PMOHub reads it).
+- Confirmed by their owners: XP-Pen tablets over Bluetooth (Deco mini7W V2, issue #329), the AULA S75 Pro on its 2.4G dongle (issue #81) and the Redragon M602-KS on its receiver (issue #271) and the Razer Barracuda X (2022) on its 2.4 GHz dongle 1532:0550 (issue #480). The Keychron M3 on the Keychron Link works when added with Set up (issue #460).
+
+### Fixed
+- Telink mice on 320f receivers (issue #11): when the mouse refused the first way of asking, or answered it with 0, Battery Hub said "off" without trying the others. It now tries each, including the shorter request Telink's own software was seen sending. Not confirmed on hardware yet.
+- XP-Pen tablets over Bluetooth (issue #329) could drop out of Add device and their card when other paired Bluetooth devices were slow to answer: the tablet is now read first, what was read is kept even if the Bluetooth read runs long, and one failed subscription no longer stops it.
+- CORSAIR Virtuoso MAX, HS80 MAX and Void Wireless v2 (issue #514): Windows refused every request with "Cannot write to hid device", because it went out in the form Linux takes. It is now sent the way Windows expects for these receivers (like the Virtuoso SE, which works). Not confirmed on hardware yet.
+- Send device report no longer points a keyboard to another product's report just because they share a USB id (05ac:024f and others told apart by name): the name has to match too (issue #497).
+- BY Tech mice (PIAO, EWEADN and others on 372e): while charging below full they showed "not answering"; the top bit of their level byte is the charging flag, as MCHOSE's driver for the same chip reads it.
+- Mice on HS6209 2.4G receivers (1ea7:0064 / 0066 / 0169, 32c2:0018 / 0064 / 0066, UGREEN 2b89:0043, Trust GXT 929 HELOX 145f:0326; issues #48, #447, #457, #395, #399, #64, #238, #302, #493) showed only whether the mouse was on. They now show its level, asked with the status command two open projects use on real hardware (mouse-battery-tray and acer-popgo-companion), with the Windows control-transfer fallback for receivers that ignore a plain write. These receivers send no charging flag. Not confirmed on these mice yet.
+- CORSAIR K63 Wireless on its receiver (issue #387): Battery Hub's own request went out in a form the keyboard ignores, so it only showed a level while iCUE was open. It is now sent the way ckb-next sends it.
+- Headsets that share the generic C-Media receiver id 291d:385d with the MCHOSE V9 PRO (such as the Secret Gear SX2 Ultra, issue #488, and the GamePro Skadi, issue #318) were taken for a V9 PRO and showed "headset is not answering". Only a receiver that calls itself V9 PRO (or G9 PRO) is read that way now.
+- A device that came back with another serial number (the ROG OMNI RECEIVER, issue #424) showed "not connected" on its card while Add device offered it as a new device, and adding it again made one more card each time. Its card now follows it, when it is the only one of its kind connected.
+- At start, the tray showed Battery Hub's own icon until each device's first reading, which for a device read through Windows took a whole poll interval (issue #468, thanks @linlinglin for the detailed write-up). The tray now starts on the last saved readings, and a card that waits for Windows' first scan is read again a few seconds later.
+- A card made with Set up before Battery Hub could read the device itself (a Rapoo MT760PRO, issue #413) kept its own way of reading, and kept timing out. When that read fails, Battery Hub's own reader for the device now gets a turn.
+- Set up scans showed only the first 32 bytes of each message, which hid a level further in (the GameSir Cyclone 2's is byte 36). A message with data past byte 32 now shows up to its last data byte, within 64.
+
 ## [2.1.0] - 2026-12-10
 
 ### Added
@@ -676,7 +736,8 @@ First stable release, consolidating the 1.0.x and 1.1.x series.
 Initial public release: live battery monitoring for wireless HID devices, per-device tray
 icons, low-battery notifications, history sparklines and the guided calibration wizard.
 
-[Unreleased]: https://github.com/battery-hub/battery-hub/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/battery-hub/battery-hub/compare/v2.1.1...HEAD
+[2.1.1]: https://github.com/battery-hub/battery-hub/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/battery-hub/battery-hub/compare/v2.0.13...v2.1.0
 [2.0.13]: https://github.com/battery-hub/battery-hub/compare/v2.0.12...v2.0.13
 [2.0.12]: https://github.com/battery-hub/battery-hub/compare/v2.0.11...v2.0.12

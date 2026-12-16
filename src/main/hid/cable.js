@@ -45,7 +45,7 @@ const EXPLICIT = new Map([
 
 // Drivers that read one maker's mice or keyboards both on the receiver and on the cable.
 const SAME_DRIVER_ON_CABLE = new Set(['kysona', 'compx', 'mchose-mouse', 'sinowealth', 'beken', 'bitmouse', 'yjx',
-  'akko', 'cherry', 'rapoo', 'gearhub', 'bytech', 'bloody', 'atkHoltek', 'controllers']);
+  'akko', 'cherry', 'rapoo', 'glorious-v2', 'gearhub', 'bytech', 'bloody', 'atkHoltek', 'controllers']);
 
 // "viper ultimate wired" and "viper ultimate wireless" are one mouse; so are "mamba wireless receiver"
 // and "mamba wireless wired".

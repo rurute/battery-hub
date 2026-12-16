@@ -42,7 +42,8 @@ function readBle(only = null) {
     if (process.platform !== 'win32' || !fs.existsSync(BLE_PROGRAM)) { resolve([]); return; }
     const args = only ? ['--only', only.join(',')] : [];
     execFile(BLE_PROGRAM, args, { windowsHide: true, timeout: BLE_TIMEOUT_MS, encoding: 'utf8' }, (err, stdout) => {
-      const list = err ? null : parseScan(String(stdout).trim().split(/\r?\n/).pop());
+      // Each line is the list so far, so a run stopped at the timeout still gives what it read (issue #329).
+      const list = lastList(stdout);
       // A device that didn't answer this time (asleep) keeps its last level until it does.
       if (list) for (const d of list) ble.set(d.id, { ...d, seenAt: Date.now() });
       resolve(list || []);
@@ -51,6 +52,15 @@ function readBle(only = null) {
   return bleRun;
 }
 let seenAt = 0;
+
+function lastList(stdout) {
+  const lines = String(stdout || '').trim().split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const list = lines[i].trim() ? parseScan(lines[i]) : null;
+    if (list) return list;
+  }
+  return null;
+}
 
 function parseScan(line) {
   try {
@@ -141,4 +151,5 @@ const list = () => Array.from(latest.values()).concat(Array.from(ble.values(), b
 const hasScanned = () => seenAt > 0;
 const isSystemId = (id) => /^(bt|ble|xinput|audio):/.test(id);
 
-module.exports = { scan, selfTest, startWatching, stopWatching, get, list, hasScanned, isSystemId, parseScan, _ble: ble, BLE_STALE_MS };
+module.exports = {
+  lastList, scan, selfTest, startWatching, stopWatching, get, list, hasScanned, isSystemId, parseScan, _ble: ble, BLE_STALE_MS };

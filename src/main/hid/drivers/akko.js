@@ -13,6 +13,12 @@ const REQUEST = pad([0x04, 0x00, 0x00, 0x1a, 0x06], 8);
 // Wobkey's driver for the Telink mice on the same collection (issues #11, #65, #134, #193) fills in
 // bytes 1-2 as the 16-bit sum of the command bytes; Akko's leaves them 0. Telink firmware may want it.
 const REQUEST_SUMMED = pad([0x04, 0x20, 0x00, 0x1a, 0x06], 8);
+// The form a Telink 320f:226f receiver answered while another program polled it in #193's scan: length 2,
+// the sum filled in (04 1C 00 1A 02 -> 04 1c 00 1a 02 00 00 00 5d, level 93). For Telink's own 320f
+// receivers, tried after the two above (issue #11). Byte 7 of a reply is the EVision status: FF or FE
+// means this form was refused (as in cherry.js and the HUAWEI entry), so the next form is tried.
+const REQUEST_SHORT = pad([0x04, 0x1c, 0x00, 0x1a, 0x02], 8);
+const TELINK = 0x320f;
 // CHERRY MX 3.0S Wireless (046a:00ea dongle, 00e3 cable) asks the same register with 03 .. 55 and the
 // sum filled in (HaloBattery cherry.py, from B1Chat/BatteryWatch, on the dongle).
 const CHERRY = 0x046a;
@@ -38,6 +44,7 @@ function matches(logicalDevice) {
 
 function parseReply(f) {
   if (f.length < 10 || f[0] !== 0x04 || f[3] !== 0x1a) return null;
+  if (f[7] === 0xff || f[7] === 0xfe) return { refused: true };
   if (f[8] > 100) return null; // not a level: keep waiting
   if (f[8] === 0) return { offline: true };
   return { capacity: f[8], charging: f[9] === 1 };
@@ -48,12 +55,37 @@ async function keyboardBursts(channel) {
     if (round > 0) await new Promise((r) => setTimeout(r, timing.gapMs));
     for (let i = 0; i < BURST; i++) {
       try {
-        return await exchange(channel, REQUEST, parseReply, BURST_STEP_MS);
+        const r = await exchange(channel, REQUEST, parseReply, BURST_STEP_MS);
+        if (!r.refused) return r;
       } catch (e) {
         if (!/^timeout/.test(e.message)) throw e;
       }
     }
   }
+  throw new Error('timeout waiting for battery response');
+}
+
+// Each form in turn until one gives a level. A timeout or a refusal moves on. A 0 ("off") ends it, as
+// before, except on Telink's 320f receivers, where the next form may still give the level (issue #11).
+async function mouseRead(channel, d) {
+  const forms = d.vendorId === CHERRY ? [REQUEST_CHERRY, REQUEST_SUMMED]
+    : d.vendorId === TELINK ? [REQUEST, REQUEST_SUMMED, REQUEST_SHORT] : [REQUEST, REQUEST_SUMMED];
+  let off = null;
+  for (const request of forms) {
+    let r;
+    try {
+      r = await exchange(channel, request, parseReply, 2000);
+    } catch (e) {
+      if (/^timeout/.test(e.message)) continue;
+      throw e;
+    }
+    if (r.capacity) return r;
+    if (r.offline) {
+      off = r;
+      if (d.vendorId !== TELINK) break;
+    }
+  }
+  if (off) return off;
   throw new Error('timeout waiting for battery response');
 }
 
@@ -65,9 +97,7 @@ async function readBattery(logicalDevice) {
   try {
     if (kind === 'keyboard') reading = await keyboardBursts(channel);
     else {
-      const first = logicalDevice.vendorId === CHERRY ? REQUEST_CHERRY : REQUEST;
-      reading = await exchange(channel, first, parseReply, 2000)
-        .catch((e) => (/^timeout/.test(e.message) ? exchange(channel, REQUEST_SUMMED, parseReply, 2000) : Promise.reject(e)));
+      reading = await mouseRead(channel, logicalDevice);
     }
   } catch (e) {
     if (/^timeout/.test(e.message)) throw new Error(`${kind} is not answering`);
@@ -77,4 +107,4 @@ async function readBattery(logicalDevice) {
   return reading;
 }
 
-module.exports = { id: 'akko', matches, readBattery, parseReply, isKeyboard, timing, BURST, REQUEST, REQUEST_SUMMED, REQUEST_CHERRY };
+module.exports = { id: 'akko', matches, readBattery, parseReply, isKeyboard, timing, BURST, REQUEST, REQUEST_SUMMED, REQUEST_SHORT, REQUEST_CHERRY };

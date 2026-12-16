@@ -95,7 +95,7 @@ test('BASIKE / RK receiver 258a:0150 is read by compx (#89); KRUX Drox AA frames
   assert.deepEqual(power.request.slice(0, 6), [0x00, 0xaa, 0x30, 0x00, 0x00, 0x18]);
   const reply = (cmd, status, level) => [0xaa, cmd, 0, 0, 0x18, 0, 0, status, level, 0];
   assert.deepEqual(start.parse(reply(0x10, 0x55, 0)), {});
-  assert.deepEqual(power.parse(reply(0x30, 0x55, 78)), { capacity: 78 });
+  assert.deepEqual(power.parse(reply(0x30, 0x55, 78)), { capacity: 78, charging: false });
   assert.equal(power.parse(reply(0x30, 0x0f, 78)), null);
   assert.equal(stop.noReply, true);
 });

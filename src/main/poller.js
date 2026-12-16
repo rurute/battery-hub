@@ -1,5 +1,5 @@
 const { driverById, detectDriver } = require('./hid/drivers');
-const { identityOf, routesOf, planMerges, planReceiverMoves } = require('./identity');
+const { identityOf, routesOf, planMerges, planReceiverMoves, planSerialMoves } = require('./identity');
 const cable = require('./hid/cable');
 const system = require('./system-batteries');
 const hidClient = require('./hid/hid-client');
@@ -273,6 +273,17 @@ async function attemptRead(cfg, driver, liveList) {
       return { status: 'ok', reading };
     } catch (e) {
       lastError = e;
+      // A card made with Set up keeps its own profile. When that read fails and Battery Hub has since
+      // learned to read the device itself, its own reader gets a turn (issue #413: a Rapoo MT760PRO card
+      // from Set up kept timing out after the built-in reader for it came out).
+      const builtIn = cfg.driverId === 'generic' ? detectDriver(candidate) : null;
+      if (builtIn) {
+        try {
+          return { status: 'ok', reading: await hidClient.readBattery(builtIn.id, candidate, null) };
+        } catch (e2) {
+          lastError = e2;
+        }
+      }
     }
   }
   // Couldn't reach the device at the path we cached: unplugged, or moved to another port.
@@ -325,6 +336,12 @@ async function reconcile(live) {
   for (const { from, to } of planReceiverMoves(store.getDevices(), live)) {
     // The receiver's serial says nothing about which device this is, so its identity stays behind.
     store.moveDevice(from.id, to.id, { product: to.product, identity: null });
+    trend.delete(from.id);
+    onCardsChanged(from.id);
+    changed = true;
+  }
+  for (const { from, to } of planSerialMoves(store.getDevices(), live)) {
+    store.moveDevice(from.id, to.id, {});
     trend.delete(from.id);
     onCardsChanged(from.id);
     changed = true;
@@ -480,12 +497,19 @@ async function pollAllDevices(onUpdate, only = null) {
           attempt = await attemptRead(target, driver, live);
         }
       }
+      // A card the table reader reads gets the type its entry knows (issue #499: a keyboard on a "2.4G"
+      // dongle showed the plug icon); a type already set, or an icon picked by hand, still wins.
+      if (attempt.status === 'ok' && route.driverId === 'tabled' && !cfg.deviceType) {
+        const liveDevice = live.find((d) => d.id === route.id);
+        const kind = liveDevice && require('./hid/drivers/table').iconKind(liveDevice);
+        if (kind) { store.upsertDevice(id, { deviceType: kind }); cfg.deviceType = kind; }
+      }
       if (attempt.status === 'ok') { result = attempt; break; }
       // "Found it but it didn't answer" says more than "isn't there".
       if (!result || result.status === 'no-candidates') result = { ...result, ...attempt };
     }
 
-    if (result.status === 'pending') continue; // the first Windows scan is still running
+    if (result.status === 'pending') { sawPending = true; continue; } // the first Windows scan is still running
     if (pluggedIn) {
       // On its cable: charging unless full, whatever its receiver says.
       if (result.status === 'ok') commitReading(id, { ...result.reading, charging: result.reading.charging === true || result.reading.capacity < 100 }, onUpdate);
@@ -551,13 +575,33 @@ function onUsbChange() {
   pollOnce(pollUpdate).catch((e) => console.error('poll after a USB change failed:', e && e.stack || e));
 }
 
+// A card read through Windows waits for Windows' first device scan, which a start's first poll usually
+// beats; then it would wait a whole poll interval for its first reading (issue #468). So while a poll
+// finds such a card waiting, it is read again a few seconds later, a bounded number of times.
+const PENDING_RETRY_MS = 3000;
+const PENDING_RETRIES = 10;
+let sawPending = false;
+let pendingLeft = 0;
+let pendingTimer = null;
+
 function start(onUpdate) {
   stop();
   pollUpdate = onUpdate;
   const intervalMs = Math.max(10, store.getPollIntervalSec()) * 1000;
   // A rejection here must never bubble up as an unhandledRejection (modern Node treats
   // that as fatal and would kill the whole app). Swallow + log; the next tick retries.
-  const safePoll = () => pollOnce(onUpdate).catch((e) => console.error('poll cycle failed:', e && e.stack || e));
+  const safePoll = () => {
+    sawPending = false;
+    return pollOnce(onUpdate)
+      .catch((e) => console.error('poll cycle failed:', e && e.stack || e))
+      .then(() => {
+        if (!sawPending || !timer || pendingLeft <= 0 || pendingTimer) return;
+        pendingLeft -= 1;
+        pendingTimer = setTimeout(() => { pendingTimer = null; if (timer) safePoll(); }, PENDING_RETRY_MS);
+        pendingTimer.unref?.();
+      });
+  };
+  pendingLeft = PENDING_RETRIES;
   safePoll();
   timer = setInterval(safePoll, intervalMs);
 }
@@ -565,6 +609,9 @@ function start(onUpdate) {
 function stop() {
   if (timer) clearInterval(timer);
   timer = null;
+  clearTimeout(pendingTimer);
+  pendingTimer = null;
+  pendingLeft = 0;
   clearTimeout(usbTimer);
   usbTimer = null;
   clearTimeout(napTimer);

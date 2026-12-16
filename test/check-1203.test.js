@@ -56,8 +56,9 @@ test('Rainy75: the frame an owner captured while typing is read (65 %)', async (
 test('Telink mice on the same collection still try the summed request and say "mouse"', async () => {
   await withAkko(silent, async (akko, sent) => {
     await assert.rejects(akko.readBattery(telinkMouse), /^Error: mouse is not answering$/);
-    assert.equal(sent.length, 2);
+    assert.equal(sent.length, 3); // then 04 1C 00 1A 02 (issue #11)
     assert.deepEqual(sent[1].slice(0, 5), [0x04, 0x20, 0x00, 0x1a, 0x06]);
+    assert.deepEqual(sent[2].slice(0, 5), [0x04, 0x1c, 0x00, 0x1a, 0x02]);
   });
   const off = [0x04, 0x00, 0x00, 0x1a, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00];
   await withAkko(() => off, async (akko) => {

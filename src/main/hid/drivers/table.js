@@ -177,7 +177,9 @@ const BRAGI_HEADSET = 0x09;
 const BRAGI_GET = 0x02;
 
 function bragiStep(prefix, target, property, parse) {
-  const unnumbered = prefix.length > 0; // the newer receivers take a 65-byte write with a leading 0
+  // A leading 0 (65 bytes) is the Linux framing HeadsetControl and OpenLinkHub send; on Windows the Bragi
+  // headset receivers only take report id 2 at 64 bytes (issue #514), so their entries pass no prefix.
+  const unnumbered = prefix.length > 0;
   return {
     request: pad([...prefix, 0x02, target, BRAGI_GET, property, 0x00], unnumbered ? 65 : 64),
     parse(f) {
@@ -258,6 +260,49 @@ const LI_ION = curve([4150, 4000, 3900, 3800, 3700, 3600, 3500, 3320], [100, 85,
 
 // Logitech's newer headsets answer a fixed-index battery request on 0xFFA0 (HeadsetControl #581 for
 // the G325, its logitech_gpro_x2_lightspeed legacy request for the PRO X 2).
+// GSKY wireless keyboard modules (Red Square Alumix TKL, Dark Project ONIONITE 87): the answer to
+// 05 01 01 0a 07 8b is 05 a1 01 0a <..> 8b <..> <..> <level>, after report id 7 when asked that way.
+function gskyBattery(f) {
+  const o = f[0] === 0x05 ? 0 : f[1] === 0x05 ? 1 : -1;
+  if (o < 0 || f.length < o + 9 || f[o + 1] !== 0xa1 || f[o + 2] !== 0x01 || f[o + 3] !== 0x0a || f[o + 5] !== 0x8b) return null;
+  const level = f[o + 8];
+  return level >= 1 && level <= 100 ? { capacity: level } : null;
+}
+// Maono Link's C4 answers: C4 <length lo hi> 00 <03|04> then 4-byte entries <id lo hi> <value lo hi>.
+function maonoBattery(f) {
+  const i = f[0] === 0xc4 ? 0 : (f[0] === 0x4b || f[0] === 0x00) && f[1] === 0xc4 ? 1 : -1;
+  if (i < 0 || f.length < i + 9) return null;
+  const length = f[i + 1] | (f[i + 2] << 8);
+  if (length < 11 || f[i + 3] !== 0x00 || (f[i + 4] !== 0x03 && f[i + 4] !== 0x04)) return null;
+  let reading = null;
+  for (let k = i + 5; k + 3 < Math.min(f.length, i + length); k += 4) {
+    const id = f[k] | (f[k + 1] << 8);
+    if (id === 0x0042) reading = { ...reading, ...(f[k + 2] >= 1 && f[k + 2] <= 100 ? { capacity: f[k + 2] } : OFFLINE) };
+    if (id === 0x0049 && reading) reading.charging = f[k + 2] === 1;
+  }
+  return reading;
+}
+// Genesis' own Zircon 660 Pro software (v1.0, its WillGetBatteryThread): answer 05 24 FA 48, bytes 4-5 the
+// battery raw (little-endian, x990/240 = mV), byte 6 charging; 4-6 all zero is "MOUSE OFF". The level is
+// its 10 % table, the steps the app shows.
+const GENESIS_STEPS = [[4200, 100], [4100, 90], [4000, 80], [3900, 70], [3800, 60], [3700, 50], [3500, 40], [3400, 30], [3200, 20]];
+function genesisZircon(f) {
+  if (f.length < 7 || f[3] !== 0x48) return null;
+  if (!f[4] && !f[5] && !f[6]) return OFFLINE;
+  const mv = Math.floor((((f[5] << 8) | f[4]) * 990) / 240);
+  const hit = GENESIS_STEPS.find(([v]) => mv >= v);
+  return { capacity: hit ? hit[1] : 10, charging: f[6] !== 0 };
+}
+// MelGeek Hive's 256 protocol: 10 60 answers and F0 B0 pushes, after the report id when there is one.
+function melgeekBattery(f) {
+  const o = [1, 0].find((i) => (f[i] === 0x10 && f[i + 1] === 0x60) || (f[i] === 0xf0 && f[i + 1] === 0xb0));
+  if (o === undefined || f.length < o + 11) return null;
+  const level = f[o + 10];
+  if (level < 1 || level > 100) return null;
+  const long = f[o + 2] > 19 && f.length >= o + 17;
+  const current = long ? (f[o + 15] | (f[o + 16] << 8)) : 0;
+  return { capacity: level, charging: f[o + 9] === 8 || (current > 0 && current < 0x8000) };
+}
 const LOGITECH_CENTURION = { usagePage: 0xffa0, usage: 0x01, interface: 3 };
 
 // EPOS "Capricorn" datagrams (hiyufan/eposctl, MIT: decompiled from EPOS Gaming Suite, checked on an
@@ -301,14 +346,17 @@ const nuphyFuncRequest = (off) => [0x00, 0x55, 0x05, 0x00, (1 + (off & 0xff) + (
 // The battery byte of the keyboard's current mode (NuPhy IO getBatteryState: mode x 64 + 32).
 const nuphyOffset = (reading) => ((reading && reading._nuphyMode) || 0) * 64 + 32;
 
-// DAREU's TG firmware reply (tgdevice.js): a 65-byte read or one whose first byte has no low nibble starts
-// with the report id, which is dropped; then byte 0's low nibble 2 = ok, [6] status, [7] level.
+// DAREU's TG firmware reply (tgdevice.js; ALL IN ONE 1.5.8.26 TgUsbHidDevice.GetBatteryStatus/CmdProcess): a
+// 65-byte read, or one starting with report id 0x0A or a byte with no low nibble, has the report id first,
+// which is dropped. Then byte 0's low nibble 2 = ok, the echo 07 80 at [2]-[3], [6] status (1 charging, 2 fast
+// charging), [7] the level, [8] the maximum; the app drops a level or maximum over 100.
 function dareuTgBattery(f) {
-  const g = f.length === 65 || (f.length > 0 && (f[0] & 0x0f) === 0) ? f.slice(1) : f;
-  if (g.length < 8 || (g[0] & 0x0f) !== 2) return null;
+  const g = f.length === 65 || (f.length > 0 && (f[0] === 0x0a || (f[0] & 0x0f) === 0)) ? f.slice(1) : f;
+  if (g.length < 9 || (g[0] & 0x0f) !== 2 || g[2] !== 0x07 || g[3] !== 0x80) return null;
+  if (g[7] > 100 || g[8] > 100) return null;
   const charging = g[6] === 1 || g[6] === 2;
   if (g[7] === 0) return charging ? { charging } : OFFLINE;
-  return { capacity: Math.min(g[7], 100), charging };
+  return { capacity: g[7], charging };
 }
 
 // Akko's 2.4G keyboard receiver (the Akko entry): feature report 0 comes back with the report-id byte first;
@@ -320,6 +368,15 @@ function akkoBattery(f) {
   if (g.length < 3 || g[0] !== 1) return null;
   if (g[2] !== 0) return OFFLINE;
   return g[1] >= 1 && g[1] <= 100 ? { capacity: g[1], charging: false } : null;
+}
+
+// ASUS Gear Link's earbud battery reply (the Cetra Open entry): CC 12 12 00 00 <left> <right> <case>.
+function cetraOpenLevel(f) {
+  if (f.length < 8 || f[0] !== 0xcc) return null;
+  if (f[1] === 0xff && f[2] === 0xaa) return OFFLINE;
+  if (f[1] !== 0x12 || f[2] !== 0x12) return null; // the receiver's own events (22 ..) and other replies
+  const buds = [f[5], f[6]].filter((v) => v >= 1 && v <= 100);
+  return buds.length ? { capacity: Math.min(...buds) } : OFFLINE;
 }
 
 // ATK HUB's EVISION_V2 keyboard replies (the YOGO 75 PRO entry): AA, byte 2 = FF an error, the request code
@@ -336,6 +393,15 @@ function atkEvisionPower(f) {
 
 // PMO's SDK replies (KRUX Drox): AA <cmd> echoed, 55 at byte 7 when done.
 const pmoReply = (f, cmd) => f.length >= 9 && f[0] === 0xaa && f[1] === cmd && f[7] === 0x55;
+// PMOHub's battery status (AA 30, length 0x18): {battery: min(100, t[8]), charging: t[9]}.
+const PMO_STEPS = [
+  { request: pad([0x00, 0xaa, 0x10, 0, 0, 0], 33), parse: (f) => (pmoReply(f, 0x10) ? {} : null) },
+  {
+    request: pad([0x00, 0xaa, 0x30, 0, 0, 0x18], 33),
+    parse: (f) => (!pmoReply(f, 0x30) || f[8] < 1 ? null : { capacity: Math.min(f[8], 100), charging: f.length > 9 && f[9] > 0 }),
+  },
+  { request: pad([0x00, 0xaa, 0x11, 0, 0, 0], 33), noReply: true, wait: 30, parse: () => null },
+];
 
 // The U1 dongle 19f5:2620 refuses NuPhy IO's reads: on a real Air75 V3 ISO Dongle it answered GetBase and
 // GetFunc (offsets 20, 60, A0) with AA <cmd> FF <the request's bytes 3-7> and no data, and pushed nothing
@@ -759,15 +825,18 @@ const DEVICES = [
   {
     // Woken the way HeadsetControl does it without switching to software mode (which pops in the
     // headset): the receiver's firmware and a heartbeat, then a heartbeat to the headset.
+    // On Windows (issue #514; HeadsetControl #657, #521) MI_04 FF42:0001 takes a 64-byte output report with
+    // id 0x02 and FF42:0002 has none: the 65-byte 00 02 .. write those projects send works on Linux only
+    // (the kernel drops the 00), so it is framed like the Virtuoso SE (issue #99, on hardware).
     name: 'Corsair Void Wireless v2, HS80 MAX, Virtuoso MAX', family: 'Corsair Void Wireless v2', kind: 'headset', vendorId: 0x1b1c,
     // 2a03, 2a0f, 2a0c, 2a05, 2a12: Xbox and second ids of the same family in OpenLinkHub's devices.go.
     productIds: [0x2a08, 0x0a97, 0x2a02, 0x2a03, 0x2a0f, 0x2a0c, 0x2a05, 0x2a12],
-    channel: { usagePage: 0xff42 },
+    channel: { usagePage: 0xff42, usage: 0x01 },
     steps: [
-      bragiStep([0x00], BRAGI_RECEIVER, 0x13, () => ({})),
-      bragiStep([0x00], BRAGI_RECEIVER, 0x12, () => ({})),
-      bragiStep([0x00], BRAGI_HEADSET, 0x12, () => ({})),
-      bragiStep([0x00], BRAGI_HEADSET, 0x0f, bragiBattery),
+      bragiStep([], BRAGI_RECEIVER, 0x13, () => ({})),
+      bragiStep([], BRAGI_RECEIVER, 0x12, () => ({})),
+      bragiStep([], BRAGI_HEADSET, 0x12, () => ({})),
+      bragiStep([], BRAGI_HEADSET, 0x0f, bragiBattery),
     ],
   },
   {
@@ -991,26 +1060,6 @@ const DEVICES = [
     }],
   },
   {
-    // 2.4G mice on the 1EA7 receiver (issues #48, #447, #457, #395): report B5 on 0xFFB5/0x0001, 8 bytes.
-    // B5 05 makes the dongle send its registers as B5 05 <address> 04 ..; the heartbeat it sends on its
-    // own, B5 67 .., ends in the same byte as register 0x94's byte 6. TaskbarVitals took that byte for the
-    // percent, but it is a link flag: full status-page dumps of a Raigor III on 1ea7:0066 (ferloom issue
-    // #904) keep it at 0x40 from nearly empty to full and drop it to 00 when the mouse is switched off,
-    // and #447's card stayed at 49 % for days. So the receiver tells only whether the mouse is on.
-    name: '2.4G mouse (1EA7 receiver)', kind: 'mouse', vendorId: 0x1ea7, productIds: [0x0064, 0x0066],
-    channel: { usagePage: 0xffb5, usage: 0x01 },
-    steps: [{
-      request: [0xb5, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-      parse(f) {
-        if (f.length < 8 || f[0] !== 0xb5) return null;
-        const link = f[1] === 0x05 && f[2] === 0x94 ? f[6] : f[1] === 0x67 ? f[7] : null;
-        if (link === null) return null;
-        if (link === 0) return OFFLINE;
-        throw new Error('mouse gives no battery level over this receiver');
-      },
-    }],
-  },
-  {
     // ASUS ROG mice (see asusMouse): the Gladius III AimPoint (issue #118) takes 12 07 unnumbered,
     // the ROG OMNI receiver (issues #86, #424) has its own driver, rog-omni.js.
     name: 'ASUS ROG Gladius III AimPoint', kind: 'mouse', vendorId: 0x0b05, productIds: [0x1a72],
@@ -1051,7 +1100,9 @@ const DEVICES = [
     // to 0xA1; the frame the scan caught, 1f 00 81 01, does too. 41 00 81 01 asks for the base info;
     // the level is at byte 6, or at 11 when bytes 6-7 are 15 19.
     // 1915:0723 is the Darmoshark N5 receiver, the same frames (HaloBattery #430, 63 %).
-    name: 'Waizowl OGM 8K', kind: 'mouse', vendorId: 0x1915, productIds: [0x0728, 0x0723],
+    // 0725 is the Darmoshark M5 Pro's "MOJI 8K NRF Dongle" (issue #483): Darmoshark's own web driver (darmoshark.cc,
+    // read 2026-12-13) lists it and reads it with this same getPower frame.
+    name: 'Waizowl OGM 8K', kind: 'mouse', vendorId: 0x1915, productIds: [0x0728, 0x0723, 0x0725],
     channel: { usagePage: 0xff0a, usage: 0x01 },
     steps: [{
       request: [0,65,0,129,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,222],
@@ -1067,8 +1118,8 @@ const DEVICES = [
     // Corsair Void Wireless v2 on its cable (1b1c:2a09, issue #106): wired Bragi devices answer as
     // the receiver target (OpenLinkHub, hs80rgbWU).
     name: 'Corsair Void Wireless v2 (cable)', family: 'Corsair Void Wireless v2', kind: 'headset', wired: true, vendorId: 0x1b1c, productIds: [0x2a09],
-    channel: { usagePage: 0xff42 },
-    steps: [bragiStep([0x00], BRAGI_RECEIVER, 0x0f, bragiBattery)],
+    channel: { usagePage: 0xff42, usage: 0x01 }, // framed for Windows like the receivers (issue #514)
+    steps: [bragiStep([], BRAGI_RECEIVER, 0x0f, bragiBattery)],
   },
   {
     // The AULA F108 Pro's dongle uses Apple's vendor id (05ac:024f, issue #81), so it is matched on
@@ -1098,6 +1149,30 @@ const DEVICES = [
     steps: [{
       request: [0,32,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,33],
       parse: (f) => (f.length >= 4 && f[0] === 0x20 && f[1] === 0x01 && f[2] === 0x00 && f[3] >= 1 ? { capacity: Math.min(f[3], 100) } : null),
+    }],
+  },
+  {
+    // GANSS GS3104T-PRO on its 2.4G dongle (05ac:024f, product "GS3104T-PRO 2.4G", issue #497), matched on its
+    // name: the id is shared with AULA, AJAZZ, Lofree, Keychron and MCHOSE. GANSS's own web driver
+    // (ganss.driveall.cn, read 2026-12-14) lists this exact name and reads GET_DEVICE_INFO (AA 10 18) on the FF60
+    // collection: level info[17] (byte 25 of the 55 10 reply), charging info[18]. vigil-watt captured the F108
+    // Pro query on a real GS3104T-Pro (00 20 01 .. 21 -> 20 01 00 61 .. = 97 %) and X-Battery reads it the same
+    // way, so that is asked first and AA 10 when it gets no answer. The reporter's FF60 answered the scan's zero
+    // ping with 55 00, the driveall reply header. Not confirmed on hardware yet.
+    name: 'GANSS GS3104T-PRO (2.4G dongle)', kind: 'keyboard', vendorId: 0x05ac, productIds: [0x024f], product: /GS3104T/i,
+    channel: { usagePage: 0xff60, usage: 0x61 },
+    steps: [{
+      request: [0,32,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,33],
+      parse: (f) => (f.length >= 4 && f[0] === 0x20 && f[1] === 0x01 && f[2] === 0x00 && f[3] >= 1 && f[3] <= 100 ? { capacity: f[3] } : null),
+    }],
+    fallbackSteps: [{
+      request: pad([0x00, 0xaa, 0x10, 0x18], 33),
+      parse(f) {
+        const o = f[0] === 0x00 && f[1] === 0x55 ? 1 : 0;
+        if (f.length < o + 27 || f[o] !== 0x55 || f[o + 1] !== 0x10 || f[o + 3] !== 0 || f[o + 4] !== 0) return null;
+        const level = f[o + 25];
+        return level >= 1 && level <= 100 ? { capacity: level, charging: f[o + 26] === 0x01 } : null;
+      },
     }],
   },
   {
@@ -1306,7 +1381,7 @@ const DEVICES = [
     channel: { usagePage: 0xff7a },
     steps: [{
       request: [0x00, 0x01, 0x01],
-      parse: (f) => (f.length < 19 || f[0] === 0xf4 ? null : f[18] === 0xff ? { charging: true } : f[18] >= 1 && f[18] <= 100 ? { capacity: f[18], charging: false } : null),
+      parse: (f) => (f.length < 19 || f[0] === 0xf4 ? null : f[18] === 0xff ? { charging: true } : f[18] >= 1 ? { capacity: Math.min(f[18], 100), charging: false } : null),
     }],
   },
   {
@@ -1323,6 +1398,21 @@ const DEVICES = [
       request: pad([0x07, 0x03, 0x0a, 0x01], 32),
       parse: (f) => (f.length < 15 || f[0] !== 0x06 || f[2] !== 0x0a || f[3] !== 0x01 ? null
         : f[13] === 0xff ? { charging: true } : f[13] >= 1 ? { capacity: Math.min(f[13], 100), charging: false } : null),
+    }],
+  },
+  {
+    // BEITONG BTP-KP70A on its XInput dongle 20bc:5130 (issue #458), as BEITONG's own iControl 1.0.6 reads
+    // it (kp70.js, read 2026-12-12): the 0x00FF/0x0003 collection, 64-byte reports, report 2. Its base-info
+    // request is header 0x15 (command 5, sub 1); the answer 02 15 <level> .. <charge state, low nibble,
+    // 1 = charging>. The owner's scan caught one by itself: 02 15 54 00 .. = 84 %, while Windows' coarse
+    // Xbox reading said full. The bytes iControl's native module appends to the request weren't read, so
+    // the dongle's own 02 15 reports are taken too. Not confirmed on hardware.
+    name: 'BEITONG BTP-KP70A', kind: 'controller', vendorId: 0x20bc, productIds: [0x5130],
+    channel: { usagePage: 0x00ff, usage: 0x03 },
+    steps: [{
+      request: pad([0x02, 0x15], 64), timeoutMs: 2000,
+      parse: (f) => (f.length < 5 || f[0] !== 0x02 || f[1] !== 0x15 || f[2] < 1 || f[2] > 100 ? null
+        : { capacity: f[2], charging: (f[4] & 0x0f) === 1 }),
     }],
   },
   {
@@ -1440,6 +1530,9 @@ const DEVICES = [
     }],
   })),
   ...[[0x3434, 'Keychron Ultra-Link 8K', [0xd028]], [0x362d, 'SKN Ultra-Link 8K', [0xd028]],
+    // Keychron's Wireless Link-KM 362d:d107 (Type A, issue #342) / d108 (Type C): the Launcher always uses this
+    // 8K mouse protocol when 0xFFC1/0x0001 is there (read 2026-12-13). Not confirmed on hardware.
+    [0x362d, 'Keychron Link-KM', [0xd107, 0xd108]],
     // VGN's "vgn-kc2" mice read the same b3 06 (its web driver; vendor driver decoded): cables and receivers.
     [0x391d, 'VGN (Keychron platform)', [0x103c, 0x103d, 0x1045, 0x1023, 0x1024, 0x1042, 0x1043, 0x1025, 0x1026, 0x1a35, 0x1a36, 0x1a3e, 0x1a20, 0x1a21, 0x1a3b, 0x1a3c, 0x1a22, 0x1a23]],
   ].map(([vendorId, name, productIds]) => ({
@@ -1478,7 +1571,9 @@ const DEVICES = [
   },
   {
     // The X9's protocol behind a C-Media dongle (HeadsetControl mchose_v9_pro, issue #43).
-    name: 'MCHOSE V9 PRO', kind: 'headset', vendorId: 0x291d, productIds: [0x385d],
+    // 291d:385d is C-Media's generic dongle id, also on the GamePro Skadi (#318) and the Secret Gear SX2
+    // Ultra (#488), which don't answer this; MCHOSE's M HUB itself takes only "V9 PRO" / "G9 PRO" names.
+    name: 'MCHOSE V9 PRO', kind: 'headset', vendorId: 0x291d, productIds: [0x385d], product: /\b[VG]9\s*PRO\b/i,
     channel: { usagePage: 0xff90 },
     steps: [{ request: pad([0x55, 0x65, 0x01], 64), parse: mchoseStatus }],
   },
@@ -1486,8 +1581,10 @@ const DEVICES = [
     // ENDORFY Viro Wireless on its 2.4G receiver 3738:00ee (issue #401), as ENDORFY's own Viro Studio 1.0.0.4
     // reads it (C-Media's CmHidra SDK; read 2026-12-10): it writes 55 65 01 (64 bytes) to the collection with
     // report 0x55 ("Set Battery HID") and takes 55 65 <level> <state> back, state 3 = charging, 0x1A = no
-    // level yet. The same C-Media message as the MCHOSE V9 PRO. Not confirmed on hardware.
-    name: 'ENDORFY Viro Wireless', kind: 'headset', vendorId: 0x3738, productIds: [0x00ee],
+    // level yet. The same C-Media message as the MCHOSE V9 PRO. Viro Studio's own driver files name 0072
+    // (the black Viro Wireless, issue #474) and 00F0 as the same device (read 2026-12-12). Not confirmed on
+    // hardware.
+    name: 'ENDORFY Viro Wireless', kind: 'headset', vendorId: 0x3738, productIds: [0x00ee, 0x0072, 0x00f0],
     channel: { usagePage: 0xff13, usage: 0x01 },
     steps: [{ request: pad([0x55, 0x65, 0x01], 64), parse: mchoseStatus }],
   },
@@ -1644,6 +1741,23 @@ const DEVICES = [
     }],
   },
   {
+    // ASUS ROG CETRA OPEN WIRELESS 0b05:1cac (issue #479), as ASUS's own Gear Link web driver reads it
+    // (gearlink.asus.com/view/7340, page 1.00.23, read 2026-12-12): report CC on the FF00 collection,
+    // <get 12> <key> 00 00, answered with the same four bytes and the values from byte 5. Key 0x12 is the
+    // battery: left, right, case (above 100 = not there); key 0x11 the charging state: 1 left, 2 right, 3
+    // both. FF AA is the firmware's error. The same framing Gear Link uses for the Delta II above (key 7).
+    // The card shows the lower earbud. Not confirmed on hardware.
+    name: 'ASUS ROG Cetra Open Wireless', kind: 'headset', vendorId: 0x0b05, productIds: [0x1cac],
+    channel: { usagePage: 0xff00, usage: 0x01 },
+    steps: [{
+      request: pad([0xcc, 0x12, 0x12, 0x00, 0x00], 64),
+      parse: cetraOpenLevel,
+    }, {
+      request: pad([0xcc, 0x12, 0x11, 0x00, 0x00], 64),
+      parse: (f) => (f.length < 6 || f[0] !== 0xcc || f[1] !== 0x12 || f[2] !== 0x11 ? null : { charging: (f[5] & 0x03) !== 0 }),
+    }],
+  },
+  {
     name: 'ASUS ROG Strix Go 2.4 (cable)', kind: 'headset', wired: true, vendorId: 0x0b05, productIds: [0x18d7],
     steps: [avneraStep([0xff, 0x08, 0x00, 0xfd, 0x04, 0x12, 0xf1, 0x03, 0x52, 0x01], (f) => {
       const reading = strixGo(f);
@@ -1722,11 +1836,47 @@ const DEVICES = [
     }],
   },
   {
-    // Logitech G PRO X 2 LIGHTSPEED, HeadsetControl's fixed-index request (buildLegacyBatteryRequest,
-    // parseLegacyBatteryResponse, isLegacyPowerOffPacket). 51 03 is the acknowledgement.
+    // Logitech G522 LIGHTSPEED 046d:0b18 (issue #436), HeadsetControl's G522 and Centurion code (PR #501,
+    // tested on a G522 against G HUB captures; G HUB's own device files come from its update service and
+    // couldn't be read): 50 23 <length> 00 <payload>, the headset reached through the receiver's bridge
+    // at index 3 (as in the owner's scans). First the headset is asked where its battery feature 0x0104
+    // is (Root.getFeature, the answer's byte 11), then for the battery: <level> <next> <state>, state 1
+    // or 2 charging. Software id 0x0a, so G HUB's own answers (0x0b, 0x0f) are skipped. Not confirmed on
+    // hardware.
+    name: 'Logitech G522', kind: 'headset', vendorId: LOGITECH, productIds: [0x0b18],
+    channel: LOGITECH_CENTURION,
+    steps: [{
+      request: pad([0x50, 0x23, 0x0a, 0x00, 0x03, 0x1a, 0x00, 0x05, 0x00, 0x00, 0x0a, 0x01, 0x04], 64),
+      parse: (f) => (f.length < 12 || f[0] !== 0x50 || f[1] !== 0x23 || f[4] !== 0x03 || f[5] !== 0x10
+        || f[9] !== 0x00 || f[10] !== 0x0a || f[11] === 0 ? null : { _battery: f[11] }),
+    }, {
+      request: (reading) => (reading._battery ? pad([0x50, 0x23, 0x08, 0x00, 0x03, 0x1a, 0x00, 0x03, 0x00, reading._battery, 0x0a], 64) : null),
+      parse: (f, productId, reading) => (f.length < 14 || f[0] !== 0x50 || f[1] !== 0x23 || f[4] !== 0x03 || f[5] !== 0x10
+        || f[9] !== reading._battery || f[10] !== 0x0a || f[11] < 1 || f[11] > 100 ? null
+        : { capacity: f[11], charging: f[13] === 1 || f[13] === 2 }),
+    }],
+  },
+  {
+    // Logitech G PRO X 2 LIGHTSPEED (issue #256). HeadsetControl (PRs #512, #538, #593) first asks the headset
+    // through the receiver's bridge (index 3) where its battery feature 0x0104 is, then reads the battery
+    // at that index, as for the G522 but with the one-byte 51 framing; the fixed index 4 it used before
+    // (buildLegacyBatteryRequest) is the fallback. 51 05 .. 00 is the bridge's "headset off" event, 51 03
+    // an acknowledgement.
     name: 'Logitech G PRO X 2', kind: 'headset', vendorId: LOGITECH, productIds: [0x0af7],
     channel: LOGITECH_CENTURION,
     steps: [{
+      request: pad([0x51, 0x0a, 0x00, 0x03, 0x1a, 0x00, 0x05, 0x00, 0x00, 0x0a, 0x01, 0x04], 64),
+      parse: (f) => (f.length < 11 || f[0] !== 0x51 ? null
+        : f[1] === 0x05 && f[4] === 0x00 && f[6] === 0x00 ? OFFLINE
+          : f[3] !== 0x03 || f[4] !== 0x10 || f[8] !== 0x00 || f[9] !== 0x0a || !f[10] ? null : { _battery: f[10] }),
+    }, {
+      request: (reading) => (reading._battery ? pad([0x51, 0x08, 0x00, 0x03, 0x1a, 0x00, 0x03, 0x00, reading._battery, 0x0a], 64) : null),
+      parse: (f, productId, reading) => (f.length < 13 || f[0] !== 0x51 ? null
+        : f[1] === 0x05 && f[4] === 0x00 && f[6] === 0x00 ? OFFLINE
+          : f[3] !== 0x03 || f[4] !== 0x10 || f[8] !== reading._battery || f[9] !== 0x0a || f[10] < 1 || f[10] > 100 ? null
+            : { capacity: f[10], charging: f[12] === 1 || f[12] === 2 }),
+    }],
+    fallbackSteps: [{
       request: pad([0x51, 0x08, 0x00, 0x03, 0x1a, 0x00, 0x03, 0x00, 0x04, 0x0a], 64),
       parse(f) {
         if (f.length < 13 || f[0] !== 0x51) return null;
@@ -1735,6 +1885,78 @@ const DEVICES = [
         return f[10] >= 1 && f[10] <= 100 ? { capacity: f[10], charging: f[12] === 0x02 } : null;
       },
     }],
+  },
+  {
+    // Dark Project ONIONITE 87 on its 2.4G receiver 342d:e411 (issues #484, #486): Dark Project's own WEB LAB
+    // (software.darkproject.eu, read 2026-12-13; dongle "GskyWirelessModuleSeries", collection ff60:0061)
+    // asks 05 01 01 0a 07 8b as report 0 and stores the answer's "batteryvalue" (byte 8 after the report),
+    // though it doesn't show it. The Red Square Alumix TKL above answers the same request with its real
+    // level. Report 7 framing (Red Square's) is the fallback. No charging flag. Not confirmed on hardware.
+    name: 'Dark Project ONIONITE 87 (2.4G)', kind: 'keyboard', vendorId: 0x342d, productIds: [0xe411], product: /ONIONITE/i,
+    channel: { usagePage: 0xff60, usage: 0x61 },
+    steps: [{ request: pad([0x00, 0x05, 0x01, 0x01, 0x0a, 0x07, 0x8b], 33), timeoutMs: 2500, parse: gskyBattery }],
+    fallbackSteps: [{ request: pad([0x07, 0x05, 0x01, 0x01, 0x0a, 0x07, 0x8b], 33), timeoutMs: 2500, parse: gskyBattery }],
+    fallbackOnRefusal: true,
+  },
+  {
+    // Maono PD100W wireless mic on its receiver "Maono Wireless Mic RX" 352f:0414 (issue #408), as Maono Link
+    // 4.8.3 asks it (MaonoDevicesInfo pid_0414 PD100XW.dll; read 2026-12-10): a 64-byte C4 frame on the
+    // receiver's interface 3, C4 <length 9> 00 00 04 <id lo hi> <0x10000 - sum, lo hi>; the answer lists
+    // 4-byte <id> <value> entries, id 0x0042 the mic's level. C4 is the report id as well as the header;
+    // the 65-byte 00 C4 framing is the fallback when Windows refuses that. Not confirmed on hardware.
+    name: 'Maono PD100W', kind: 'headset', vendorId: 0x352f, productIds: [0x0414],
+    channel: { interface: 3, path: /mi_03&col0[2-9]/i },
+    steps: [{ request: pad([0xc4, 0x09, 0x00, 0x00, 0x04, 0x42, 0x00, 0xed, 0xfe], 64), timeoutMs: 1500, parse: maonoBattery }],
+    fallbackSteps: [{ request: pad([0x00, 0xc4, 0x09, 0x00, 0x00, 0x04, 0x42, 0x00, 0xed, 0xfe], 65), timeoutMs: 1500, parse: maonoBattery }],
+    fallbackOnRefusal: true,
+  },
+  {
+    // "USB Receiver" 1919:1919 (issue #277): its scan held feature report 5 05 01 02 .., the answer to
+    // command 01 in the report-5 family of the Redragon M690 PRO (OpenMouse-Project/mouse-protocol USBPcap
+    // captures, 258a:002e/002f): 05 80 is the link check (05 80 01 linked, 00 off), 05 90 the status.
+    // Exactly 8 bytes, as that firmware answers no other length. Not confirmed on hardware.
+    name: 'Mouse on 1919:1919 receiver', kind: 'mouse', vendorId: 0x1919, productIds: [0x1919],
+    channel: { usagePage: 0xff00, usage: 0x01 },
+    steps: [
+      { via: 'feature', request: pad([0x05, 0x80], 8), reportId: 0x05, length: 8, wait: 30, tries: 3,
+        parse: (f) => (f[0] !== 0x05 || f[1] !== 0x80 ? null : f[2] === 0x01 ? {} : OFFLINE) },
+      { via: 'feature', request: pad([0x05, 0x90], 8), reportId: 0x05, length: 8, wait: 30, tries: 3, parse: redragonPower },
+    ],
+  },
+  {
+    // Yealink BT51 Bluetooth dongle 6993:b204 (issue #459), as Yealink USB Connect 4.42.11.0 asks it
+    // (libyealinkusbsdk.dll GetBatery; read 2026-12-13). RC8 framing, 64-byte reports: C8 <channel << 3 |
+    // scrambled << 2 | last << 1 | first> <length lo, packet index in the top 6 bits> <data>. The request
+    // is message 0x0231 on channel 2 (16-byte header, p4 = 2); the dongle acks it there and the headset's
+    // level comes as notification 0x000A on channel 7: 02 <dev id 4 bytes> <percent> <charge state, 1 =
+    // charging> ... Not confirmed on hardware.
+    name: 'Yealink BT51 (headset)', kind: 'headset', vendorId: 0x6993, productIds: [0xb204],
+    channel: { usagePage: 0xff00 },
+    steps: [{
+      request: pad([0xc8, 0x13, 0x10, 0x00, 0x31, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02], 64), timeoutMs: 2000,
+      parse: (f) => (f.length < 15 || f[0] !== 0xc8 || (f[1] >> 3) !== 7 || !(f[1] & 1) || (f[1] & 4)
+        || ((f[2] | (f[3] << 8)) & 0x3ff) < 16 || f[4] !== 0x0a || f[5] !== 0x00 || f[8] !== 0x02
+        || f[13] < 1 || f[13] > 100 ? null : { capacity: f[13], charging: f[14] === 1 }),
+    }],
+  },
+  {
+    // Genesis Zircon 660 Pro on its 2.4G dongle 331a:502e (issue #485), as Genesis' own Zircon 660 Pro software
+    // asks it: output report 5, 33 bytes, 05 24 FA 48, on the collection with no usage on page 01 (the app's
+    // ini names 502e and the cable 5031, where it just shows 100 %). Not confirmed on hardware yet.
+    name: 'Genesis Zircon 660 Pro', kind: 'mouse', vendorId: 0x331a, productIds: [0x502e],
+    channel: [{ usagePage: 0x01, usage: null }, { usagePage: 0x01, usage: 0 }],
+    steps: [{ request: [0x05, 0x24, 0xfa, 0x48, ...new Array(29).fill(0)], parse: genesisZircon }],
+  },
+  {
+    // MelGeek's MG-Dongle 0416:e324 (issue #441), as MelGeek Hive (hive.melgeek.com, its Rust WASM core read
+    // with wabt on 2026-12-14) asks it on its "256" protocol: 10 60, zero-padded; the answer repeats 10 60,
+    // byte 2 its length (over 19: the long form), byte 9 the link (8 USB, 9 2.4G), byte 10 the level (Hive
+    // takes it only up to 100), long form bytes 15-16 the current (above 0: charging). The dongle also
+    // pushes F0 B0 frames with the same layout. Hive sends with report F0 when the dongle has it, else its
+    // largest report; the owner's scan doesn't show which, so the ids are tried in turn. Not confirmed.
+    name: 'MelGeek keyboard (MG-Dongle)', kind: 'keyboard', vendorId: 0x0416, productIds: [0xe324],
+    channel: [{ usagePage: 0xff01 }, { usagePage: 0xff00 }],
+    steps: [{ request: [0x00, 0x10, 0x60], reportIds: [0xf0, 0, 1, 2, 3, 4, 5, 6, 7, 8], timeoutMs: 1700, parse: melgeekBattery }],
   },
   {
     // Jabra Link 390 (HeadsetControl PR #632, 2e51 on Windows) and Link 380 (PR #596, 24c7).
@@ -1851,15 +2073,23 @@ const DEVICES = [
     ],
   },
   {
-    // DAREU's "USB 2.4G Receiver" 260D:0042 (issue #434, thought to be an EK75 Pro's), as DAREU's own web
-    // driver reads the keyboard behind it (dr.dareu.com, read 2026-12-09: products/0042 = Type 2 dongle,
-    // FwType 0 -> TgDongleHidDevice; tgdevice.js GetBatteryStatus). FwType 0 uses feature report 0 (64 bytes)
-    // on the 0x000C/0x0001 collection: <target> 03 07 80, the target 0x10 for the first slot (DAREU's
-    // default). A reply is valid when its first byte's low nibble is 2; then [6] status (1 or 2 charging),
-    // [7] the level in percent. DAREU strips a leading report-id byte first. Not confirmed on hardware.
-    name: 'DAREU 2.4G receiver (TG)', kind: 'keyboard', vendorId: 0x260d, productIds: [0x0042],
+    // DAREU's TG receivers with report id 0: "USB 2.4G Receiver" 260D:0042 (issue #434; EK75, EK75 PRO, A80,
+    // COOL 98) and 0037 (Z82 PRO, EK87 PRO, EK81 MAX, EK106 PRO, DK108 PRO, Z68, A98, EK98 PRO, FK98, DK87 PRO,
+    // EK21, FLEX 75), as DAREU's own software reads the keyboard behind them: the ALL IN ONE app 1.5.8.26
+    // (TgUsbHidDevice.GetBatteryStatus, read 2026-12-14) and the web driver (dr.dareu.com tgdevice.js). Feature
+    // report 0, 65 bytes, on the 0x000C/0x0001 collection: <target> 04 07 80, the target 0x10 for the first
+    // slot. The app sends 04 as the length, the web driver 03; both read the same 4-byte answer. Not
+    // confirmed on hardware.
+    name: 'DAREU 2.4G receiver (TG)', kind: 'keyboard', vendorId: 0x260d, productIds: [0x0042, 0x0037],
     channel: { usagePage: 0x000c, usage: 0x01 },
-    steps: [{ via: 'feature', request: pad([0x00, 0x10, 0x03, 0x07, 0x80], 65), reportId: 0x00, length: 65, wait: 50, tries: 6, parse: dareuTgBattery }],
+    steps: [{ via: 'feature', request: pad([0x00, 0x10, 0x04, 0x07, 0x80], 65), reportId: 0x00, length: 65, wait: 50, tries: 6, parse: dareuTgBattery }],
+  },
+  {
+    // DAREU's TG mouse receiver 260D:1131 (A980 PRO, A980 PRO MAX, A950 AIR on TG firmware), read the same way
+    // with report id 0x0A (ALL IN ONE get_ReportId and the web driver's FwType 1). Not confirmed on hardware.
+    name: 'DAREU 2.4G mouse receiver (TG)', kind: 'mouse', vendorId: 0x260d, productIds: [0x1131],
+    channel: { usagePage: 0x000c, usage: 0x01 },
+    steps: [{ via: 'feature', request: pad([0x0a, 0x10, 0x04, 0x07, 0x80], 65), reportId: 0x0a, length: 65, wait: 50, tries: 6, parse: dareuTgBattery }],
   },
   {
     // Akko's "2.4G Wireless Keyboard" receiver 25A7:2420 (issue #456), as Akko's own web driver reads it
@@ -1901,14 +2131,29 @@ const DEVICES = [
     // confirmed on hardware.
     name: 'KRUX Drox (dongle)', kind: 'keyboard', vendorId: 0x3299, productIds: [0x2736],
     channel: { usagePage: 0xff60, usage: 0x61 },
-    steps: [
-      { request: pad([0x00, 0xaa, 0x10, 0, 0, 0], 33), parse: (f) => (pmoReply(f, 0x10) ? {} : null) },
-      {
-        request: pad([0x00, 0xaa, 0x30, 0, 0, 0x18], 33),
-        parse: (f) => (!pmoReply(f, 0x30) || f[8] < 1 ? null : { capacity: Math.min(f[8], 100) }),
-      },
-      { request: pad([0x00, 0xaa, 0x11, 0, 0, 0], 33), noReply: true, wait: 30, parse: () => null },
-    ],
+    steps: PMO_STEPS,
+  },
+  {
+    // PMO's shared 2.4G receiver 36b0:3002 (Aurora 80, PMO P75, WAVE 75, PMO 80; issue #342): PMOHub 2.1.11
+    // (pmohub.cn, read 2026-12-13) lists it as RECEIVER_24G and reads it with these same AA frames on
+    // 0xFF60/0x61. Not confirmed on hardware.
+    name: 'PMO keyboard (2.4G receiver)', kind: 'keyboard', vendorId: 0x36b0, productIds: [0x3002],
+    channel: { usagePage: 0xff60, usage: 0x61 },
+    steps: PMO_STEPS,
+  },
+  {
+    // A Keychron mouse behind the Keychron Link 3434:d030 (issue #72). Keychron's Launcher (launcher.keychron.com,
+    // read 2026-12-13) talks to it through the Link's "bridge" collection 0x008C/0x0001 with its 1K mouse
+    // protocol: feature report 0x51 06 (20 data bytes), 200 ms, then GetFeature 0x51: 06 <version 2> <vid 2>
+    // <pid 2> .. <mode at 10> <level at 11> <state at 12, non-zero charging>. Keychron keyboards on the Link
+    // have no battery command (Keychron's QMK firmware), so they give no reading. Not confirmed on hardware.
+    name: 'Keychron mouse (Keychron Link)', kind: 'mouse', vendorId: 0x3434, productIds: [0xd030],
+    channel: { usagePage: 0x008c, usage: 0x0001 },
+    steps: [{
+      via: 'feature', request: pad([0x51, 0x06], 21), reportId: 0x51, length: 21, wait: 200, tries: 4,
+      parse: (f) => (f.length < 13 || f[0] !== 0x51 || f[1] !== 0x06 || f[11] < 1 || f[11] > 100 ? null
+        : { capacity: f[11], charging: (f[12] & 3) !== 0 }),
+    }],
   },
   {
     // ATK "Waizowl" mice (ATK's web hub, class Qr; vendor driver decoded, not hardware-confirmed): report
@@ -2198,4 +2443,12 @@ function find(logicalDevice) {
     && (!d.product || d.product.test(name))) || null;
 }
 
-module.exports = { DEVICES, find };
+// The card's icon type for a device this table reads (issue #499: an AULA F75 dongle named "2.4G ..."
+// got the plug icon); null when the entry says nothing the icons know.
+const ICON_KINDS = new Set(['mouse', 'keyboard', 'headset', 'controller']);
+function iconKind(logicalDevice) {
+  const entry = find(logicalDevice);
+  return entry && ICON_KINDS.has(entry.kind) ? entry.kind : null;
+}
+
+module.exports = { DEVICES, find, iconKind };
