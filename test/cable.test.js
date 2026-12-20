@@ -20,6 +20,7 @@ test('families named across differently named entries: Corsair mice, keyboards, 
   same([0x1b1c, 0x2a08], [0x1b1c, 0x2a09]); // Void Wireless v2
   same([0x1b1c, 0x0a6b], [0x1b1c, 0x0a69]); // HS80 RGB Wireless
   same([0x1038, 0x1644], [0x1038, 0x1646]); // Apex Pro TKL Wireless
+  same([0x1038, 0x1630], [0x1038, 0x1632]); // Apex Pro TKL Wireless (2023), #523
 });
 
 test('Razer: "<model> wired" pairs with "<model> wireless" and "<model> receiver"', () => {

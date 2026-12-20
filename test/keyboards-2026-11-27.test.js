@@ -63,6 +63,14 @@ test('Alienware, Red Square, Apex Pro and the Cherry request', () => {
   assert.equal(linked.parse([0xbc, 0x00]).offline, true);
   assert.deepEqual(level.parse([0xd2, 0x14]), { capacity: 95, charging: false });
   assert.deepEqual(entry(0x1038, 0x1646).steps[0].parse([0x92, 0x80 | 0x15]), { capacity: 100, charging: true });
+  // Apex Pro TKL Wireless (2023), issue #523: cable 1632 asks 92, dongle 1630 asks BC then D2.
+  const tkl2023 = entry(0x1038, 0x1632);
+  assert.equal(tkl2023.wired, true);
+  assert.deepEqual(tkl2023.steps[0].request.slice(0, 2), [0x00, 0x92]);
+  assert.deepEqual(tkl2023.steps[0].parse([0x92, 0x15]), { capacity: 100, charging: false });
+  // #523's scan saw only memory-like frames on FFC0 (report 33 = 21 00 54 00 ..): never taken as a level
+  assert.equal(tkl2023.steps[0].parse([0x21, 0x00, 0x54, 0x00, 0x58, 0x3e]), null);
+  assert.deepEqual(entry(0x1038, 0x1630).steps.map((x) => x.request[1]), [0xbc, 0xd2]);
   assert.deepEqual(akko.REQUEST_CHERRY.slice(0, 8), [0x04, 0x72, 0x00, 0x1a, 0x03, 0x00, 0x00, 0x55]);
   assert.equal(akko.REQUEST_CHERRY[1], 0x1a + 0x03 + 0x55);
   assert.equal(detectDriver({ vendorId: 0x046a, productId: 0x00ea, channels: [ch(0xff1c, 0x92, 0)] }).id, 'akko');

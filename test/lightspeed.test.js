@@ -270,3 +270,37 @@ test('a device found in a new slot is not also kept in the old one that timed ou
   assert.deepEqual(out.map((d) => d.id), ['1133:50503:ABC', '1133:50503:ABC:408e', '1133:50503:ABC:409f']);
   assert.equal(out[2].receiver.slot, 3);
 });
+
+test('two c547 receivers without a serial (one id): each is asked for its own devices (#487)', async () => {
+  lightspeed._reset();
+  const p = (hash, col, n) => `\\\\?\\HID#VID_046D&PID_C547&MI_02&Col0${col}#8&${hash}&0&000${n}#{4d1e55b2-f16f-11cf-88cb-001111000030}`;
+  const both = {
+    id: '1133:50503:', vendorId: 0x046d, productId: 0xc547, serialNumber: '', product: 'USB Receiver', manufacturer: 'Logitech',
+    channels: [
+      { path: p('aaaa', 1, 0), usagePage: 0xff00, usage: 1 }, { path: p('aaaa', 2, 1), usagePage: 0xff00, usage: 2 },
+      { path: p('bbbb', 1, 0), usagePage: 0xff00, usage: 1 }, { path: p('bbbb', 2, 1), usagePage: 0xff00, usage: 2 },
+    ],
+  };
+  const PROX = { pairing: hex('20 07 08 40 93 11 00 02 b1'), name: [0x40, 5, ...Buffer.from('PRO X')] };
+  const G515 = { pairing: hex('20 07 08 40 b4 11 00 01 b1'), name: [0x40, 11, ...Buffer.from('G515 LS TKL')] };
+  const asked = [];
+  const ask = (receiver) => {
+    const path = receiver.channels[0].path;
+    asked.push(path);
+    return receiverAnswering([path.includes('aaaa') ? PROX : G515])();
+  };
+  const out = await lightspeed.expandReceivers([both], { ask });
+  assert.deepEqual(out.map((d) => d.id), ['1133:50503:', '1133:50503::4093', '1133:50503::40b4']);
+  assert.deepEqual(out.slice(1).map((d) => d.product), ['PRO X', 'G515 LS TKL']);
+  assert.ok(out[1].channels.every((c) => c.path.includes('aaaa')));
+  assert.ok(out[2].channels.every((c) => c.path.includes('bbbb')));
+  assert.equal(asked.length, 2);
+  // the G515's receiver unplugged: its card goes, the PRO X stays without asking again
+  const one = { ...both, channels: both.channels.slice(0, 2) };
+  const again = await lightspeed.expandReceivers([one], { ask });
+  assert.deepEqual(again.map((d) => d.id), ['1133:50503:', '1133:50503::4093']);
+  assert.equal(asked.length, 3); // one receiver alone is keyed by its id, as before: asked once more
+  const third = await lightspeed.expandReceivers([one], { ask });
+  assert.deepEqual(third.map((d) => d.id), ['1133:50503:', '1133:50503::4093']);
+  assert.equal(asked.length, 3);
+});

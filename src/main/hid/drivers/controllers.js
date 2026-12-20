@@ -144,26 +144,52 @@ function parseSInput(f) {
 }
 const SINPUT = new Set(['2e8a:10c6', '2e8a:10df', '2e8a:10dd', '2e8a:10e0', '2e8a:10e5', '38d2:1014']);
 
-// ---- GameSir Cyclone 2 (issue #495), as GameSir's own GameSir Connect 1.17.7 reads it (proxyC2,
-// parseGamepadState; read 2026-12-13): nothing is asked, the pad streams input report 0x12 on its 0xFFF0
-// collection, byte 35 the charge state (1 = charging) and byte 36 the percent. Connect lists the C2 as
-// 101d / 1053 (cable) and 102a / 100b (wireless); 0575 is the owner's. Not confirmed on hardware.
+// ---- GameSir Cyclone 2 (#495) and G7 Pro 8K (#512), as GameSir Connect 1.17.7 reads them (read again
+// 2026-12-15): it opens the 0xFFF0 collection, writes the heartbeat 0F F2 00 (report 0x0F) at once and
+// every second after, and reads input report 0x12: byte 35 the charge state (charging only when 1),
+// byte 36 the percent. Without the heartbeat the channel is silent (vdemonchy/cyclone2-linux,
+// danielcadev/openpad-hub, broroeror/gamesir-linux-tools). Cyclone 2: 101d / 1053 cable, 102a / 100b
+// receiver (100b names itself "Xbox 360 Controller for Windows"). 0575 is the receiver with no pad behind
+// it (pad off, asleep or charging on its dock, or in its macro mode): all-zero 0x12 frames, no answers.
+// A wired pad has two 0xFFF0 channels, one empty, so each is tried. Not confirmed on hardware.
 const GAMESIR = 0x3537;
 const GAMESIR_C2 = new Set([0x0575, 0x101d, 0x102a, 0x1053, 0x100b]);
+const GAMESIR_HEARTBEAT = [0x0f, 0xf2, 0x00];
 function parseGameSirC2(f) {
   if (f.length < 37 || f[0] !== 0x12 || f[36] < 1 || f[36] > 100) return null;
   return { capacity: f[36], charging: f[35] === 1 };
 }
+// An empty receiver's frame: sticks (bytes 1-4, about 128 at rest on a live pad) and level all zero.
+const isEmptyGameSir = (f) => f.length >= 37 && f[0] === 0x12 && !f[1] && !f[2] && !f[3] && !f[4] && !f[36];
+// Every 0xFFF0 channel, with the heartbeat, FFF0:0040 first (the one 2.1.1 used for the G7); only empty
+// frames everywhere means no pad behind it. A channel Windows refuses the heartbeat on is skipped.
+async function readGameSir(d, parse) {
+  let empty = false;
+  let refused = null;
+  const channels = d.channels.filter((ch) => ch.usagePage === 0xfff0)
+    .sort((a, b) => Number(b.usage === 0x40) - Number(a.usage === 0x40));
+  for (const c of channels) {
+    let reading = null;
+    try {
+      reading = await listen(c, (f) => { if (f && isEmptyGameSir(f)) empty = true; return f ? parse(f) : null; },
+        { ms: 2000, request: GAMESIR_HEARTBEAT, repoke: 700 });
+    } catch (err) { refused = err; continue; }
+    if (reading) return reading;
+  }
+  if (empty) return { offline: true };
+  if (refused && channels.length === 1) throw refused;
+  return null;
+}
 // 0575 is also what an idle G7 Pro 8K receiver shows (ferloom, myfinder): take it only when it names a Cyclone.
 const isCyclone2 = (d) => GAMESIR_C2.has(d.productId) && (d.productId !== 0x0575 || /cyclone/i.test(d.product || ''));
 
-// ---- GameSir G7 Pro 8K (issue #512): the same report 0x12 on FFF0:0040 as the Cyclone 2, brought by the
-// heartbeat 0F F2 00 that GameSir Connect keeps sending (it changes no setting); byte 36 the percent, bit 0
-// of byte 35 charging. Ids 1033 / 1035 / 10c5 (cable) / 10c6 (receiver) / 10b8 (SDL usb_ids.h). Sources:
-// agnostos-t/gamesir-battery-tray (matched GameSir Connect on hardware), krisgfx9 and ferloom captures.
-// Its Xbox side (XInput) always says FULL, which is why the card showed 100. Not confirmed on hardware.
-const GAMESIR_G7 = new Set([0x1033, 0x1035, 0x10c5, 0x10c6, 0x10b8]);
-const G7_HEARTBEAT = [0x0f, 0xf2, 0x00];
+// ---- GameSir G7 Pro 8K (#512): read like the Cyclone 2 above; bit 0 of byte 35 charging. The ids are
+// GameSir Connect 1.17.7's "G7 Pro 8K" model (cable / receiver pairs per edition); 10b8 from SDL usb_ids.h.
+// Also agnostos-t/gamesir-battery-tray, broroeror/gamesir-linux-tools. Its Xbox side (XInput) always says
+// FULL, which is why the old "Xbox controller" card showed 100. Not confirmed on hardware.
+const GAMESIR_G7 = new Set([0x10b7, 0x10b9, 0x10cd, 0x10ce, 0x10c5, 0x10c6, 0x10fd, 0x10fe, 0x10c7, 0x10c8,
+  0x10c9, 0x10ca, 0x10cb, 0x10cc, 0x1032, 0x1033, 0x1034, 0x1035, 0x1036, 0x1037, 0x0913, 0x0914, 0x0929,
+  0x092a, 0x0927, 0x0928, 0x10fb, 0x10fc, 0x10b8]);
 function parseGameSirG7(f) {
   if (f.length < 37 || f[0] !== 0x12 || f[36] < 1 || f[36] > 100) return null;
   return { capacity: f[36], charging: (f[35] & 1) === 1 };
@@ -222,11 +248,11 @@ function plan(d) {
   if (d.vendorId === 0x0171 && d.productId === 0x0419) return pad && { channel: pad, read: (c) => listen(c, parseLuna, { ms: 2000 }) };
   if (d.vendorId === GAMESIR && isCyclone2(d)) {
     const channel = has(d, 0xfff0);
-    return channel && { channel, read: (c) => listen(c, parseGameSirC2, { ms: 2000 }) };
+    return channel && { channel, read: () => readGameSir(d, parseGameSirC2) };
   }
   if (d.vendorId === GAMESIR && GAMESIR_G7.has(d.productId)) {
-    const channel = has(d, 0xfff0, 0x40);
-    return channel && { channel, read: (c) => listen(c, parseGameSirG7, { ms: 2000, request: G7_HEARTBEAT, repoke: 700 }) };
+    const channel = has(d, 0xfff0);
+    return channel && { channel, read: () => readGameSir(d, parseGameSirG7) };
   }
   if (SINPUT.has(key(d))) return pad && { channel: pad, read: (c) => listen(c, parseSInput, { ms: 1500 }) };
   return null;

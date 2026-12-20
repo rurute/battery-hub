@@ -77,7 +77,7 @@ test('Logitech G522 046d:0b18: battery feature looked up through the bridge, the
   assert.deepStrictEqual(battery.parse(fill(hx('50 23 0b 00 03 10 00 06 00 06 0a 2f 32 00')), 0x0b18, reading), { capacity: 47, charging: false });
   assert.deepStrictEqual(battery.parse(fill(hx('50 23 0b 00 03 10 00 06 00 06 0a 46 46 01')), 0x0b18, reading), { capacity: 70, charging: true });
   assert.strictEqual(battery.parse(fill(hx('50 23 0b 00 03 10 00 06 00 05 0a 46 46 01')), 0x0b18, reading), null);
-  assert.ok(require('../src/main/hid/unconfirmed').IDS.has('046d:0b18'));
+  assert.ok(!require('../src/main/hid/unconfirmed').IDS.has('046d:0b18')); // confirmed by its owner (#436)
 });
 
 test('Glorious Series One PRO, Model O/D PRO Wireless go to the CORE MouseV2Pro read (#472)', () => {
@@ -163,7 +163,7 @@ test('HS6209 receivers (FFB5): command 01 gives the percent at byte 3, the link 
   const h = require('../src/main/hid/drivers/hs6209');
   const { detectDriver } = require('../src/main/hid/drivers');
   const ffb5 = [{ usagePage: 0xffb5, usage: 0x01, path: 'p' }, { usagePage: 0x01, usage: 0x02, path: 'm' }];
-  for (const [v, p] of [[0x1ea7, 0x0064], [0x1ea7, 0x0066], [0x1ea7, 0x0169], [0x32c2, 0x0018], [0x32c2, 0x0066], [0x145f, 0x0326], [0x2b89, 0x0043]]) {
+  for (const [v, p] of [[0x1ea7, 0x0064], [0x1ea7, 0x0066], [0x1ea7, 0x0169], [0x32c2, 0x0012], [0x32c2, 0x0018], [0x32c2, 0x0066], [0x145f, 0x0326], [0x2b89, 0x0043]]) {
     assert.strictEqual(detectDriver({ vendorId: v, productId: p, channels: ffb5 }).id, 'hs6209', `${v.toString(16)}:${p.toString(16)}`);
   }
   assert.strictEqual(h.matches({ vendorId: 0x1ea7, productId: 0x0064, channels: [{ usagePage: 0x01, usage: 0x02 }] }), false);
@@ -211,7 +211,7 @@ test('12-13 waiting issues: PRO X 2 lookup, ONIONITE, Maono, 1919, Yealink, Darm
   // Rapoo 187b (#404): heard on ff00:000e
   assert.strictEqual(detectDriver({ vendorId: 0x24ae, productId: 0x187b, channels: [{ usagePage: 0xff00, usage: 0x0e, path: 'c' }, { usagePage: 0xffef, path: 'u' }] }).id, 'rapoo');
   const ids = require('../src/main/hid/unconfirmed').IDS;
-  for (const id of ['352f:0414', '1919:1919', '6993:b204', '1915:0725', '373b:100f', '373b:1242', '24ae:187b', '342d:e411']) assert.ok(ids.has(id), id);
+  for (const id of ['352f:0414', '1919:1919', '6993:b204', '1915:0725', '373b:1242', '24ae:187b', '342d:e411']) assert.ok(ids.has(id), id);
 });
 
 test('Keychron Link mouse bridge (#72), Link-KM (#342) and the PMO 2.4G receiver (#342)', () => {
@@ -372,7 +372,7 @@ test('Glorious Model O 2 Wireless: listens for 06 FB <level> <charging> on FF00:
   Object.assign(session, { acquire: async () => ({}), readQueued: async () => [[0x06, 0xfb, 80, 0], [0x06, 0xf9, 0, 0], [0x06, 0xfb, 79, 0]], write: async (...a) => writes.push(a), read: async () => [] });
   try { assert.deepStrictEqual(await g.readBattery(d), { capacity: 79, charging: false }); } finally { Object.assign(session, saved); }
   assert.strictEqual(writes.length, 0);
-  assert.ok(require('../src/main/hid/unconfirmed').IDS.has('093a:822d'));
+  assert.ok(!require('../src/main/hid/unconfirmed').IDS.has('093a:822d')); // confirmed by its owner (#502)
 });
 
 test('Turtle Beach Stealth 500P dongle 10f5:2280 is read like the Maxwell (Airoha D6 0C on FF13) (#510)', () => {
@@ -380,7 +380,7 @@ test('Turtle Beach Stealth 500P dongle 10f5:2280 is read like the Maxwell (Airoh
   const d = { vendorId: 0x10f5, productId: 0x2280, product: 'Stealth 500P', channels: [{ usagePage: 0x0c, usage: 1, path: 'c' }, { usagePage: 0xff13, usage: 1, path: 'v' }] };
   assert.strictEqual(detectDriver(d).id, 'audeze');
   assert.notStrictEqual((detectDriver({ ...d, productId: 0x5004 }) || {}).id, 'audeze');
-  assert.ok(require('../src/main/hid/unconfirmed').IDS.has('10f5:2280'));
+  assert.ok(!require('../src/main/hid/unconfirmed').IDS.has('10f5:2280')); // confirmed by its owner (#510)
 });
 
 test('Razer BlackShark V2 Pro (2023) dongle 1532:0555: Synapse\'s PA frames without CRC, seq 0, reply 21 01 01 <pct> (#503)', async () => {
@@ -404,4 +404,86 @@ test('Razer BlackShark V2 Pro (2023) dongle 1532:0555: Synapse\'s PA frames with
   try { assert.deepStrictEqual(await b.readBattery(d), { capacity: 75, charging: true }); } finally { Object.assign(session, saved); }
   assert.deepStrictEqual(writes.map((f) => f.slice(7, 12)), [[0x0e, 0, 2, 0xe1, 1], [0x0e, 0, 2, 0xe1, 1], [0x08, 0, 3, 0x21, 0], [0x08, 0, 3, 0x2a, 0], [0x0e, 0, 2, 0xe1, 0]]);
   assert.ok(require('../src/main/hid/unconfirmed').IDS.has('1532:0555'));
+});
+
+test('GameSir heartbeat on every FFF0 channel: Cyclone 2 on 100b, empty 0575 receiver is off, more G7 ids (#495, #512)', async () => {
+  const c = require('../src/main/hid/drivers/controllers');
+  const session = require('../src/main/hid/session');
+  const empty = new Array(64).fill(0); empty[0] = 0x12; empty[63] = 0xcc;
+  const live = new Array(64).fill(0); live[0] = 0x12; live[1] = live[2] = live[3] = live[4] = 0x80; live[35] = 1; live[36] = 57;
+  const saved = { ...session };
+  const writes = [];
+  try {
+    // 100b: the receiver that names itself "Xbox 360 Controller for Windows", one empty channel then the live one
+    Object.assign(session, { acquire: async (p) => ({ p }), readQueued: async () => [],
+      write: async (p, _d, b) => { writes.push([p, b]); }, read: async (p) => (p === 'b' ? live : empty) });
+    const c2 = { vendorId: 0x3537, productId: 0x100b, product: 'Xbox 360 Controller for Windows',
+      channels: [{ usagePage: 0xfff0, usage: 0x01, path: 'a' }, { usagePage: 0xfff0, usage: 0x40, path: 'b' }] };
+    assert.ok(c.matches(c2));
+    assert.deepStrictEqual(await c.readBattery(c2), { capacity: 57, charging: true });
+    // FFF0:0040 is tried first (2026-12-19 review), so the live channel answers before the empty one is asked
+    assert.strictEqual(writes[0][0], 'b');
+    assert.deepStrictEqual(writes.filter(([p]) => p === 'b')[0][1], [0x0f, 0xf2, 0x00]);
+    // 0575 with only all-zero frames (the #495 scan): no pad behind the receiver
+    Object.assign(session, { read: async () => empty });
+    await assert.rejects(c.readBattery({ vendorId: 0x3537, productId: 0x0575, product: 'GameSir-Cyclone 2',
+      channels: [{ usagePage: 0xfff0, usage: 0x40, path: 'z' }] }), /controller is off/);
+  } finally { Object.assign(session, saved); }
+  // G7 Pro 8K: GameSir Connect's wider id list, any FFF0 usage
+  for (const pid of [0x1032, 0x1034, 0x10c8, 0x0913]) {
+    assert.ok(c.matches({ vendorId: 0x3537, productId: pid, product: 'GameSir-G7 Pro 8K', channels: [{ usagePage: 0xfff0, usage: 0x01, path: 'x' }] }), pid.toString(16));
+    assert.ok(require('../src/main/hid/unconfirmed').IDS.has('3537:' + pid.toString(16).padStart(4, '0')));
+  }
+});
+
+test('EVGA X20: Unleash RGB DeviceBatteryInfoGet 83 on feature report 0, status A1 (#518)', () => {
+  const table = require('../src/main/hid/drivers/table');
+  const { detectDriver } = require('../src/main/hid/drivers');
+  const step = table.find({ vendorId: 0x3842, productId: 0x2402, channels: [] }).steps[0];
+  assert.strictEqual(step.via, 'feature');
+  assert.strictEqual(step.request.length, 65);
+  assert.deepStrictEqual(step.request.slice(0, 8), [0x00, 0x00, 0x00, 0x02, 0x02, 0x00, 0x83, 0x00]);
+  const fr = (st, chg, lvl) => [0x00, st, 0x00, 0x02, 0x02, 0x00, 0x83, chg, lvl, ...new Array(56).fill(0)];
+  assert.deepStrictEqual(step.parse(fr(0xa1, 0, 77)), { capacity: 77, charging: false });
+  assert.deepStrictEqual(step.parse(fr(0xa1, 1, 50)), { capacity: 50, charging: true });
+  assert.strictEqual(step.parse(fr(0xa0, 0, 0)), null); // busy: read again
+  assert.strictEqual(step.parse(fr(0xa1, 0, 0)), null); // EVGA shows "?"
+  assert.deepStrictEqual(step.parse(fr(0xa4, 0, 0)), { offline: true });
+  assert.strictEqual(table.find({ vendorId: 0x3842, productId: 0x2420, channels: [] }).steps[0].request[3], 0x00);
+  const ch = [{ usagePage: 0xffa0, usage: 1, path: 'a' }, { usagePage: 0xffff, usage: null, path: 'b' }, { usagePage: 0xffff, usage: 1, path: 'c' }];
+  assert.strictEqual(detectDriver({ vendorId: 0x3842, productId: 0x2402, channels: ch }).id, 'tabled');
+  assert.ok(require('../src/main/hid/unconfirmed').IDS.has('3842:2402'));
+});
+
+test('Rapoo MT760PRO NearLink 186a (#413): A HUB Office asks BA F7 F8; reply status, state, percent', () => {
+  const rapoo = require('../src/main/hid/drivers/rapoo');
+  assert.deepStrictEqual(rapoo.ASK.get(0x186a), [0xba, 0xf7, 0xf8]);
+  const pad = (a) => a.concat(new Array(32 - a.length).fill(0));
+  assert.deepStrictEqual(rapoo.parseAnswer(pad([0x01, 0x01, 72])), { capacity: 72, charging: false });
+  assert.deepStrictEqual(rapoo.parseAnswer(pad([0x01, 0x03, 90])), { capacity: 90, charging: true });
+  assert.deepStrictEqual(rapoo.parseAnswer(pad([0xba, 0x01, 0x02, 50])), { capacity: 50, charging: true }); // Windows' report id first
+  assert.strictEqual(rapoo.parseAnswer(pad([0x02])), null); // busy
+  assert.strictEqual(rapoo.parseAnswer(pad([0xba, 0x02])), null);
+  assert.strictEqual(rapoo.parseAnswer(pad([0x01, 0x00, 72])), null);
+});
+
+test('Turtle Beach Stealth 600X Gen 3 transmitter 10f5:223c / 2232 is read like the 500P (Airoha D6 0C on FF13) (#542)', () => {
+  const { detectDriver } = require('../src/main/hid/drivers');
+  const audeze = require('../src/main/hid/drivers/audeze');
+  // The reporter's channels: 000c:0001, ff13:0001.
+  const d = { vendorId: 0x10f5, productId: 0x223c, product: 'Stealth 600X Gen 3', channels: [{ usagePage: 0x0c, usage: 1, path: 'c' }, { usagePage: 0xff13, usage: 1, path: 'v' }] };
+  assert.strictEqual(detectDriver(d).id, 'audeze');
+  for (const p of [0x2232, 0x2275, 0x224c, 0x225a, 0x2238, 0x2242]) assert.strictEqual(detectDriver({ ...d, productId: p }).id, 'audeze');
+  // tb600.py takes the level only when the status byte is 0.
+  const reply = (status) => [0x07, 9, 0x80, 0x05, 0x5d, 0x05, 0x00, 0xd6, 0x0c, status, 0x00, 61];
+  assert.deepStrictEqual(audeze.parseReports([reply(0)]), { capacity: 61, charging: null });
+  assert.strictEqual(audeze.parseReports([reply(2)]), null);
+  assert.strictEqual(audeze.candidates(d)[0].path, 'v');
+  // Report 6, length, route 0x80 (to the headset), RACE 05 5A 03 00 D6 0C 00, padded to 62 bytes.
+  const req = audeze.buildRequest();
+  assert.strictEqual(req.length, 62);
+  assert.deepStrictEqual(req.slice(0, 10), [0x06, 0x07, 0x80, 0x05, 0x5a, 0x03, 0x00, 0xd6, 0x0c, 0x00]);
+  const { IDS } = require('../src/main/hid/unconfirmed');
+  assert.ok(IDS.has('10f5:223c') && IDS.has('10f5:2232'));
+  assert.ok(!IDS.has('10f5:2280')); // the 500P is confirmed (#510)
 });

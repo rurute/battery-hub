@@ -1,6 +1,8 @@
 // 2.4G mice on HS6209-chip receivers, all with the vendor collection 0xFFB5/0x0001 and 8-byte report B5:
 // 1EA7:0064 / 0066 / 0169 (issues #48, #447, #457, #395, #399), 32C2:0018 / 0064 / 0066 (#64, #47),
-// Trust GXT 929 HELOX 145F:0326 (#302), UGREEN 2B89:0043 (#238).
+// Trust GXT 929 HELOX 145F:0326 (#302), UGREEN 2B89:0043 (#238). 32C2:0012 (Havit MS65WB, #543) names itself
+// "HS6209 2.4G Wireless Receiver" like #64's 0018 and has the same six collections as #457's 1EA7:0066 (its
+// FFBC/0088 is a one-byte media-key input, nothing is sent there); Havit has no software for it.
 //
 // Command 01 asks for the mouse's status: B5 01 00 00 00 00 00 00 -> B5 01 01 <percent> ..
 // Two projects read it on real hardware: minghao680/mouse-battery-tray (Inphic M1 on 1ea7:0064, which
@@ -18,7 +20,7 @@ const session = require('../session');
 
 const PRODUCTS = new Map([
   [0x1ea7, new Set([0x0064, 0x0066, 0x0169])],
-  [0x32c2, new Set([0x0018, 0x0064, 0x0066])],
+  [0x32c2, new Set([0x0012, 0x0018, 0x0064, 0x0066])],
   [0x145f, new Set([0x0326])],
   [0x2b89, new Set([0x0043])],
 ]);

@@ -133,6 +133,10 @@ const G733_CURVES = {
   0x0b1f: [[4107, 100], [4063, 95], [4024, 90], [3978, 85], [3961, 80], [3934, 75], [3902, 70], [3860, 65], [3837, 60], [3819, 55], [3804, 50], [3791, 45], [3780, 40], [3769, 35], [3752, 30], [3734, 25], [3719, 20], [3693, 15], [3681, 10], [3640, 5], [3309, 0]],
 };
 const GPRO_CURVE = curve([4150, 3830, 3780, 3740, 3670, 3320], [100, 50, 30, 20, 5, 0]);
+// The PRO X Wireless's own curve, from G HUB's battery model for it (pro_x_wireless_headset_battery.xml,
+// pid 0x0aba, in the pro_headset depot, read 2026-12-19, issue #550), sampled like the G733's. GPRO_CURVE
+// (HeadsetControl, "similar hardware to G533") read it about 20 points low: 3766 mV gave 26 %, G HUB 47 %.
+const PRO_X_WIRELESS_CURVE = [[4102, 100], [4046, 95], [3993, 90], [3950, 85], [3916, 80], [3877, 75], [3838, 70], [3809, 65], [3789, 60], [3772, 55], [3759, 50], [3747, 45], [3736, 40], [3722, 35], [3707, 30], [3687, 25], [3661, 20], [3644, 15], [3549, 10], [3427, 5], [3293, 0]];
 
 function hidppVoltageStep(command, points) {
   return {
@@ -239,6 +243,17 @@ function razerHeadsetRequest(command, domain = 0x80) {
   return r;
 }
 
+// Razer's AudioValkyrie headsets (BlackShark V3 family): class 0x21 forwarded by the dongle (byte 9 = 0x80),
+// reply 02 02 60 00 00 00 05 00 00 80 21 <01 reply | 02 push> 01 <level>; 0xff = the radio link isn't up.
+function blackSharkV3Battery() {
+  return {
+    request: razerHeadsetRequest(0x21),
+    parse: (f) => (f.length < 14 || f[0] !== 0x02 || f[1] !== 0x02 || f[2] !== 0x60 || f[9] !== 0x80
+      || f[10] !== 0x21 || (f[11] !== 0x01 && f[11] !== 0x02) || f[12] !== 0x01 ? null
+      : f[13] === 0 || f[13] > 100 ? OFFLINE : { capacity: f[13] }),
+  };
+}
+
 // The same Razer frame from the BlackShark V2 HyperSpeed and Kraken V4 (HaloBattery #86 and the
 // Kraken V4 owner; arkady-emelyanov/blackshark-battery dongle.rs; OpenRGB MR 3042). Their replies
 // don't always carry the 02 at byte 1 the V3's do, so it isn't required; a cable may answer as 0x80.
@@ -292,6 +307,15 @@ function genesisZircon(f) {
   const mv = Math.floor((((f[5] << 8) | f[4]) * 990) / 240);
   const hit = GENESIS_STEPS.find(([v]) => mv >= v);
   return { capacity: hit ? hit[1] : 10, charging: f[6] !== 0 };
+}
+// SMX (Silver Monkey X) Bonobo V2 RGB, as its web driver (bonoborgb.silvermonkey.com, DeviceControlService,
+// read 2026-12-18) reads the answer to 05 24 FA 48: <id> <sum> FA 48 <raw lo> <raw hi>, level
+// 100 x (raw - 750) / 235 (about 3.09 to 4.06 V). The frame has no charging flag.
+function smxBonobo(f) {
+  if (f.length < 6 || f[2] !== 0xfa || f[3] !== 0x48) return null;
+  const raw = (f[5] << 8) | f[4];
+  if (!raw) return null;
+  return { capacity: Math.min(100, Math.max(0, Math.round((100 * (raw - 750)) / 235))) };
 }
 // MelGeek Hive's 256 protocol: 10 60 answers and F0 B0 pushes, after the report id when there is one.
 function melgeekBattery(f) {
@@ -463,6 +487,16 @@ function napeLinked(f) {
 
 // MCHOSE's 55 65 status, as its M HUB reads it: 2 on battery, 3 charging, 4 full, 26 asleep. A 55 0A
 // frame is the dongle saying the headset is off (HeadsetControl fifine_ht6, the same protocol).
+// The HyperX Cloud Core (Avnera) battery request: millivolts at 11-12, 05 at 9 while charging.
+function hyperxCoreStep() {
+  return avneraStep([0xff, 0x07, 0x00, 0xfd, 0x04, 0x0c, 0xf1, 0x02, 0x01, 0x04, 0xf0, 0x0c], (f) => {
+    if (f.length < 13 || f[0] !== 0xff || f[1] !== 0x12 || f[3] !== 0xfe) return null;
+    const mv = f[11] | (f[12] << 8);
+    if (mv < MV_MIN || mv > MV_MAX) return mv === 0 ? OFFLINE : null;
+    return { capacity: fromVoltage(mv, CLOUD_FLIGHT_CURVE), charging: f[9] === 0x05, voltageMv: mv };
+  }, { wait: 20, tries: 8 });
+}
+
 function mchoseStatus(f) {
   if (f.length < 4 || f[0] !== 0x55) return null;
   if (f[1] === 0x0a) return OFFLINE;
@@ -635,6 +669,21 @@ function vgnKing() {
   return {
     request: pad([0x20, 0x11, 0x00, 0x28, 0x01, 0x00, 0x01, 0x00, 0x08], 64),
     parse: (f) => (f.length < 18 || f[0] !== 0x20 || f[8] !== 0x08 || f[17] < 1 || f[17] > 100 ? null : { capacity: f[17] }),
+  };
+}
+
+// EVGA X20 (issue #518), as EVGA Unleash RGB 1.0.28.0 reads it (EDispNetLib.dll X20HidDevice.GetDeviceBatteryInfo,
+// read 2026-12-15): feature report 0, 65 bytes, on the 0xFFFF collection: 00 <status> <packet 00> <device: 02 on
+// the 2.4G receiver 3842:2402, 00 on the cable 3842:2420> <size 02> <type 00 device info> <83 DeviceBatteryInfoGet>.
+// EVGA sets it, waits 20 ms, gets it back and wants status A1 (A0 busy, A2 failed, A3 unsupported), 10 tries;
+// [7] charging (1 = charging), [8] percent (EVGA shows 0 as "?"). Status A4 is the sleeping mouse (OpenRGB
+// EVGAMouseController IsAsleepPacket). The ffa0 report 4 frames 04 06 01/00 are EVGA's ConnectWireless notice,
+// not a level. Not confirmed on hardware.
+function evgaX20Battery(device) {
+  return {
+    via: 'feature', request: pad([0x00, 0x00, 0x00, device, 0x02, 0x00, 0x83], 65), reportId: 0x00, length: 65, wait: 20, tries: 10,
+    parse: (f) => (f.length < 9 ? null : f[1] === 0xa4 ? OFFLINE : f[1] !== 0xa1 || f[8] < 1 || f[8] > 100 ? null
+      : { capacity: f[8], charging: f[7] === 1 }),
   };
 }
 
@@ -926,6 +975,35 @@ const DEVICES = [
     name: 'MCHOSE V9 Turbo', kind: 'headset', vendorId: 0x3837, productIds: [0x600d],
     channel: { usagePage: 0xff90, usage: 0x01 },
     steps: [{ request: pad([0x55, 0x65, 0x01], 64), parse: mchoseStatus }],
+  },
+  {
+    // Misiom Aries Pro (Actions, 39a5:3d21, issue #532): O HUB 1.2.2's ariesProBattery.js opens the
+    // FF90/0001 collection, writes 55 70 in 64 bytes and takes the first 64-byte answer that starts
+    // 55 70: byte 2 is the level, over 100 is refused. It has no charging or off state. Only this
+    // request goes to FF90; FF82 is never touched. Not confirmed on hardware yet.
+    name: 'Misiom Aries Pro', kind: 'headset', vendorId: 0x39a5, productIds: [0x3d21],
+    channel: { usagePage: 0xff90, usage: 0x01 },
+    steps: [{
+      request: pad([0x55, 0x70], 64),
+      parse: (f) => (f.length < 3 || f[0] !== 0x55 || f[1] !== 0x70 || f[2] < 1 || f[2] > 100 ? null : { capacity: f[2] }),
+    }],
+  },
+  {
+    // AULA A700 (C-Media dongle, issues #519, #520): AULA Hub 2.3.39's C-Media Xear Service
+    // (CmXearService.exe, battery.rs) writes report 55 65 01 to the headset and reads 55 65 <level>
+    // <status>: 2 on battery, 3 charging, 4 full (AULA's UI counts both as charging), 1A
+    // disconnected. The owner's scan has 55 65 50 02 (80 %, as the generic reader showed) and
+    // 55 65 00 1a, sent by the headset on its own. AULA's own lists name the A700 001f; AULA Hub
+    // matches it by name, so 0001 counts only with the name. Not confirmed on hardware yet.
+    name: 'AULA A700', kind: 'headset', vendorId: 0x38a6, productIds: [0x0001, 0x001f], product: /A700/i,
+    channel: { usagePage: 0xff90, usage: 0x01 },
+    steps: [{
+      request: pad([0x55, 0x65, 0x01], 64),
+      parse: (f) => {
+        const reading = mchoseStatus(f);
+        return reading && reading !== OFFLINE && f[3] === 4 ? { ...reading, charging: true } : reading;
+      },
+    }],
   },
   {
     // MCHOSE's "MC" headset protocol (MC_HEADSET_BATTERY above; issue #229).
@@ -1356,6 +1434,16 @@ const DEVICES = [
     fallbackSteps: [{ request: pad([0x10], 32), parse: aj179Battery }],
   },
   {
+    // The AJ179 V2 on its cable while it charges (issue #548: the owner saw an "AJAZZ AJ179" appear then).
+    // AJAZZ's config.xml (as Ajazzy lists it) gives the AJ179 V2 (N624) the cable ids 248A:5C2E, 5D2E and
+    // 5E2E (also in thumb2086's PR #353; #105 was one on 5D2E), with the same 0x10 request on MI_02 as the
+    // receiver; Ajazzy reads an AJ179 V2 MAX this way over its cable. Not confirmed on an AJ179 V2 cable.
+    name: 'AJAZZ AJ179 V2 (cable)', kind: 'mouse', vendorId: 0x248a, productIds: [0x5c2e, 0x5d2e, 0x5e2e], wired: true,
+    channel: { interface: 2 },
+    steps: [{ request: pad([0x00, 0x10], 33), parse: aj179Battery }],
+    fallbackSteps: [{ request: pad([0x10], 32), parse: aj179Battery }],
+  },
+  {
     // Keychron Nape Pro trackball (ZMK) on the Link-KM receiver 3434:d026 or its own cable 0440, from
     // nvalis/nape_pro (docs/protocol-reference.md, checked on a real d026), KeychronNapeBatteryWidget and
     // NapeBar: on the raw HID collection 0xFF60/0x61 (32-byte reports), B2 asks the receiver for its three
@@ -1562,12 +1650,18 @@ const DEVICES = [
     // is a minute by default and never under 10 s.
     name: 'Razer BlackShark V3', kind: 'headset', vendorId: 0x1532, productIds: [0x0576, 0x0577, 0x0579, 0x057a],
     channel: { usagePage: 0xff14, usage: 0x01 },
-    steps: [{
-      request: razerHeadsetRequest(0x21),
-      parse: (f) => (f.length < 14 || f[0] !== 0x02 || f[1] !== 0x02 || f[2] !== 0x60 || f[9] !== 0x80
-        || f[10] !== 0x21 || (f[11] !== 0x01 && f[11] !== 0x02) || f[12] !== 0x01 ? null
-        : f[13] === 0 || f[13] > 100 ? OFFLINE : { capacity: f[13] }),
-    }],
+    steps: [blackSharkV3Battery()],
+  },
+  {
+    // Razer BlackShark V3 for PlayStation, "BlackShark V3 PS HID" 1532:101E (issue #516). Synapse 4's own
+    // module for 101E registers rzDeviceType AudioValkyrie, the BlackShark V3's class, with 101E as its own
+    // dongle (OpenSynapse's audit of the Synapse bundles; RazerValkyrieHeadsetProtocol: 21 00 00 with
+    // byte 9 = 0x80, reply 21 01 01 <level>). The owner's scan caught Synapse's own EQ read in the same
+    // framing on FF14 report 2 (02 02 60 .. 0f 00 00 80 15 01 0b .., XOR in byte 62). 101F (its cable) is
+    // left out: there byte 9 is 0x00. Not confirmed on hardware.
+    name: 'Razer BlackShark V3 for PlayStation', kind: 'headset', vendorId: 0x1532, productIds: [0x101e],
+    channel: { usagePage: 0xff14, usage: 0x01 },
+    steps: [blackSharkV3Battery()],
   },
   {
     // The X9's protocol behind a C-Media dongle (HeadsetControl mchose_v9_pro, issue #43).
@@ -1607,8 +1701,12 @@ const DEVICES = [
     channel: [LOGITECH_CHANNEL, { usagePage: 0x0c, usage: 0x01, interface: 3 }], steps: [hidppVoltageStep([0x05, 0x0d], G535_CURVE)],
   },
   {
-    name: 'Logitech G PRO', kind: 'headset', vendorId: LOGITECH, productIds: [0x0aa7, 0x0aaa, 0x0aba, 0x0afb, 0x0afc],
+    name: 'Logitech G PRO', kind: 'headset', vendorId: LOGITECH, productIds: [0x0aa7, 0x0aaa, 0x0afb, 0x0afc],
     channel: LOGITECH_CHANNEL, steps: [hidppVoltageStep([0x06, 0x0d], GPRO_CURVE)],
+  },
+  {
+    name: 'Logitech PRO X Wireless', kind: 'headset', vendorId: LOGITECH, productIds: [0x0aba],
+    channel: LOGITECH_CHANNEL, steps: [hidppVoltageStep([0x06, 0x0d], PRO_X_WIRELESS_CURVE)],
   },
 
   {
@@ -1781,12 +1879,21 @@ const DEVICES = [
     // lives about 30 ms, so it is read often.
     name: 'HyperX Cloud Core Wireless', kind: 'headset', vendorId: KINGSTON, productIds: [0x173f, 0x1740],
     channel: { usagePage: 0xff00, usage: 0x01 },
-    steps: [avneraStep([0xff, 0x07, 0x00, 0xfd, 0x04, 0x0c, 0xf1, 0x02, 0x01, 0x04, 0xf0, 0x0c], (f) => {
-      if (f.length < 13 || f[0] !== 0xff || f[1] !== 0x12 || f[3] !== 0xfe) return null;
-      const mv = f[11] | (f[12] << 8);
-      if (mv < MV_MIN || mv > MV_MAX) return mv === 0 ? OFFLINE : null;
-      return { capacity: fromVoltage(mv, CLOUD_FLIGHT_CURVE), charging: f[9] === 0x05, voltageMv: mv };
-    }, { wait: 20, tries: 8 })],
+    steps: [hyperxCoreStep()],
+  },
+  {
+    // HyperX Cloud Stinger Core Wireless (issue #526): the Cloud Core's request and answer, as
+    // HyperBatteryMonitor reads it on the PC dongle 0951:170b, the PlayStation dongle 03f0:0a93 (its
+    // PR #6, checked by an owner) and the DTS one 03f0:0a8e (PR #16). The newer dongles can hand back
+    // an old answer first, so it is asked a few times. Not confirmed on hardware here.
+    name: 'HyperX Cloud Stinger Core Wireless', kind: 'headset', vendorId: KINGSTON, productIds: [0x170b],
+    channel: { usagePage: 0xff00, usage: 0x01 },
+    steps: [hyperxCoreStep()],
+  },
+  {
+    name: 'HyperX Cloud Stinger Core Wireless (HP)', family: 'HyperX Cloud Stinger Core Wireless', kind: 'headset', vendorId: HP, productIds: [0x0a93, 0x0a8e],
+    channel: { usagePage: 0xff00, usage: 0x01 },
+    steps: [hyperxCoreStep()],
   },
   {
     // HyperX Cloud Alpha 2 Wireless (HeadsetControl hyperx_cloud_alpha_2_wireless.hpp, PR #590 on
@@ -1948,6 +2055,20 @@ const DEVICES = [
     steps: [{ request: [0x05, 0x24, 0xfa, 0x48, ...new Array(29).fill(0)], parse: genesisZircon }],
   },
   {
+    // SMX Bonobo V2 RGB (issue #530): its web driver's device list gives 248a:8373 for the 2.4G receiver and
+    // 248a:fb01 for the mouse on its cable (the app shows it charging there). Output report 5, 33 bytes,
+    // 05 24 FA 48 (24 = 66 XOR the sum), on the usage page 1 collection with no usage, like the Genesis
+    // Zircon 660 Pro. Not confirmed on hardware yet.
+    name: 'SMX Bonobo V2 RGB', kind: 'mouse', vendorId: 0x248a, productIds: [0x8373],
+    channel: [{ usagePage: 0x01, usage: null }, { usagePage: 0x01, usage: 0 }],
+    steps: [{ request: [0x05, 0x24, 0xfa, 0x48, ...new Array(29).fill(0)], parse: smxBonobo }],
+  },
+  {
+    name: 'SMX Bonobo V2 RGB (cable)', kind: 'mouse', wired: true, vendorId: 0x248a, productIds: [0xfb01],
+    channel: [{ usagePage: 0x01, usage: null }, { usagePage: 0x01, usage: 0 }],
+    steps: [{ request: [0x05, 0x24, 0xfa, 0x48, ...new Array(29).fill(0)], parse: (f) => { const r = smxBonobo(f); return r && { ...r, charging: true }; } }],
+  },
+  {
     // MelGeek's MG-Dongle 0416:e324 (issue #441), as MelGeek Hive (hive.melgeek.com, its Rust WASM core read
     // with wabt on 2026-12-14) asks it on its "256" protocol: 10 60, zero-padded; the answer repeats 10 60,
     // byte 2 its length (over 19: the long form), byte 9 the link (8 USB, 9 2.4G), byte 10 the level (Hive
@@ -2044,10 +2165,15 @@ const DEVICES = [
   },
 
   {
-    // SteelSeries Apex Pro TKL Wireless (2023) and Apex Pro Mini Wireless dongles (GUHPY/SteelSeries-OpenGG
-    // ApexProtocol.cs, aw2p/APEX protocol.py; replies seen on hardware): BC asks if the keyboard is
-    // linked (BC 01), D2 for the battery, in the Aerox's 5 % steps (OpenGG notes the scale is unchecked).
-    name: 'SteelSeries Apex Pro Wireless', family: 'SteelSeries Apex Pro Wireless', kind: 'keyboard', vendorId: STEELSERIES, productIds: [0x1644, 0x1624],
+    // SteelSeries Apex Pro TKL Wireless (2024: 1644, 2023: 1630) and Apex Pro Mini Wireless (1624) dongles
+    // (GUHPY/SteelSeries-OpenGG ApexProtocol.cs, aw2p/APEX protocol.py; replies seen on hardware): BC asks if
+    // the keyboard is linked (BC 01), D2 for the battery, in the Aerox's 5 % steps (OpenGG notes the scale is
+    // unchecked). GG's own device specifications (SteelSeriesEngine build 70d240b7, decrypted in
+    // zfzfh/steelseriesgg-linux docs/development/gg-keyboard-apis.md) give 1630 (apex_pro_tkl_wireless_dongle)
+    // and 1632 (apex_pro_tkl_wireless_keyboard), the 2023 TKL, the same base as 1644/1646
+    // (base_apex_2022_wireless): read_battery_status 0x92, +0x40 through a dongle, read_connection_status
+    // 0xBC not tunneled. OpenRGB handles all four alike on interface 3 FFC0 (issue #523).
+    name: 'SteelSeries Apex Pro Wireless', family: 'SteelSeries Apex Pro Wireless', kind: 'keyboard', vendorId: STEELSERIES, productIds: [0x1644, 0x1624, 0x1630],
     channel: { usagePage: 0xffc0, usage: 0x01, interface: 3 },
     steps: [
       { request: pad([0x00, 0xbc], 65), parse: (f) => (f.length < 2 || f[0] !== 0xbc ? null : f[1] === 0x01 ? {} : OFFLINE) },
@@ -2055,12 +2181,22 @@ const DEVICES = [
     ],
   },
   {
-    name: 'SteelSeries Apex Pro TKL Wireless (cable)', family: 'SteelSeries Apex Pro Wireless', kind: 'keyboard', wired: true, vendorId: STEELSERIES, productIds: [0x1646],
+    name: 'SteelSeries Apex Pro TKL Wireless (cable)', family: 'SteelSeries Apex Pro Wireless', kind: 'keyboard', wired: true, vendorId: STEELSERIES, productIds: [0x1646, 0x1632],
     channel: { usagePage: 0xffc0, usage: 0x01, interface: 3 },
     steps: [{ request: pad([0x00, 0x92], 65), parse: (f) => (f.length < 2 || f[0] !== 0x92 ? null : aeroxBattery(f)) }],
   },
 
   // Mice
+  {
+    name: 'EVGA X20', kind: 'mouse', vendorId: 0x3842, productIds: [0x2402],
+    channel: [{ usagePage: 0xffff, usage: null }, { usagePage: 0xffff }], // the scan: ffff:---- and ffff:0001
+    steps: [evgaX20Battery(0x02)],
+  },
+  {
+    name: 'EVGA X20 (cable)', kind: 'mouse', vendorId: 0x3842, productIds: [0x2420], wired: true,
+    channel: [{ usagePage: 0xffff, usage: null }, { usagePage: 0xffff }],
+    steps: [evgaX20Battery(0x00)],
+  },
   {
     // ATK "Hechi" mice (ATK's web hub, class Fr; vendor driver decoded, not hardware-confirmed): output
     // report 0B. 0B 14 asks if the mouse is awake (byte 4 = 0: asleep or off), 0B 13 for its info: byte 17
@@ -2376,6 +2512,31 @@ const DEVICES = [
         if (i === undefined || f.length < i + 6) return null;
         const level = f[i + 5];
         return level >= 1 && level <= 100 ? { capacity: level, charging: f[i + 4] === 1 } : null;
+      },
+    }],
+  })),
+  // G-Wolves' "new protocol" mice (issue #546: Fenrir Pro on its 8K Receiver-N 33e4:3617). G-Wolves' web
+  // driver (mouse.fit, 1.0.0.56, read 2026-12-19) lists them with XVI 1 and IsNewProtocol 1 and reads
+  // them with getBatPer: feature report 0 of 64 bytes, 00 00 02 02 00 83 (byte 2 = WiredDeviceID, 2 for
+  // all of them, on the receiver and the cable), 100 ms, then the reply A1 .. .. 02 .. 83 <charging>
+  // <level %> (with or without a byte before it). No match means the mouse is asleep. Same 0xFFFF
+  // collection as the VUK; #546's channels match #375's. 3817 is the shared 8K receiver (HTM Plus's own).
+  // Not confirmed on hardware.
+  ...[
+    ['G-Wolves Fenrir Pro', [0x3617], false], ['G-Wolves Fenrir Pro (cable)', [0x3608], true],
+    ['G-Wolves HSK Pro 2.0', [0x6817], false], ['G-Wolves HSK Pro 2.0 (cable)', [0x6808], true],
+    ['G-Wolves HTXU', [0x5617], false], ['G-Wolves HTXU (cable)', [0x5608], true],
+    ['G-Wolves mouse (8K receiver)', [0x3817], false, 'G-Wolves HTM Plus'], ['G-Wolves HTM Plus (cable)', [0x3808], true, 'G-Wolves HTM Plus'],
+  ].map(([name, productIds, wired, family]) => ({
+    name, ...(family ? { family } : {}), kind: 'mouse', vendorId: 0x33e4, productIds, wired,
+    channel: { usagePage: 0xffff },
+    steps: [{
+      via: 'feature', request: pad([0x00, 0x00, 0x00, 0x02, 0x02, 0x00, 0x83], 65), reportId: 0x00, length: 65, wait: 100, tries: 4,
+      parse: (f) => {
+        const i = [0, 1].find((o) => f[o] === 0xa1 && f[o + 3] === 0x02 && f[o + 5] === 0x83);
+        if (i === undefined || f.length < i + 8) return null;
+        const level = f[i + 7];
+        return level >= 1 && level <= 100 ? { capacity: level, charging: f[i + 6] === 1 } : null;
       },
     }],
   })),
