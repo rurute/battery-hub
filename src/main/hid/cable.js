@@ -69,7 +69,10 @@ function familyOf(device, driverId) {
     return { key: `family:${entry.family || entry.name.replace(/ \(cable\)$/, '')}`, cable: entry.wired ? true : null };
   }
   if (driverId === 'darmoshark') return { key: 'family:Darmoshark', cable: false };
-  if (driverId === 'turtle-beach') return { key: 'family:Turtle Beach Burst II Air', cable: device.productId === 0x5002 };
+  if (driverId === 'turtle-beach') {
+    const tb = require('./drivers/turtle-beach');
+    return { key: `family:${tb.NAMES[device.productId] || 'Turtle Beach'}`, cable: tb.CABLES.has(device.productId) };
+  }
   if (driverId === 'zowie') return { key: 'family:ZOWIE DW', cable: device.productId === 0x800d }; // EC-DW on its cable
   if (driverId === 'razer') return razerFamily(device.productId);
   if (driverId === 'sinowealth' && device.vendorId === GLORIOUS) {

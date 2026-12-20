@@ -946,3 +946,18 @@ test('Corsair Void v2 / HS80 MAX / Virtuoso MAX write report 2 at 64 bytes on FF
   assert.equal(cable.steps[0].request[0], 0x02);
   assert.equal(cable.steps[0].request.length, 64);
 });
+
+test('Razer BlackShark V3 for PlayStation 1532:101E: the V3 class 0x21 frame on FF14 (#516)', () => {
+  const ps = entry(0x1532, 0x101e);
+  assert.equal(ps.name, 'Razer BlackShark V3 for PlayStation');
+  const step = ps.steps[0];
+  assert.deepEqual(step.request.slice(0, 13), [0x02, 0x00, 0x60, 0, 0, 0, 0x04, 0, 0, 0x80, 0x21, 0, 0]);
+  assert.equal(step.request[62], 0xc7);
+  assert.deepEqual(step.parse(frame([0x02, 0x02, 0x60, 0, 0, 0, 0x05, 0, 0, 0x80, 0x21, 0x01, 0x01, 31])), { capacity: 31 });
+  // From the owner's scan: Synapse's EQ-bands reply (class 0x15), not the battery.
+  const eq = frame([0x02, 0x02, 0x60, 0, 0, 0, 0x0f, 0, 0, 0x80, 0x15, 0x01, 0x0b, 0x05, 0, 0, 0x03, 0x03, 0, 0, 0x02, 0x03, 0x01, 0x01]);
+  eq[62] = 0xf4;
+  assert.equal(step.parse(eq), null);
+  const ch = (usagePage, usage) => ({ usagePage, usage, path: `${usagePage}:${usage}` });
+  assert.equal(detectDriver({ vendorId: 0x1532, productId: 0x101e, channels: [ch(0x0c, 1), ch(0xff13, 1), ch(0xff14, 1)] }).id, 'tabled');
+});

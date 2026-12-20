@@ -104,6 +104,74 @@ function parseVoltage(p) {
   return { capacity: charging && (p[2] & 0x07) === 1 ? 100 : fromVoltage(voltageMv, CELL_CURVE), charging, voltageMv };
 }
 
+// HID++ 1.0 devices (older Unifying mice and keyboards) have no feature table: the battery sits in
+// a register, read with a short report 10 <device> 81 <register> 00 00 00 on the short collection
+// (ff00:0001), where Windows also delivers the answer and the receiver's 8F errors. Registers and
+// meanings as in Solaar's hidpp10.py (parse_battery_status) and Linux's hid-logitech-hidpp.c:
+// 0x0D: <percent> <unused> <status: high nibble 3 discharging, 5 charging, 9 full>
+// 0x07: <level: 7 full, 5 good, 3 low, 1 critical> <charging flags: 0x21 charging, 0x22 full>
+const SHORT = 0x10;
+const SHORT_LENGTH = 7;
+const READ_SHORT_REGISTER = 0x81;
+const OLD_LEVELS = { 7: 90, 5: 50, 3: 20, 1: 5 };
+const INVALID_ADDRESS = 0x02; // HID++ 1.0 error: this device has no such register
+
+function parseCharge(p) {
+  const status = p[2] & 0xf0;
+  const full = status === 0x90;
+  return { capacity: full ? 100 : p[0], charging: status === 0x50 || full };
+}
+
+function parseLevel(p) {
+  const full = (p[1] & 0x22) === 0x22;
+  return { capacity: full ? 100 : OLD_LEVELS[p[0]] || 0, charging: (p[1] & 0x21) === 0x21 || full };
+}
+
+const REGISTERS = [
+  { register: 0x0d, parse: parseCharge },
+  { register: 0x07, parse: parseLevel },
+];
+
+function shortChannelOf(logicalDevice) {
+  return logicalDevice.channels.find((c) => c.usagePage === 0xff00 && c.usage === 0x01);
+}
+
+// The three param bytes of the answer to this register read; throws on the error answer to it.
+function registerReply(frame, device, register) {
+  if (frame.length < 7 || frame[0] !== SHORT || frame[1] !== device) return null;
+  if (frame[2] === OLD_ERROR_INDEX && frame[3] === READ_SHORT_REGISTER && frame[4] === register) {
+    if (UNREACHABLE.has(frame[5])) throw new Error('device is off');
+    if (frame[5] === INVALID_ADDRESS) throw new Error('device refused the request (no such register)');
+    throw new Error(`device refused the request (error ${frame[5]})`);
+  }
+  if (frame[2] !== READ_SHORT_REGISTER || frame[3] !== register) return null;
+  return frame.slice(4, 7);
+}
+
+const readRegister = (channel, device, register) => exchange(
+  channel, pad([SHORT, device, READ_SHORT_REGISTER, register], SHORT_LENGTH), (f) => registerReply(f, device, register), REPLY_MS,
+);
+
+// A HID++ 1.0 route in one of the slots that gave no HID++ 2.0 answer. Returns the route, or the
+// strongest failure seen.
+async function findOldRoute(short, slots) {
+  let failure = null;
+  for (const device of slots) {
+    for (const entry of REGISTERS) {
+      try {
+        await readRegister(short, device, entry.register);
+        return { route: { device, register: entry.register, entry: { parse: entry.parse }, via: short } };
+      } catch (e) {
+        if (!isOutcome(e)) throw e;
+        if (/no such register/.test(e.message)) continue; // the other register may be there
+        if (!failure || weight(e) > weight(failure)) failure = e;
+        break;
+      }
+    }
+  }
+  return { failure };
+}
+
 const FEATURES = [
   { feature: UNIFIED_BATTERY, fn: 1, parse: parseUnified },
   { feature: BATTERY_STATUS, fn: 0, parse: parseStatus },
@@ -119,6 +187,7 @@ function slotsOf(logicalDevice) {
 async function findRoute(channel, logicalDevice) {
   const slots = slotsOf(logicalDevice);
   let failure = null;
+  const silent = []; // slots with no HID++ 2.0 answer: on Windows a HID++ 1.0 device's error comes on the short collection
   for (const device of slots) {
     for (const entry of FEATURES) {
       try {
@@ -127,9 +196,16 @@ async function findRoute(channel, logicalDevice) {
       } catch (e) {
         if (!isOutcome(e)) throw e;
         if (!failure || weight(e) > weight(failure)) failure = e;
+        if (weight(e) === 1 && device !== DIRECT) silent.push(device);
         break; // nothing usable in this slot: try the next one
       }
     }
+  }
+  const short = shortChannelOf(logicalDevice);
+  if (short && silent.length) {
+    const old = await findOldRoute(short, silent);
+    if (old.route) return old.route;
+    if (old.failure && (!failure || weight(old.failure) > weight(failure))) failure = old.failure;
   }
   if (!failure) throw new Error('no battery feature found');
   if (weight(failure) === 1) throw new Error('device is not answering');
@@ -137,7 +213,9 @@ async function findRoute(channel, logicalDevice) {
 }
 
 async function readRoute(channel, route) {
-  const params = await call(channel, route.device, route.index, route.entry.fn);
+  const params = route.via
+    ? await readRegister(route.via, route.device, route.register)
+    : await call(channel, route.device, route.index, route.entry.fn);
   const reading = route.entry.parse(params);
   if (!reading.capacity) throw new Error('waiting for device to report');
   return reading;
@@ -225,4 +303,4 @@ async function identify(logicalDevice) {
   });
 }
 
-module.exports = { id: 'hidpp', needsIdentify: true, matches, readBattery, identify, identityFromInfo, parseUnified, parseStatus, parseVoltage, replyTo, request };
+module.exports = { id: 'hidpp', needsIdentify: true, matches, readBattery, identify, identityFromInfo, parseUnified, parseStatus, parseVoltage, parseCharge, parseLevel, registerReply, replyTo, request };

@@ -37,7 +37,25 @@ async function listLogicalDevices() {
     });
   }
 
+  shareSerialless(groups);
   return Array.from(groups.values());
+}
+
+// Windows sometimes fails to read the serial number on one collection of a device and not on the
+// others, so that collection lands in a group of its own, with no serial. Issue #536: a Razer
+// DeathAdder V2 X HyperSpeed's group had every collection but the mouse one, the only one Razer's
+// request goes to. When exactly one group of the same device has a serial, it gets the serialless
+// group's collections too. The serialless group stays, so a card made from it keeps working.
+function shareSerialless(groups) {
+  const all = Array.from(groups.values());
+  for (const bare of all.filter((g) => !g.serialNumber)) {
+    const named = all.filter((g) => g !== bare && g.serialNumber && g.vendorId === bare.vendorId && g.productId === bare.productId);
+    if (named.length !== 1) continue;
+    const [into] = named;
+    const has = (c) => into.channels.some((o) => o.path === c.path
+      || (o.usagePage === c.usagePage && o.usage === c.usage && o.interface === c.interface));
+    for (const c of bare.channels) if (!has(c)) into.channels.push({ ...c });
+  }
 }
 
 // Several collections can share a usage page (a mouse has keyboard, mouse and system-control
@@ -48,4 +66,4 @@ function findChannel(logicalDevice, usagePage, usage) {
   return onPage.find((c) => c.usage === usage) || onPage[0];
 }
 
-module.exports = { fallbackName, listLogicalDevices, findChannel };
+module.exports = { fallbackName, listLogicalDevices, findChannel, shareSerialless };

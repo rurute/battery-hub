@@ -7,11 +7,16 @@
 // On the receiver every transaction is wrapped in 80 (take) ... 81 (give back), and 81 is always sent.
 // The battery is settings block 0, ten bytes: 82 with the header 40 00 <kind 0> 00 00 00 00 <10> 00 00,
 // then 82 with 81 (chunk 1); the chunk's body is 81 <block>, the level at block byte 5, charging at 7.
+// The Pure Air (transmitter 10f5:5012, cable 5010; issue #552) is read the same way: Turtle Beach's own
+// Swarm II device list (Device_Json 0.0.0.37) puts it on the same Pixart v2 platform with the same
+// transmitter / cable / BLE id pattern, its Swarm II plugin's changelog matches the Burst II Air's entry
+// for entry, and its owner's scan shows the same six collections. Not confirmed on hardware.
 const session = require('../session');
 
 const VENDOR = 0x10f5;
-const RECEIVER = 0x5004;
-const CABLE = 0x5002;
+const RECEIVERS = new Set([0x5004, 0x5012]);
+const CABLES = new Set([0x5002, 0x5010]);
+const NAMES = { 0x5004: 'Turtle Beach Burst II Air', 0x5002: 'Turtle Beach Burst II Air', 0x5012: 'Turtle Beach Pure Air', 0x5010: 'Turtle Beach Pure Air' };
 const LENGTH = 64;
 const BUSY = [0xc0, 0x02];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -19,7 +24,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const channelOf = (d) => d.channels.find((c) => c.usagePage === 0xff00 && c.usage === 0x01);
 
 function matches(d) {
-  return d.vendorId === VENDOR && (d.productId === RECEIVER || d.productId === CABLE) && !!channelOf(d);
+  return d.vendorId === VENDOR && (RECEIVERS.has(d.productId) || CABLES.has(d.productId)) && !!channelOf(d);
 }
 
 function packet(command, payload, target) {
@@ -52,7 +57,7 @@ async function readBattery(d) {
   const channel = channelOf(d);
   if (!channel) throw new Error('no command channel');
   const dev = await session.acquire(channel.path);
-  const target = d.productId === CABLE ? 0 : 1;
+  const target = CABLES.has(d.productId) ? 0 : 1;
   const exchange = async (command, payload = []) => {
     await session.sendFeatureReport(channel.path, dev, packet(command, payload, target));
     await sleep(50); // the receiver needs the time to reach the mouse
@@ -75,4 +80,4 @@ async function readBattery(d) {
   }
 }
 
-module.exports = { id: 'turtle-beach', matches, readBattery, packet, parseBattery };
+module.exports = { id: 'turtle-beach', matches, readBattery, packet, parseBattery, CABLES, NAMES };

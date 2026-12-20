@@ -1,0 +1,115 @@
+name: Microsoft Store
+
+# Sends a released version to the Microsoft Store (product 9NNT29WSSV7S). It goes live by itself
+# once Microsoft certifies it, usually within a few days.
+#
+# Runs when a GitHub release is published (not for pre-releases such as v3.0.0-beta.1), or by
+# hand from the Actions tab with a tag (e.g. v2.1.1) to resend a version.
+#
+# Needs the repo secrets AZURE_AD_TENANT_ID, SELLER_ID, AZURE_AD_APPLICATION_CLIENT_ID and
+# AZURE_AD_APPLICATION_SECRET: the Entra app "Battery Hub GitHub release" in Partner Center
+# (Account settings > User management > Microsoft Entra applications, Manager role). Its key
+# expires 2028-12-15.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version tag to send, e.g. v2.1.1'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  store:
+    if: ${{ github.event_name == 'workflow_dispatch' || !github.event.release.prerelease }}
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      PRODUCT_ID: 9NNT29WSSV7S
+    steps:
+      - name: Checkout the released version
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build the Store package
+        run: npm run store
+
+      - name: Install the Microsoft Store CLI
+        uses: microsoft/microsoft-store-apppublisher@v1.1
+
+      # Ask Microsoft for a sign-in token first, so a refused key shows Microsoft's own reason
+      # (for example AADSTS7000215 = wrong secret) instead of msstore's "Really failed to auth".
+      - name: Check the Store key
+        shell: pwsh
+        env:
+          TENANT: ${{ secrets.AZURE_AD_TENANT_ID }}
+          CLIENT: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
+          SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
+        run: |
+          Write-Host "Secret length: $($env:SECRET.Length)"
+          try {
+            $null = Invoke-RestMethod -Method Post -Uri "https://login.microsoftonline.com/$env:TENANT/oauth2/v2.0/token" -Body @{
+              grant_type = 'client_credentials'; client_id = $env:CLIENT; client_secret = $env:SECRET
+              scope = 'https://api.store.microsoft.com/.default' }
+            Write-Host 'Microsoft accepted the Store key.'
+          } catch {
+            $e = $_.ErrorDetails.Message | ConvertFrom-Json
+            throw "Microsoft refused the Store key: $($e.error) - $(($e.error_description -split '\r?\n')[0])"
+          }
+
+      - name: Sign in to Partner Center
+        shell: pwsh
+        run: msstore reconfigure --tenantId "${{ secrets.AZURE_AD_TENANT_ID }}" --sellerId "${{ secrets.SELLER_ID }}" --clientId "${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}" --clientSecret "${{ secrets.AZURE_AD_APPLICATION_SECRET }}"
+
+      # A new draft is made from the last published submission (listing, screenshots, capability
+      # reasons), with the new package in place of the old one (-rp). Kept as a draft (-nc) so the
+      # "What's new" text can be set before it is sent.
+      - name: Upload the package
+        shell: pwsh
+        run: |
+          $msix = (Get-ChildItem dist/store/Battery-Hub-Store-*.msix | Where-Object Name -notlike '*-TEST*' | Select-Object -First 1).FullName
+          if (-not $msix) { throw 'npm run store made no .msix' }
+          msstore publish $msix -id $env:PRODUCT_ID -rp -nc -ut 1800 -v
+
+      # "What's new" = the GitHub release notes as plain text (the Store allows 1500 characters).
+      - name: Set What's new from the release notes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $body = (gh release view $env:TAG --repo $env:GITHUB_REPOSITORY --json body --jq .body) -join "`n"
+          $text = $body -replace '\r', '' `
+            -replace '(?m)^#+\s*', '' `
+            -replace '\*\*|__|`', '' `
+            -replace '\[([^\]]+)\]\([^)]+\)', '$1' `
+            -replace '(?m)^\s*[-*]\s+', '- ' `
+            -replace '\n{3,}', "`n`n"
+          $text = $text.Trim()
+          if ($text.Length -gt 1500) { $text = $text.Substring(0, 1490).TrimEnd() + ' ...' }
+          $submission = msstore submission get $env:PRODUCT_ID | ConvertFrom-Json
+          foreach ($lang in $submission.Listings.PSObject.Properties.Name) {
+            $submission.Listings.$lang.BaseListing.ReleaseNotes = $text
+          }
+          $file = Join-Path $env:RUNNER_TEMP 'submission.json'
+          $submission | ConvertTo-Json -Depth 100 -Compress | Out-File -Encoding utf8 $file
+          msstore submission update $env:PRODUCT_ID (Get-Content -Raw $file)
+
+      - name: Send for certification
+        shell: pwsh
+        run: |
+          msstore submission publish $env:PRODUCT_ID
+          msstore submission status $env:PRODUCT_ID
+          exit 0  # the status line is only for the log

@@ -6,6 +6,37 @@ All notable changes to this project are documented here. Versions follow
 
 ## [Unreleased]
 
+## [2.1.2] - 2026-12-19
+
+### Added
+- SteelSeries Apex Pro TKL Wireless (2023) on its cable (1038:1632, issue #523) and its 2.4G dongle (1630): level and charging, asked the same way as the newer Apex Pro TKL Wireless (SteelSeries GG lists both as one keyboard family). Not confirmed on hardware yet.
+- EVGA X20 mouse on its 2.4G receiver (3842:2402) and on its cable (3842:2420), issue #518: level and charging, asked the way EVGA's own Unleash RGB asks. Not confirmed on hardware yet.
+- Razer BlackShark V3 for PlayStation on its dongle (1532:101E, issue #516): level, asked the same way as the BlackShark V3 (Synapse treats both as one headset family). Not confirmed on hardware yet.
+- AULA A700 headset on its dongle (38a6:0001, issues #519, #520): level, charging and off, asked the way AULA Hub's own headset service asks. Not confirmed on hardware yet.
+- RAWM mice on the RAWM Receiver (1915:232a, issue #522): level and charging, asked the way RAWM's own web hub asks. Not confirmed on hardware yet.
+- HyperX Cloud Stinger Core Wireless on its PC, PlayStation and DTS dongles (0951:170b, 03f0:0a93, 03f0:0a8e, issue #526): level and charging, asked like the Cloud Core Wireless. Not confirmed on hardware yet.
+- Misiom Aries Pro headset on its dongle (39a5:3d21, issue #532): level, asked the way Misiom's own O HUB asks. Not confirmed on hardware yet.
+- SMX (Silver Monkey X) Bonobo V2 RGB mouse on its 2.4G receiver (248a:8373) and on its cable (248a:fb01), issue #530: level, asked the way SMX's own web driver asks. Not confirmed on hardware yet.
+- Turtle Beach Stealth 600X Gen 3 on its transmitter (10f5:223c, issue #542), and the other Stealth 600 Gen 3 transmitters for Xbox, PC and PlayStation (10f5:2232, 2275, 224c, 225a, 2238, 2242): the level, asked with the same Airoha battery request as the Stealth 500P. No charging state on the transmitter. Not confirmed on hardware yet.
+- Older Logitech Unifying mice and keyboards that use HID++ 1.0 (issue #529): Battery Hub only spoke HID++ 2.0, so these were never read. It now reads their battery register the way Solaar does: a level in percent, or in four steps on the oldest ones. Not confirmed on hardware yet.
+- Havit MS65WB mouse on its HS6209 receiver (32c2:0012, issue #543): level, asked the same way as the other HS6209 receivers. Not confirmed on hardware yet.
+- G-Wolves Fenrir Pro on its 8K Receiver-N (33e4:3617, issue #546) and its cable (3608), and G-Wolves' other mice on the same newer protocol: HSK Pro 2.0 (6817, cable 6808), HTXU (5617, cable 5608), HTM Plus (cable 3808) and the shared 8K receiver (3817). Level and charging, asked the way G-Wolves' own web driver asks these models. Not confirmed on hardware yet.
+- Turtle Beach Pure Air mouse on its transmitter (10f5:5012, issue #552) and its cable (5010): level and charging, asked the same way as the Burst II Air (Turtle Beach's Swarm II puts both mice on the same platform). Not confirmed on hardware yet.
+
+### Fixed
+- AJAZZ AJ179 V2 while it charges on its cable (248a:5c2e, 5d2e, 5e2e, issue #548): it showed up as a separate "AJAZZ AJ179" that Battery Hub could not read. The cable is now read with the same battery request as the receiver and joins the mouse's card. Not confirmed on hardware yet.
+- Logitech PRO X Wireless headset (046d:0aba, issue #550): the level read about 20 points low (26 % where G HUB showed 47 %). Battery Hub turned the headset's voltage into a percent with a curve made for other Logitech headsets; it now uses the PRO X Wireless's own battery curve from G HUB. Not confirmed on hardware yet.
+- Razer DeathAdder V2 X HyperSpeed (1532:009c, issue #536) and other devices where Windows doesn't give one part of the device its serial number: that part was listed as a separate device, so the card the owner added lacked the one part Razer's battery request goes to ("could not send feature report"). The card now also gets that part. Not confirmed on hardware yet.
+- On some PCs the device list could time out ("Windows took too long to list your USB devices", issues #355, #533), so no device showed up. A device that doesn't answer can hold one of the few background threads the USB reader has for several seconds; with a few of them, the device list had to wait behind them. The reader now has more of these threads, so the list always gets one.
+- Rapoo MT760PRO on its NearLink receiver (24ae:186a, issue #413): Battery Hub now asks the mouse for its level the way Rapoo's own A HUB Office does, instead of only waiting for the mouse to send it now and then. Not confirmed on hardware yet.
+- Two Logitech LIGHTSPEED receivers of the same kind plugged in at once (such as a G515 keyboard's and a PRO X mouse's, issue #487): this receiver has no serial number, so Battery Hub saw them as one and only asked the first for its devices. Each receiver is now asked on its own, so the second one's device shows up in Add device too.
+- GameSir Cyclone 2 and G7 Pro 8K (issues #495, #512): Battery Hub now sends the same "keep-alive" message GameSir Connect sends before the pad reports its level, tries each of the pad's vendor channels, and knows all 28 G7 Pro 8K ids GameSir Connect lists (it knew 4). A Cyclone 2 receiver with no pad behind it now shows "off" instead of "not answering". Not confirmed on hardware yet.
+
+### Changed
+- Confirmed by their owners: the Glorious Model O 2 Wireless on its receiver (093a:822d), the FGG MADLIONS MAD G on its MAG 1K dongle (373b:100f), the Corsair Virtuoso MAX again on 2.1.1, the Turtle Beach Stealth 500P on its dongle (10f5:2280), the MelGeek MG-Dongle (0416:e324) and the Logitech G522 LIGHTSPEED headset (046d:0b18).
+- Claw's Nexus Air mouse on its receiver (3554:F512) is now named in the device list: its owner reports Battery Hub reads it, the same way as the VXE mice on Compx receivers.
+- Device list: the Fevell Z1 (04f3:026f) works with Set up, as its owner reports (#554).
+
 ## [2.1.1] - 2026-12-15
 
 ### Added

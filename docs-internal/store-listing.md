@@ -1,8 +1,8 @@
 # Microsoft Store listing text (English)
 
 Copy each block into the field of the same name in Partner Center → Store listings → English.
-Screenshot: `npx electron scripts/screenshot.js --store` writes `dist/store/store-screenshot.png`
-(1366×768, demo devices).
+Screenshots: `npx electron scripts/screenshot.js --store` writes five into `dist/store/screenshots`
+(1366×768, demo devices): devices (dark), battery history, devices (light), Add device, Settings.
 
 ## Description
 
@@ -57,9 +57,14 @@ Battery Hub is a desktop (Win32) Electron app packaged as MSIX. It reads the bat
 ## What the first submission used (2026-12-10)
 
 - Pricing: free, all markets, public. Publishing hold: "Don't publish until I select Publish now".
+  From the next update on (the user's choice, 2026-12-13): Submission options → "Publish this submission
+  as soon as it passes certification". Partner Center sends no email when a held submission passes,
+  only after publishing, so the hold just meant checking Partner Center by hand.
+- Every update: re-enter the runFullTrust reason (Submission options) and check the Keywords box
+  (Partner Center did not keep keywords typed in it).
 - Properties: Utilities + tools / Backup + manage. Partner Center requires a privacy policy because of
   the package's capabilities; it was given as **privacy policy text** (the same content as
   `docs/privacy.html`), so no web page is needed.
 - Store listing: English (United States) only; the other five package languages were removed from
-  the listing (the app still runs in all six). One screenshot: `dist/store/store-screenshot.png`.
+  the listing (the app still runs in all six). One screenshot in 2.0.13; five from 2.1.0 on.
 - Age rating: IARC questionnaire, all "No" → Everyone / 3+.

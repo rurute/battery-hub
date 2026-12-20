@@ -23,8 +23,14 @@ function rejectAll(reason, proc = null) {
   }
 }
 
+// node-hid runs every async call (listing, open, read, feature reports) on libuv's thread pool, 4
+// threads by default. A device that doesn't answer can hold a thread inside Windows for seconds, and
+// a few of them at once left the device list waiting behind them until it timed out (issues #355,
+// #533). More threads keep a free one for the list.
+const THREAD_POOL = '16';
+
 function spawn() {
-  const proc = utilityProcess.fork(WORKER, [], { stdio: 'ignore' });
+  const proc = utilityProcess.fork(WORKER, [], { stdio: 'ignore', env: { ...process.env, UV_THREADPOOL_SIZE: THREAD_POOL } });
   child = proc;
   proc.on('message', (msg) => {
     const p = pending.get(msg.id);

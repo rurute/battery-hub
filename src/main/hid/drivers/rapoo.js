@@ -4,6 +4,8 @@
 //   07 <link: 0x2_ dongle, 0x1_ cable> <dpi stage> <dpi x> <dpi y> <flags> <percent> ...
 // charging is bit 1 of the flags. To make it send one now, "unlock" 06 A5 A3 (33 bytes) is written on
 // 0xFF00/0x000E. Feature report 0x2B is never read: on Rapoo it drops the link until a replug.
+const { execFile } = require('child_process');
+const path = require('path');
 const session = require('../session');
 
 const VENDOR = 0x24ae;
@@ -62,16 +64,86 @@ function parseStatus(f) {
   return { capacity: f[8], charging: !!(f[7] & 0x02) };
 }
 
+// The MT760PRO's NearLink receiver 186a is "MT760 NL" in Rapoo's A HUB Office 1.0.2 (rapoo.cn, 2026-12-07;
+// RapooDevice.dll: receiver 186a, cable 4510, ChipType 10 = NearLink 2K). Its Mouse::getElectricity (message
+// 0x7DA of the MT760 NL table) writes output report BA F7 F8 on ff00:000e (BA report, F7 = NearLink over the
+// receiver, F8 = battery), waits 50 ms and reads input report BA (32 bytes) with HidD_GetInputReport, again
+// while the status is 2 (busy):  <1 ok | 2 busy> <state: 1 battery, 2 slow charge, 3 fast charge> <percent>
+// Read from the program, not confirmed on hardware (issue #413). If it doesn't answer, the card still waits
+// for the BB frame the mouse sends on its own.
+const ASK = new Map([[0x186a, [0xba, 0xf7, 0xf8]]]);
+const ASK_REPORT = 0xba;
+const ASK_SIZES = [32, 33]; // the program's 32; 33 if Windows wants the report id counted on top
+const ASK_TRIES = 4;
+const SCRIPT = path.join(__dirname, '..', 'get-input-report.ps1');
+const SCRIPT_TIMEOUT_MS = 4000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Windows puts the report id first; the program's status byte follows it.
+function parseAnswer(r) {
+  const f = r[0] === ASK_REPORT ? r.slice(1) : r;
+  if (f.length < 3 || f[0] !== 1) return null; // 2 = still asking the mouse
+  if (f[1] < 1 || f[1] > 3 || f[2] < 1 || f[2] > 100) return null;
+  return { capacity: f[2], charging: f[1] >= 2 };
+}
+
+let askSize = ASK_SIZES[0];
+function getInputReport(channelPath, size) {
+  return new Promise((resolve, reject) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT, channelPath, String(ASK_REPORT), String(size)],
+      { windowsHide: true, timeout: SCRIPT_TIMEOUT_MS }, (err, stdout) => {
+        if (err) { reject(new Error('mouse is not answering')); return; }
+        resolve(Array.from(Buffer.from(stdout.trim(), 'hex')));
+      });
+  });
+}
+
+async function readAnswer(channelPath) {
+  try {
+    return await getInputReport(channelPath, askSize);
+  } catch (e) {
+    const other = ASK_SIZES.find((n) => n !== askSize);
+    const r = await getInputReport(channelPath, other);
+    askSize = other;
+    return r;
+  }
+}
+
+// Each answer is a PowerShell call (1-3 s, up to 8 s when both report sizes time out), so asking gets
+// a budget, and the read as a whole a limit below hid-client.js's 20 s.
+const ASK_BUDGET_MS = 5000;
+const READ_LIMIT_MS = 17000;
+
+async function ask(d, request) {
+  const command = commandChannel(d);
+  if (!command) return null;
+  const out = await session.acquire(command.path);
+  await session.write(command.path, out, request); // only the 3 bytes, as the program's hid_write sends them
+  const stop = Date.now() + ASK_BUDGET_MS;
+  for (let i = 0; i < ASK_TRIES && Date.now() < stop; i += 1) {
+    await sleep(50);
+    const reading = parseAnswer(await readAnswer(command.path));
+    if (reading) return reading;
+  }
+  return null;
+}
+
 async function readBattery(d) {
+  const started = Date.now();
   const status = statusChannel(d);
   if (!status) throw new Error('no status channel');
   const dev = await session.acquire(status.path);
   // The mouse also reports on its own, so the newest report waiting is a reading too.
   const queued = (await session.readQueued(status.path, dev)).map(parseStatus).filter(Boolean);
   if (queued.length) return queued[queued.length - 1];
+  const request = ASK.get(d.productId);
+  if (request && process.platform === 'win32') {
+    try { const answer = await ask(d, request); if (answer) return answer; } catch { /* not taken: listen for the BB frame */ }
+  }
   const command = LISTEN_ONLY.has(d.productId) ? null : commandChannel(d);
   const out = command ? await session.acquire(command.path) : null;
-  const deadline = Date.now() + (SLOW_PUSHERS.has(d.productId) ? SLOW_TIMEOUT_MS : TIMEOUT_MS);
+  // Asking costs a PowerShell call per answer; the whole read stays well inside the worker's 20 s limit.
+  const deadline = Math.min(Date.now() + (SLOW_PUSHERS.has(d.productId) ? SLOW_TIMEOUT_MS : TIMEOUT_MS), started + READ_LIMIT_MS);
   let nextPoke = 0;
   while (Date.now() < deadline) {
     if (out && Date.now() >= nextPoke) {
@@ -82,10 +154,10 @@ async function readBattery(d) {
     if (reading) return reading;
   }
   // The MT760PRO (186a) sends its level only now and then (issue #413: one frame while it was switched off
-  // and on during a scan, nothing for minutes on the card), and nothing asks it for one: Rapoo's own web
-  // driver only listens too (read 2026-12-09). Until it sends one, the card waits instead of failing.
+  // and on during a scan, nothing for minutes on the card). Rapoo's web driver only listens; A HUB Office's
+  // BA F7 F8 above is asked first. Until something comes, the card waits instead of failing.
   if (RARE_PUSHERS.has(d.productId)) throw new Error('waiting for the mouse to send its level');
   throw new Error('mouse is not answering');
 }
 
-module.exports = { id: 'rapoo', matches, readBattery, parseStatus, UNLOCK };
+module.exports = { id: 'rapoo', matches, readBattery, parseStatus, parseAnswer, ASK, UNLOCK };

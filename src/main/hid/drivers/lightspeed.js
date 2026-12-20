@@ -24,6 +24,29 @@ function isTarget(device) {
     && hasChannel(device, 0x01) && hasChannel(device, 0x02);
 }
 
+// The c547 reports no USB serial number (Solaar shows HID_UNIQ empty), so catalog.js puts two of them
+// under one id (issue #487: a G515 on its own receiver next to a PRO X's) and only the first was asked.
+// Windows names each collection ...&MI_02&Col01#8&<hash>&0&0000#{guid}; the collections of one
+// receiver's HID++ interface share 8&<hash>&0. Only a device holding more than one HID++ long channel is
+// split this way, each part keeping only its own receiver's collections; one receiver stays as it was.
+const WINDOWS_COLLECTION = /&col[0-9a-f]+#([^#]+)&[0-9a-f]{4}#/i;
+const interfaceOf = (path) => { const m = WINDOWS_COLLECTION.exec(String(path)); return m ? m[1].toLowerCase() : ''; };
+
+function receiversOf(device) {
+  const longs = device.channels.filter((c) => c.usagePage === 0xff00 && c.usage === 0x02);
+  if (longs.length < 2) return [{ receiver: device, key: device.id }];
+  const groups = new Map();
+  for (const c of device.channels) {
+    const k = interfaceOf(c.path);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(c);
+  }
+  const parts = [...groups.entries()]
+    .map(([k, channels]) => ({ receiver: { ...device, channels }, key: `${device.id}|${k}` }))
+    .filter(({ receiver }) => isTarget(receiver));
+  return parts.length ? parts : [{ receiver: device, key: device.id }];
+}
+
 // Pairing info (0xB5 0x20+n): <sub> <?> <?> <wpid hi> <wpid lo> <?> <?> <kind>
 function parsePairing(params) {
   const wpid = (params[3] << 8) | params[4];
@@ -96,7 +119,7 @@ async function scanReceiver(ask) {
   return { answered, devices, timedOut };
 }
 
-const cache = new Map(); // receiver id -> devices found on it, while it stays plugged in
+const cache = new Map(); // receiver id (| interface when split) -> devices found on it, while it stays plugged in
 
 // HID++ 1.0 long register read of 0xB5: sent as a short report, answered as a long one. The
 // receiver's error answer is short, and Windows hands short and long reports to separate
@@ -145,25 +168,32 @@ function realAsk(parent) {
 }
 
 async function expandReceivers(devices, { fresh = false, ask = realAsk } = {}) {
-  for (const id of cache.keys()) {
-    if (!devices.some((d) => d.id === id)) cache.delete(id);
+  const present = new Set(devices.filter(isTarget).flatMap((d) => receiversOf(d).map((r) => r.key)));
+  for (const key of cache.keys()) {
+    if (!present.has(key)) cache.delete(key);
   }
   const out = [];
   for (const device of devices) {
     if (!isTarget(device)) { out.push(device); continue; }
-    if (fresh || !cache.has(device.id)) {
-      const scan = await serialize(channelOf(device, 0x02).path, () => scanReceiver(ask(device))).catch(() => ({ answered: false }));
-      if (scan.answered) {
-        const kept = (cache.get(device.id) || [])
-          .filter((d) => scan.timedOut.includes(d.slot) && !scan.devices.some((f) => f.wpid === d.wpid));
-        const found = [...scan.devices, ...kept].sort((a, b) => a.slot - b.slot);
-        if (found.length) cache.set(device.id, found);
-        else cache.delete(device.id);
+    const children = [];
+    for (const { receiver, key } of receiversOf(device)) {
+      if (fresh || !cache.has(key)) {
+        const scan = await serialize(channelOf(receiver, 0x02).path, () => scanReceiver(ask(receiver))).catch(() => ({ answered: false }));
+        if (scan.answered) {
+          const kept = (cache.get(key) || [])
+            .filter((d) => scan.timedOut.includes(d.slot) && !scan.devices.some((f) => f.wpid === d.wpid));
+          const found = [...scan.devices, ...kept].sort((a, b) => a.slot - b.slot);
+          if (found.length) cache.set(key, found);
+          else cache.delete(key);
+        }
+      }
+      for (const f of cache.get(key) || []) {
+        const child = childOf(receiver, f); // receiver.id is the device's id: child ids don't change
+        if (!children.some((c) => c.id === child.id)) children.push(child); // the same model on two receivers: the first wins
       }
     }
-    const found = cache.get(device.id);
-    if (!found) { out.push(device); continue; }
-    out.push({ ...device, expanded: true }, ...found.map((f) => childOf(device, f)));
+    if (!children.length) { out.push(device); continue; }
+    out.push({ ...device, expanded: true }, ...children);
   }
   return out;
 }
@@ -174,5 +204,5 @@ function _reset() {
 }
 
 module.exports = {
-  RECEIVER_PIDS, SINGLE_RECEIVER_PIDS, isSingleReceiver, isTarget, parsePairing, parseName, childOf, serialize, scanReceiver, expandReceivers, request, replyTo, _reset,
+  RECEIVER_PIDS, SINGLE_RECEIVER_PIDS, isSingleReceiver, isTarget, parsePairing, parseName, childOf, receiversOf, serialize, scanReceiver, expandReceivers, request, replyTo, _reset,
 };
