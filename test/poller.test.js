@@ -599,6 +599,13 @@ test('a level that last went down is not charging', () => {
   assert.strictEqual(poller.inferCharging('trend-d', 41, 2 * T_MIN), false);
 });
 
+test('a level that recovered, dropped a point and stays there is not charging', () => {
+  const at = [50, 52, 55, 60, 59, 59, 59].map((c, i) => poller.inferCharging('trend-r', c, i * T_MIN));
+  assert.deepStrictEqual(at.slice(4), [false, false, false]);
+  assert.strictEqual(poller.inferCharging('trend-r', 60, 8 * T_MIN), false);
+  assert.strictEqual(poller.inferCharging('trend-r', 61, 9 * T_MIN), true, 'a new climb still counts');
+});
+
 test('a saved guessed "charging" on the headset is cleared when the app starts and when it comes and goes', async () => {
   const others = { ...devices };
   for (const k of Object.keys(devices)) delete devices[k];
@@ -781,4 +788,81 @@ test('a VXE-type mouse its receiver reports asleep stays on its card with its la
   await pollWithChangeMidRead(() => {}, () => finishRead.resolve({ capacity: 34, charging: false }));
   assert.equal(devices.mouse.lastReading.capacity, 34);
   delete devices.mouse;
+});
+
+test('a failed USB list leaves USB cards as they are and still reads the ones Windows reads', async () => {
+  const btId = 'bt:aabbccddeeff';
+  const saved = { enumerate: hidClient.enumerate, isSystemId: system.isSystemId, hasScanned: system.hasScanned, get: system.get, error: console.error };
+  const others = Object.fromEntries(Object.entries(devices));
+  for (const id of Object.keys(devices)) delete devices[id];
+  devices.pad = { id: 'pad', driverId: 'generic', online: true, lastReading: { capacity: 70 }, lastReadingAt: 5 };
+  devices[btId] = { id: btId, driverId: 'system', product: 'Headphones' };
+  const logged = [];
+  hidClient.enumerate = async () => { throw new Error('listing timed out'); };
+  system.isSystemId = (id) => id === btId;
+  system.hasScanned = () => true;
+  system.get = (id) => (id === btId ? { connected: true, capacity: 60, charging: false } : null);
+  console.error = (...a) => logged.push(a.join(' '));
+  try {
+    await poller.pollOnce(() => {}, { force: true });
+    assert.equal(devices[btId].lastReading.capacity, 60);
+    assert.deepEqual(devices.pad, { id: 'pad', driverId: 'generic', online: true, lastReading: { capacity: 70 }, lastReadingAt: 5 });
+    assert.ok(logged.some((l) => /listing timed out/.test(l)));
+  } finally {
+    hidClient.enumerate = saved.enumerate;
+    Object.assign(system, { isSystemId: saved.isSystemId, hasScanned: saved.hasScanned, get: saved.get });
+    console.error = saved.error;
+    for (const id of Object.keys(devices)) delete devices[id];
+    Object.assign(devices, others);
+  }
+});
+
+test('the first level after a headset comes back keeps the mark that it was off', async () => {
+  const HOUR = 3600 * 1000;
+  const originalStart = monitor.start;
+  let onReading = null;
+  let onStatus = null;
+  monitor.start = (id, reading, status) => { onReading = reading; onStatus = status; };
+  try {
+    await withCards([{ id: 'hsoff', driverId: 'mchose', online: true, lastReading: { capacity: 80, charging: false }, lastReadingAt: Date.now(), history: [{ t: Date.now() - 5 * HOUR, c: 90, ch: 0 }] }], async () => {
+      driverImpl.driverById = () => ({ eventDriven: true }); // withCards puts it back
+      await poller.pollOnce(() => {}, { force: true });
+      onReading({ capacity: 80, charging: false }); // read in this run, so only being off can mark the next one
+      onStatus('off');
+      onStatus('connected'); // says it is on before its level comes
+      assert.equal(devices.hsoff.online, true);
+      onReading({ capacity: 70, charging: false });
+      assert.equal(devices.hsoff.history.at(-1).c, 70);
+      assert.equal(devices.hsoff.history.at(-1).off, 1);
+      onReading({ capacity: 60, charging: false });
+      assert.equal(devices.hsoff.history.at(-1).off, undefined); // once per absence
+    });
+  } finally {
+    monitor.start = originalStart;
+  }
+});
+
+test('a first read that fails after the device was gone keeps the mark for the next level', async () => {
+  const saved = { read: hidClient.readBattery, enumerate: hidClient.enumerate };
+  try {
+    await withCards([{ id: 'gone', driverId: 'generic', product: 'Mouse', online: true, history: [{ t: Date.now() - 1000, c: 90, ch: 0 }] }], async () => {
+      hidClient.enumerate = async () => [{ id: 'gone' }];
+      hidClient.readBattery = async () => ({ capacity: 80, charging: false });
+      await poller.pollOnce(() => {}, { force: true });
+      hidClient.enumerate = async () => [];
+      await poller.pollOnce(() => {}, { force: true });
+      assert.equal(devices.gone.online, false);
+      hidClient.enumerate = async () => [{ id: 'gone' }];
+      hidClient.readBattery = async () => { throw new Error('unexpected answer'); };
+      await poller.pollOnce(() => {}, { force: true });
+      assert.equal(devices.gone.online, true);
+      hidClient.readBattery = async () => ({ capacity: 70, charging: false });
+      await poller.pollOnce(() => {}, { force: true });
+      assert.equal(devices.gone.history.at(-1).c, 70);
+      assert.equal(devices.gone.history.at(-1).off, 1);
+    });
+  } finally {
+    hidClient.readBattery = saved.read;
+    hidClient.enumerate = saved.enumerate;
+  }
 });

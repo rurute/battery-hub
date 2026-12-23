@@ -97,3 +97,30 @@ test('every Razer "wired" id has a receiver or wireless id in its family', () =>
     .filter(([pid]) => !razer.some(([other]) => other !== pid && fam(other).key === fam(pid).key && fam(other).cable !== true));
   assert.deepEqual(lonely.map(([, , name]) => name), []);
 });
+
+test('Attack Shark G3 Pro cable 1d57:212c pairs with the Xenta receiver 1d57:fa60', () => {
+  const receiver = card(0x1d57, 0xfa60, 'beken');
+  const other = card(0x1d57, 0xfa61, 'beken');
+  const wired = card(0x1d57, 0x212c, 'beken');
+  assert.deepEqual(cable.familyOf(dev(0x1d57, 0xfa60), 'beken'), { key: 'beken:1d57', cable: false });
+  assert.deepEqual(cable.familyOf(dev(0x1d57, 0x212c), 'beken'), { key: 'beken:1d57', cable: true });
+  const live = [
+    { device: dev(0x1d57, 0xfa60), driverId: 'beken' },
+    { device: dev(0x1d57, 0x212c), driverId: 'beken' },
+  ];
+  assert.deepEqual(cable.cableMembers(receiver, [receiver], live).map((m) => m.device.productId), [0x212c]);
+  assert.equal(cable.belongsToCard(dev(0x1d57, 0x212c), 'beken', [receiver]), true);
+  assert.equal(cable.belongsToCard(dev(0x1d57, 0x212c), 'beken', []), false);
+  // Two active Beken cards: ambiguous, never auto-paired; a hidden second card doesn't block pairing
+  assert.deepEqual(cable.cableMembers(receiver, [receiver, other], live), []);
+  assert.equal(cable.belongsToCard(dev(0x1d57, 0x212c), 'beken', [receiver, other]), false);
+  assert.deepEqual(cable.cableMembers(receiver, [receiver, card(0x1d57, 0xfa61, 'beken', { hidden: true })], live).map((m) => m.device.productId), [0x212c]);
+  // Standalone cable card: never hijacked by receiver card, never polls the receiver as its cable
+  assert.deepEqual(cable.cableMembers(receiver, [receiver, wired], live), []);
+  assert.deepEqual(cable.cableMembers(wired, [wired], live), []);
+  // A second Xenta receiver is never treated as a cable
+  assert.deepEqual(cable.cableMembers(receiver, [receiver], [
+    { device: dev(0x1d57, 0xfa60), driverId: 'beken' },
+    { device: dev(0x1d57, 0xfa65), driverId: 'beken' },
+  ]), []);
+});

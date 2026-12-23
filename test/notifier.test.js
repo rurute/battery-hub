@@ -99,6 +99,28 @@ test('fully charged fires when charging ends near full, only if enabled', () => 
   assert.equal(sent.length, 0);
 });
 
+test('full while still on its cable alerts at 100 %, once, and not again when unplugged', () => {
+  settings.notifyCharging = false;
+  [[90, true], [99, true], [100, true], [100, true], [100], [99]].forEach((r) => notifier.check(device(...r)));
+  assert.deepEqual(sent.map((n) => n.title), ['Fully charged']);
+  [[98, true], [100, true]].forEach((r) => notifier.check(device(...r)));
+  assert.equal(sent.length, 1, 'a short top-up is not a new charge');
+  [[60], [61, true], [100, true]].forEach((r) => notifier.check(device(...r)));
+  assert.equal(sent.length, 2);
+});
+
+test('a device already full on its cable when the app starts stays quiet', () => {
+  [[100, true], [100, true], [100]].forEach((r) => notifier.check(device(...r)));
+  assert.equal(sent.length, 0);
+});
+
+test('a level saved before the app started raises no alert, the first new one does', () => {
+  notifier.check(device(10, false, { lastReadingAt: Date.now() - 3 * 24 * 3600000 }));
+  assert.equal(sent.length, 0);
+  notifier.check(device(10, false, { lastReadingAt: Date.now() + 1000 }));
+  assert.deepEqual(sent.map((n) => n.title), ['Low battery']);
+});
+
 test('every alert has a title, a message and an icon', () => {
   for (const make of Object.values(notifier.ALERTS)) {
     const alert = make('Mouse', 50);
@@ -130,7 +152,7 @@ const stale = (extra = {}) => ({
 test('a reading older than the device\'s limit alerts once, naming its age', () => {
   const patch = notifier.checkStale(stale(), NOW);
   assert.deepEqual(sent.map((n) => n.title), ['Old reading']);
-  assert.equal(sent[0].body, 'Fuxi-H6: last reading 3 days ago. Connect it in a way Battery Hub can read, like Bluetooth, to update it.');
+  assert.equal(sent[0].body, 'Fuxi-H6: last reading 3 days ago. The next one comes when Battery Hub can read it again.');
   assert.deepEqual(patch, { staleAlertedFor: NOW - 3 * DAY }, 'which reading was alerted is kept on the device');
 });
 

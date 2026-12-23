@@ -27,6 +27,9 @@ function command(every) {
 }
 const SCAN_TIMEOUT_MS = 20000;
 const WATCH_EVERY_S = 10; // cheap once running: it asks the device manager directly
+// A scan older than this says nothing about now: its levels aren't passed on, and the watcher that
+// should have made a newer one is replaced. Well above a slow scan, and above the PowerShell one's.
+const SCAN_STALE_MS = 90 * 1000;
 
 let watcher = null;
 let latest = new Map(); // id -> { id, name, kind, capacity, connected }
@@ -52,6 +55,7 @@ function readBle(only = null) {
   return bleRun;
 }
 let seenAt = 0;
+let watchingSince = 0; // when the running watcher was started
 
 function lastList(stdout) {
   const lines = String(stdout || '').trim().split(/\r?\n/);
@@ -121,9 +125,16 @@ function startWatching(opts = {}) {
     clearInterval(bleTimer);
     bleTimer = null;
   }
+  if (watcher && Date.now() - Math.max(seenAt, watchingSince) > SCAN_STALE_MS) {
+    console.error('the Windows battery watcher stopped answering, starting it again');
+    watcher.kill();
+    watcher = null;
+  }
   if (watcher) return;
   const [file, args] = command(WATCH_EVERY_S);
-  watcher = spawn(file, args, { windowsHide: true });
+  const mine = spawn(file, args, { windowsHide: true });
+  watcher = mine;
+  watchingSince = Date.now();
   let buffer = '';
   watcher.stdout.setEncoding('utf8');
   watcher.stdout.on('data', (chunk) => {
@@ -135,8 +146,9 @@ function startWatching(opts = {}) {
       if (list) remember(list);
     }
   });
-  watcher.on('error', () => { watcher = null; });
-  watcher.on('exit', () => { watcher = null; });
+  // A replaced watcher can end after the new one started: only the current one is cleared.
+  watcher.on('error', () => { if (watcher === mine) watcher = null; });
+  watcher.on('exit', () => { if (watcher === mine) watcher = null; });
 }
 
 function stopWatching() {
@@ -146,10 +158,12 @@ function stopWatching() {
   bleTimer = null;
 }
 
-const get = (id) => latest.get(id) || bleNow(ble.get(id)) || null;
-const list = () => Array.from(latest.values()).concat(Array.from(ble.values(), bleNow));
-const hasScanned = () => seenAt > 0;
+// Windows' own list, only while it is recent. The Bluetooth LE readings have their own age limit (bleNow).
+const recent = () => seenAt > 0 && Date.now() - seenAt <= SCAN_STALE_MS;
+const get = (id) => (recent() ? latest.get(id) : null) || bleNow(ble.get(id)) || null;
+const list = () => (recent() ? Array.from(latest.values()) : []).concat(Array.from(ble.values(), bleNow));
+const hasScanned = recent;
 const isSystemId = (id) => /^(bt|ble|xinput|audio):/.test(id);
 
 module.exports = {
-  lastList, scan, selfTest, startWatching, stopWatching, get, list, hasScanned, isSystemId, parseScan, _ble: ble, BLE_STALE_MS };
+  lastList, scan, selfTest, startWatching, stopWatching, get, list, hasScanned, isSystemId, parseScan, _ble: ble, BLE_STALE_MS, SCAN_STALE_MS, _remember: remember };

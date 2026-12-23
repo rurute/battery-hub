@@ -41,7 +41,7 @@ if (!store.get('uiV2')) {
   store.set('uiV2', true);
 }
 
-// ---- in-memory copy ----
+// ---- in-memory copy (settings-file.js checks the file itself before this module opens it) ----
 // electron-store reads and parses the whole file on every get and rewrites it atomically on every
 // set; with a week of history that was about 230 ms of blocking work per poll. So the devices and
 // settings are kept in memory, written only when they change, and handed out as copies, as

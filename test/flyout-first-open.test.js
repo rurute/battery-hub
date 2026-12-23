@@ -8,7 +8,7 @@ const wins = [];
 class FakeWindow {
   constructor() { this.handlers = {}; this.once_ = {}; this.visible = false; this.loading = true; this.shown = 0; wins.push(this);
     const self = this;
-    this.webContents = { isLoading: () => self.loading, send() {}, once: (ev, fn) => { self.once_[ev] = fn; } };
+    this.webContents = { isLoading: () => self.loading, send() {}, on() {}, once: (ev, fn) => { self.once_[ev] = fn; } };
   }
   loadFile() {} once() {} on(ev, fn) { this.handlers[ev] = fn; }
   destroy() {} isDestroyed() { return false; } isVisible() { return this.visible; }

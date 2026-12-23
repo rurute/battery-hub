@@ -122,7 +122,7 @@ function parseSteam2026(f) {
 
 // ---- NVIDIA SHIELD: output report 4, command 7 (battery); the answer is report 3, level 0-5 at f[5].
 let shieldSeq = 0;
-const shieldRequest = () => [0x04, 0x07, (shieldSeq = (shieldSeq + 1) & 0xff)];
+const shieldRequest = () => [[0x04, 0x07, (shieldSeq = (shieldSeq + 1) & 0xff)]]; // a list of requests, as listen() writes them
 function parseShield(f) {
   if (f.length < 6 || f[0] !== 0x03 || f[1] !== 0x07 || f[5] > 5) return null;
   return { capacity: f[5] * 20 }; // SDL maps level 0 to 0 %
@@ -163,18 +163,20 @@ function parseGameSirC2(f) {
 const isEmptyGameSir = (f) => f.length >= 37 && f[0] === 0x12 && !f[1] && !f[2] && !f[3] && !f[4] && !f[36];
 // Every 0xFFF0 channel, with the heartbeat, FFF0:0040 first (the one 2.1.1 used for the G7); only empty
 // frames everywhere means no pad behind it. A channel Windows refuses the heartbeat on is skipped.
-async function readGameSir(d, parse) {
+async function readGameSir(d, parse, heartbeats = [GAMESIR_HEARTBEAT]) {
   let empty = false;
   let refused = null;
   const channels = d.channels.filter((ch) => ch.usagePage === 0xfff0)
     .sort((a, b) => Number(b.usage === 0x40) - Number(a.usage === 0x40));
   for (const c of channels) {
-    let reading = null;
-    try {
-      reading = await listen(c, (f) => { if (f && isEmptyGameSir(f)) empty = true; return f ? parse(f) : null; },
-        { ms: 2000, request: GAMESIR_HEARTBEAT, repoke: 700 });
-    } catch (err) { refused = err; continue; }
-    if (reading) return reading;
+    for (const request of heartbeats) {
+      let reading = null;
+      try {
+        reading = await listen(c, (f) => { if (f && isEmptyGameSir(f)) empty = true; return f ? parse(f) : null; },
+          { ms: 2000, request, repoke: 700 });
+      } catch (err) { refused = err; break; }
+      if (reading) return reading;
+    }
   }
   if (empty) return { offline: true };
   if (refused && channels.length === 1) throw refused;
@@ -189,7 +191,12 @@ const isCyclone2 = (d) => GAMESIR_C2.has(d.productId) && (d.productId !== 0x0575
 // FULL, which is why the old "Xbox controller" card showed 100. Not confirmed on hardware.
 const GAMESIR_G7 = new Set([0x10b7, 0x10b9, 0x10cd, 0x10ce, 0x10c5, 0x10c6, 0x10fd, 0x10fe, 0x10c7, 0x10c8,
   0x10c9, 0x10ca, 0x10cb, 0x10cc, 0x1032, 0x1033, 0x1034, 0x1035, 0x1036, 0x1037, 0x0913, 0x0914, 0x0929,
-  0x092a, 0x0927, 0x0928, 0x10fb, 0x10fc, 0x10b8]);
+  0x092a, 0x0927, 0x0928, 0x10fb, 0x10fc, 0x10b8, 0x6701]);
+// 6701 is the (non-8K) G7 Pro's 2.4G dongle in PC mode (issue #560): the same FFF0:0040, report 0F out and
+// 0x12 back (s0ng1v/Octans prototable.h). GameSir Connect asks the non-8K G7 Pro editions with 0F 0B
+// (HaloBattery, from Connect 1.11.9's proxyG7ProCE; ferloom gamesir.rs), so that goes first, then the 8K's
+// 0F F2. Windows' own reading for it is a fixed 10 %. Not confirmed on hardware.
+const GAMESIR_HEARTBEATS = new Map([[0x6701, [[0x0f, 0x0b, 0x00], [0x0f, 0xf2, 0x00]]]]);
 function parseGameSirG7(f) {
   if (f.length < 37 || f[0] !== 0x12 || f[36] < 1 || f[36] > 100) return null;
   return { capacity: f[36], charging: (f[35] & 1) === 1 };
@@ -252,7 +259,7 @@ function plan(d) {
   }
   if (d.vendorId === GAMESIR && GAMESIR_G7.has(d.productId)) {
     const channel = has(d, 0xfff0);
-    return channel && { channel, read: () => readGameSir(d, parseGameSirG7) };
+    return channel && { channel, read: () => readGameSir(d, parseGameSirG7, GAMESIR_HEARTBEATS.get(d.productId)) };
   }
   if (SINPUT.has(key(d))) return pad && { channel: pad, read: (c) => listen(c, parseSInput, { ms: 1500 }) };
   return null;
@@ -271,4 +278,4 @@ async function readBattery(d) {
   return reading;
 }
 
-module.exports = { id: 'controllers', matches, readBattery, parseFlydigi, parseFlydigiDock, parse8BitDo, parseUltimate2, parseDeviceType, parseSteam2015, parseSteam2026, parseShield, parseLuna, parseSInput, parseGameSirC2, parseGameSirG7, flydigiRequest, sleep };
+module.exports = { id: 'controllers', matches, readBattery, parseFlydigi, parseFlydigiDock, parse8BitDo, parseUltimate2, parseDeviceType, parseSteam2015, parseSteam2026, parseShield, parseLuna, parseSInput, parseGameSirC2, parseGameSirG7, flydigiRequest, shieldRequest, sleep };

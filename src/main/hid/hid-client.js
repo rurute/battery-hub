@@ -7,7 +7,7 @@ const path = require('path');
 
 const WORKER = path.join(__dirname, 'hid-worker.js');
 const WORKER_EXITED = 'hid worker exited';
-const SLOW_DRIVERS = new Set(['compx', 'beken', 'rapoo', 'barracuda-x', 'atk-serial', 'kraken-serial']);
+const SLOW_DRIVERS = new Set(['compx', 'beken', 'rapoo', 'barracuda-x', 'atk-serial', 'kraken-serial', 'inzone-serial']);
 
 let child = null;
 let seq = 0;
@@ -41,6 +41,7 @@ function spawn() {
     }
     pending.delete(msg.id);
     clearTimeout(p.timer);
+    if (p.key) answered(p.key);
     if (msg.ok) p.resolve(msg.result);
     else p.reject(new Error(msg.error));
   });
@@ -62,16 +63,45 @@ function recycle() {
   if (proc) { try { proc.kill(); } catch (_) {} }
 }
 
-function call(cmd, args, timeoutMs, onProgress = null) {
+// A call that never comes back inside Windows keeps its device's place in the worker's queue
+// (session.js serialize), so every later read of that device times out too, until the worker is
+// replaced. After STUCK_AFTER timeouts in a row on one device (or on the device list) the worker is
+// replaced; a device that gets stuck again needs twice as many each time, so one broken device doesn't
+// keep restarting the reader the others use. Any answer, an error too, starts the count over.
+const STUCK_AFTER = 2;
+const STUCK_AFTER_MAX = 64;
+const stuck = new Map(); // device id or 'list' -> { timeouts, limit }
+
+function answered(key) { stuck.delete(key); }
+function timedOut(key) {
+  const s = stuck.get(key) || { timeouts: 0, limit: STUCK_AFTER };
+  s.timeouts += 1;
+  stuck.set(key, s);
+  if (s.timeouts < s.limit) return;
+  // A calibration scan replaces the worker itself when it ends.
+  if ([...pending.values()].some((p) => p.cmd === 'capture')) return;
+  s.timeouts = 0;
+  s.limit = Math.min(STUCK_AFTER_MAX, s.limit * 2);
+  console.error(`device reader replaced: ${key} did not come back`);
+  const proc = child;
+  recycle();
+  // Not left to the exit event: a process held by a stuck device can take long to end.
+  if (proc) rejectAll(WORKER_EXITED, proc);
+}
+
+function call(cmd, args, timeoutMs, onProgress = null, key = null) {
   return new Promise((resolve, reject) => {
     if (!child) {
       try { spawn(); } catch (e) { return reject(e); }
     }
     const id = ++seq;
     const timer = setTimeout(() => {
-      if (pending.has(id)) { pending.delete(id); reject(new Error(`${cmd} timed out`)); }
+      if (!pending.has(id)) return;
+      pending.delete(id);
+      reject(new Error(`${cmd} timed out`));
+      if (key) timedOut(key);
     }, timeoutMs);
-    pending.set(id, { resolve, reject, timer, onProgress, proc: child });
+    pending.set(id, { cmd, key, resolve, reject, timer, onProgress, proc: child });
     try {
       child.postMessage({ id, cmd, args });
     } catch (e) {
@@ -87,7 +117,7 @@ module.exports = {
   // fresh: ask Lightspeed receivers for their pairings again instead of using what they said last.
   // A worker that ends mid-list (a scan's recycle, a crash) says nothing about the devices: ask again.
   enumerate: (options) => {
-    const list = () => call('enumerate', [options || {}], 20000);
+    const list = () => call('enumerate', [options || {}], 20000, null, 'list');
     return list().catch((e) => {
       if (e.message === WORKER_EXITED) return list();
       throw e;
@@ -100,7 +130,7 @@ module.exports = {
   // for a device's own reports (the VT3 MAX's come up to 10 s apart), sample a voltage several times,
   // or fall back to a PowerShell script.
   readBattery: (driverId, device, profile) => {
-    const read = () => call('readBattery', [driverId, device, profile || null], SLOW_DRIVERS.has(driverId) ? 20000 : 12000);
+    const read = () => call('readBattery', [driverId, device, profile || null], SLOW_DRIVERS.has(driverId) ? 20000 : 12000, null, device.id);
     return read().catch((e) => {
       if (e.message === WORKER_EXITED) return read();
       throw e;

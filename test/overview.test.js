@@ -20,7 +20,10 @@ test('urgent order: lowest draining first, then charging, then nothing to report
 
 test('tray mood follows the battery that most needs attention', () => {
   assert.equal(moodFor([{ capacity: 80 }, { capacity: 50 }]), 'full');
-  assert.equal(moodFor([{ capacity: 80 }, { capacity: 22 }]), 'low');
+  assert.equal(moodFor([{ capacity: 80 }, { capacity: 46 }]), 'full');
+  assert.equal(moodFor([{ capacity: 80 }, { capacity: 45 }]), 'low');
+  assert.equal(moodFor([{ capacity: 80 }, { capacity: 21 }]), 'low');
+  assert.equal(moodFor([{ capacity: 80 }, { capacity: 20 }]), 'sleep');
   assert.equal(moodFor([{ capacity: 8 }, { capacity: 50, charging: true }]), 'sleep');
   assert.equal(moodFor([{ capacity: 80 }, { capacity: 50, charging: true }]), 'charge');
   assert.equal(moodFor([{ capacity: 5, offline: true }]), 'full');

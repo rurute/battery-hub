@@ -17,7 +17,6 @@ const FREE_AFTER_MS = 60 * 1000;
 
 let win = null;
 let hiddenAt = 0;
-let polishWindow = () => {};
 let hideTimer = null;
 let items = [];
 let freeTimer = null;
@@ -44,7 +43,9 @@ function create() {
     },
   });
   win.loadFile(path.join(__dirname, '..', 'renderer', 'flyout.html'));
-  win.once('ready-to-show', () => polishWindow(win));
+  // A panel whose page crashed would open blank: free it, and the next click builds a new one.
+  const own = win;
+  win.webContents.on('render-process-gone', () => setImmediate(() => { if (win === own) destroy(); }));
   win.on('will-resize', (e) => e.preventDefault());
   win.on('blur', () => {
     // Only a panel on screen closes on blur: a new one can gain and lose focus while its page loads,
@@ -56,11 +57,31 @@ function create() {
   win.on('closed', () => { win = null; });
 }
 
+// The panel sits next to the taskbar, wherever it is (issue #567: with the taskbar at the top it opened
+// at the bottom of the screen). The taskbar's edge is where the work area stops short of the display.
+function taskbarEdge(bounds, workArea) {
+  if (workArea.y > bounds.y) return 'top';
+  if (workArea.x > bounds.x) return 'left';
+  if (workArea.x + workArea.width < bounds.x + bounds.width) return 'right';
+  return 'bottom';
+}
+
+function placement(trayBounds, height, display) {
+  const { workArea } = display;
+  const bounds = display.bounds || workArea;
+  const clamp = (v, lo, hi) => Math.round(Math.max(lo, Math.min(v, hi)));
+  const edge = taskbarEdge(bounds, workArea);
+  const alongX = clamp(trayBounds.x + trayBounds.width / 2 - WIDTH / 2, workArea.x + EDGE, workArea.x + workArea.width - WIDTH - EDGE);
+  const alongY = clamp(trayBounds.y + trayBounds.height / 2 - height / 2, workArea.y + EDGE, workArea.y + workArea.height - height - EDGE);
+  if (edge === 'top') return { x: alongX, y: workArea.y + EDGE, width: WIDTH, height };
+  if (edge === 'left') return { x: workArea.x + EDGE, y: alongY, width: WIDTH, height };
+  if (edge === 'right') return { x: workArea.x + workArea.width - WIDTH - EDGE, y: alongY, width: WIDTH, height };
+  return { x: alongX, y: workArea.y + workArea.height - height - EDGE, width: WIDTH, height };
+}
+
 function place(trayBounds) {
   const height = CHROME + ROW * Math.max(1, items.length);
-  const { workArea } = screen.getDisplayNearestPoint({ x: trayBounds.x, y: trayBounds.y });
-  const x = Math.round(Math.min(trayBounds.x + trayBounds.width / 2 - WIDTH / 2, workArea.x + workArea.width - WIDTH - EDGE));
-  win.setBounds({ x: Math.max(workArea.x + EDGE, x), y: workArea.y + workArea.height - height - EDGE, width: WIDTH, height });
+  win.setBounds(placement(trayBounds, height, screen.getDisplayNearestPoint({ x: trayBounds.x, y: trayBounds.y })));
 }
 
 // devices come in the cards' order (tray.list()), most urgent first or the user's own.
@@ -110,10 +131,6 @@ function hide() {
   hideTimer = setTimeout(() => { if (win && !win.isDestroyed()) win.hide(); }, EXIT_MS);
 }
 
-function prepare(polish) {
-  polishWindow = polish;
-}
-
 function destroy() {
   clearTimeout(freeTimer);
   if (win && !win.isDestroyed()) win.destroy();
@@ -122,4 +139,4 @@ function destroy() {
 
 const current = () => items;
 
-module.exports = { prepare, toggle, update, hide, destroy, current };
+module.exports = { toggle, update, hide, destroy, current, placement };

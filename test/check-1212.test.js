@@ -332,7 +332,7 @@ test('MCHOSE G7 Max on 41e4:1001: MCHOSE\'s ms_pix_v2 basic info, bits 0-6 level
   assert.deepStrictEqual(b.parseReply([0x03, 0, 0, 0, 0x02, 0, 40]), { capacity: 40, charging: false });
   assert.deepStrictEqual(b.parseReply([0x03, 0, 0, 0, 0x02, 0, 0x80 | 40]), { capacity: 40, charging: true });
   assert.strictEqual(b.parseReply([0x03, 0, 0, 0, 0x02, 0, 0x80]), null);
-  assert.ok(require('../src/main/hid/unconfirmed').IDS.has('41e4:1001'));
+  assert.ok(!require('../src/main/hid/unconfirmed').IDS.has('41e4:1001')); // its owner sees the level, 2026-12-21
 });
 
 test('GANSS GS3104T-PRO on 05ac:024f is told apart by its name: 20 01, then GANSS\'s AA 10 (#497)', () => {
