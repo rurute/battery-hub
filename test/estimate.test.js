@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { estimateHoursLeft } = require('../src/renderer/estimate');
+const { estimateHoursLeft, formatDuration } = require('../src/renderer/estimate');
 
 const HOUR = 3600000;
 const NOW = 1_700_000_000_000; // fixed, so intervals are exact (Date.now() per row would drift)
@@ -75,4 +75,16 @@ test('an offline device says why: a headset is off, anything else may be asleep'
   assert.equal(offLabel({ online: false, lastError: 'not connected' }), null);
   assert.equal(offLabel({ online: true, lastError: 'device is off' }), null);
   assert.equal(offLabel({ online: false, lastError: 'Bluetooth reading is off in Settings' }), null);
+});
+
+test('a headset is timed by the hours it is on, a mouse by the clock', () => {
+  const HOUR = 3600000;
+  // 5 hours on, losing 50 points, with a night off in the middle.
+  const history = [{ t: 0, c: 90, ch: 0 }, { t: 2 * HOUR, c: 70, ch: 0 }, { t: 22 * HOUR, c: 70, ch: 0, off: 1 }, { t: 25 * HOUR, c: 40, ch: 0 }];
+  assert.equal(estimateHoursLeft(history, 40, { inUse: true }), 4);
+  assert.equal(estimateHoursLeft(history, 40), 20);
+});
+
+test('a duration is rounded before it is split', () => {
+  assert.deepEqual([47.8, 23.7, 28.2, 59.8 / 60, 0.01, 6.6].map(formatDuration), ['2d', '1d', '1d 4h', '1h', '5m', '7h']);
 });

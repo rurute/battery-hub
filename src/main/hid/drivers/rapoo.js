@@ -22,8 +22,10 @@ const VENDOR = 0x24ae;
 // byte 6 is the level, 0 that it isn't. MyFinder captured BB B0 01 40 06 01 58 (88 %) from an MT760
 // receiver (1870); the MT760PRO NearLink receiver 186a (issue #413) sent BB B0 02 00 00 01 31 01 at 49 %
 // (owner: 50 %). The first VT9 PRO 4K's receiver 1205 (issue #466) sends it every few seconds:
-// BB B0 51 00 19 01 63 at the owner's 99 %. Nothing is written to these. Charging isn't known for this
-// frame. Not confirmed on hardware.
+// BB B0 51 00 19 01 63 at the owner's 99 %, and nothing at all while the mouse lies still (its first scan was
+// empty; OpenMouse measured the same on a 1205). So right after a start, with nothing queued yet, it is heard
+// longer and the card waits: after the update to 2.1.2 its owner's card said "not answering". Nothing is
+// written to these. Charging isn't known for this frame. Not confirmed on hardware.
 // Rapoo's V700DIY keyboards push a third frame on the same channel, report 0xBD, about every 5 s:
 //   BD 01 00 6E 64 64 00 <state: 01 battery, 02 charging> <percent> <15 changing bytes>
 // The V700DIY-98's receiver 1905 (issue #439): its owner's Set up profile reads byte 8 of this 24-byte
@@ -40,9 +42,9 @@ const UNLOCK = [0x06, 0xa5, 0xa3].concat(new Array(30).fill(0));
 const TIMEOUT_MS = 4000;
 // The VT3 MAX (1417, issue #285) sends report 7 only every 6-10 s while idle, as
 // Wireless-Device-Battery-Monitor measured on one (rapoo.rs, issue #424 there), so it is heard longer.
-const SLOW_PUSHERS = new Set([0x1417, 0x1414, 0x186a, 0x1905, 0x1906, 0x187b]); // 186a: one frame in three ~10 s scan windows; 1905/1906: ~5 s
+const SLOW_PUSHERS = new Set([0x1417, 0x1414, 0x186a, 0x1205, 0x1905, 0x1906, 0x187b]); // 186a: one frame in three ~10 s scan windows; 1905/1906: ~5 s
 const SLOW_TIMEOUT_MS = 10500;
-const RARE_PUSHERS = new Set([0x186a, 0x187b]);
+const RARE_PUSHERS = new Set([0x186a, 0x187b, 0x1205]);
 const REPOKE_MS = 1000;
 
 const STATUS_ON_CONTROL = new Set([0x187b]);
@@ -133,13 +135,15 @@ async function readBattery(d) {
   const status = statusChannel(d);
   if (!status) throw new Error('no status channel');
   const dev = await session.acquire(status.path);
-  // The mouse also reports on its own, so the newest report waiting is a reading too.
+  // The mouse also reports on its own, so the newest report waiting is a reading too. A mouse that can be
+  // asked is asked first: only the answer carries the charging state, and a pushed BB frame waiting in the
+  // queue could be old (issue #413: a wrong level while it charged from the PC, where A HUB said charging).
   const queued = (await session.readQueued(status.path, dev)).map(parseStatus).filter(Boolean);
-  if (queued.length) return queued[queued.length - 1];
   const request = ASK.get(d.productId);
   if (request && process.platform === 'win32') {
-    try { const answer = await ask(d, request); if (answer) return answer; } catch { /* not taken: listen for the BB frame */ }
+    try { const answer = await ask(d, request); if (answer) return answer; } catch { /* not taken: use the frames */ }
   }
+  if (queued.length) return queued[queued.length - 1];
   const command = LISTEN_ONLY.has(d.productId) ? null : commandChannel(d);
   const out = command ? await session.acquire(command.path) : null;
   // Asking costs a PowerShell call per answer; the whole read stays well inside the worker's 20 s limit.

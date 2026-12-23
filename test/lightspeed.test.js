@@ -49,10 +49,11 @@ test('a child carries the device type from the pairing info', () => {
   assert.ok(!('deviceType' in lightspeed.childOf(parent, { slot: 3, wpid: 0x4001, kind: 4, name: null })));
 });
 
-test('only the c547 receiver with both HID++ collections is a target', () => {
+test('only the c547 and Bolt c548 receivers with both HID++ collections are targets', () => {
   const ch = [{ usagePage: 0xff00, usage: 1 }, { usagePage: 0xff00, usage: 2 }];
   assert.equal(lightspeed.isTarget({ vendorId: 0x046d, productId: 0xc547, channels: ch }), true);
-  assert.equal(lightspeed.isTarget({ vendorId: 0x046d, productId: 0xc548, channels: ch }), false);
+  assert.equal(lightspeed.isTarget({ vendorId: 0x046d, productId: 0xc548, channels: ch }), true);
+  assert.equal(lightspeed.isTarget({ vendorId: 0x046d, productId: 0xc52b, channels: ch }), false);
   assert.equal(lightspeed.isTarget({ vendorId: 0x046d, productId: 0xc547, channels: [ch[1]] }), false);
 });
 
@@ -137,11 +138,11 @@ test('a receiver lists one child per paired device, after the receiver itself', 
 test('non-target devices are never asked', async () => {
   lightspeed._reset();
   const calls = [];
-  const bolt = { ...RECEIVER, id: '1133:50504:B', productId: 0xc548 };
+  const unifying = { ...RECEIVER, id: '1133:50475:B', productId: 0xc52b };
   const other = { ...RECEIVER, id: '4660:1:C', vendorId: 0x1234, productId: 0xc547 };
-  const out = await lightspeed.expandReceivers([bolt, other], { ask: receiverAnswering([KEYBOARD], calls) });
+  const out = await lightspeed.expandReceivers([unifying, other], { ask: receiverAnswering([KEYBOARD], calls) });
   assert.deepEqual(calls, []);
-  assert.deepEqual(out, [bolt, other]);
+  assert.deepEqual(out, [unifying, other]);
 });
 
 test('a receiver with nothing paired is returned as it is', async () => {

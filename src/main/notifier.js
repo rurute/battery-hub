@@ -13,6 +13,10 @@ const LOW_RECOVER = 5; // points above the alert level a battery must reach befo
 const wasLow = new Map();      // id -> boolean
 const wasCharging = new Map(); // id -> boolean
 const chargingAlertAt = new Map(); // id -> timestamp
+const toldFull = new Map(); // id -> true once it was full on its charge, until it drops below FULL_AGAIN
+const FULL_AGAIN = 95;
+// Alerts are only for levels read since the app started: the level saved by the last run can be days old.
+const STARTED_AT = Date.now();
 
 // Every notification the app can send. The local test panel is built from this list.
 const ALERTS = {
@@ -21,7 +25,7 @@ const ALERTS = {
   charged: (name, cap) => ({ title: 'Fully charged', body: `${name} is charged (${cap}%).`, icon: ICON }),
   stale: (name, days) => ({
     title: 'Old reading',
-    body: `${name}: last reading ${days} ${days === 1 ? 'day' : 'days'} ago. Connect it in a way Battery Hub can read, like Bluetooth, to update it.`,
+    body: `${name}: last reading ${days} ${days === 1 ? 'day' : 'days'} ago. The next one comes when Battery Hub can read it again.`,
     icon: ICON,
   }),
 };
@@ -74,6 +78,7 @@ function displayName(device) {
 function check(device) {
   const reading = device.lastReading;
   if (!reading || device.online === false || typeof reading.capacity !== 'number') return;
+  if (device.lastReadingAt && device.lastReadingAt < STARTED_AT) return;
   const s = store.getSettings();
   const cap = reading.capacity;
   const charging = !!reading.charging;
@@ -99,8 +104,14 @@ function check(device) {
     chargingAlertAt.set(device.id, now);
     post(ALERTS.charging(name, cap));
   }
-  if (s.notifyCharged && was && !charging && cap >= 95) {
-    post(ALERTS.charged(name, cap));
+  // Full: 100 % while still charging, or the charging ending near full (a device that says "not charging"
+  // once it is full, or one unplugged there). Once per charge, and not for a device that was already full
+  // when the app started.
+  if (cap < FULL_AGAIN) toldFull.delete(device.id);
+  const full = charging ? cap >= 100 : !!was && cap >= FULL_AGAIN;
+  if (full && !toldFull.has(device.id)) {
+    toldFull.set(device.id, true);
+    if (s.notifyCharged && was) post(ALERTS.charged(name, cap));
   }
   wasCharging.set(device.id, charging);
 }
@@ -109,6 +120,7 @@ function reset(id) {
   wasLow.delete(id);
   wasCharging.delete(id);
   chargingAlertAt.delete(id);
+  toldFull.delete(id);
 }
 
 module.exports = { check, checkStale, staleDaysOf, reset, post, ALERTS };

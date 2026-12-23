@@ -15,8 +15,22 @@ test('seeds an empty history', () => {
 });
 
 test('records a point when the level changes', () => {
-  const prev = [{ t: NOW - 1000, c: 80, ch: 0 }];
-  assert.equal(pushHistory(prev, 79, false, NOW).length, 2);
+  assert.equal(pushHistory([{ t: NOW - 1000, c: 80, ch: 0 }], 78, false, NOW).length, 2);
+  assert.equal(pushHistory([{ t: NOW - HISTORY_MIN_GAP_MS, c: 80, ch: 0 }], 79, false, NOW).length, 2);
+});
+
+test('a level flickering by one point on every read still leaves room for a week', () => {
+  let hist = [];
+  const week = 7 * 24 * 3600000;
+  for (let t = 0; t <= week; t += 10000) hist = pushHistory(hist, 50 + ((t / 10000) % 2), false, NOW + t);
+  assert.ok(hist[0].t <= NOW + 30 * 60000, 'the first day is still there');
+  assert.ok(hist.length <= HISTORY_MAX_POINTS);
+});
+
+test('a point after the device was off says so', () => {
+  const prev = [{ t: NOW - 5 * 3600000, c: 80, ch: 0 }];
+  assert.deepEqual(pushHistory(prev, 79, false, NOW, true)[1], { t: NOW, c: 79, ch: 0, off: 1 });
+  assert.deepEqual(pushHistory([], 79, false, NOW, true)[0], { t: NOW, c: 79, ch: 0 });
 });
 
 test('de-duplicates an unchanged level within the heartbeat window', () => {
@@ -40,7 +54,7 @@ test('prunes points older than the retention window', () => {
     { t: NOW - HISTORY_MAX_AGE_MS - 1000, c: 99, ch: 0 }, // expired
     { t: NOW - 1000, c: 80, ch: 0 },
   ];
-  const out = pushHistory(prev, 79, false, NOW);
+  const out = pushHistory(prev, 70, false, NOW);
   assert.ok(out.every((p) => p.t >= NOW - HISTORY_MAX_AGE_MS));
   assert.equal(out.length, 2);
 });
@@ -51,9 +65,9 @@ test('caps the number of stored points, keeping the newest', () => {
     c: 100,
     ch: 0,
   }));
-  const out = pushHistory(prev, 99, false, NOW);
+  const out = pushHistory(prev, 90, false, NOW);
   assert.equal(out.length, HISTORY_MAX_POINTS);
-  assert.equal(out[out.length - 1].c, 99, 'newest sample survives');
+  assert.equal(out[out.length - 1].c, 90, 'newest sample survives');
 });
 
 test('stores the charging flag as 0/1', () => {

@@ -2,17 +2,22 @@
 //
 // Kept dependency-free (no Electron / node-hid) so it can be unit-tested directly.
 
-const HISTORY_MAX_POINTS = 300;
+const HISTORY_MAX_POINTS = 600;
 const HISTORY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const HISTORY_MIN_GAP_MS = 20 * 60 * 1000;          // keep a heartbeat point every 20 min
 
 // Append a capacity sample to a device's rolling history, de-duplicating flat stretches
-// (only record when the level changed or ~20 min elapsed) and pruning old/oversized data.
-function pushHistory(existing, capacity, charging, now) {
+// (only record when the level changed or ~20 min elapsed) and pruning old/oversized data. A level that
+// flips between 50 and 51 on every read would fill the week's points within hours, so a one point
+// change waits for the heartbeat; two points or a change of charging doesn't. away: the device was off or gone since the last point, so the time
+// between them is not time it was used (estimate.js).
+function pushHistory(existing, capacity, charging, now, away = false) {
   const hist = Array.isArray(existing) ? existing.slice() : [];
   const last = hist[hist.length - 1];
-  if (!last || last.c !== capacity || (now - last.t) >= HISTORY_MIN_GAP_MS) {
-    hist.push({ t: now, c: capacity, ch: charging ? 1 : 0 });
+  const ch = charging ? 1 : 0;
+  const changed = last && (Math.abs(last.c - capacity) > 1 || (last.c !== capacity && last.ch !== ch));
+  if (!last || changed || (now - last.t) >= HISTORY_MIN_GAP_MS) {
+    hist.push({ t: now, c: capacity, ch, ...(away && last ? { off: 1 } : {}) });
   }
   const cutoff = now - HISTORY_MAX_AGE_MS;
   let pruned = hist.filter((p) => p.t >= cutoff);

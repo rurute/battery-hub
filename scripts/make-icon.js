@@ -4,7 +4,7 @@ const { app, BrowserWindow } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const { flat } = require('./brand-marks');
-const { TRAY_KINDS } = require('../src/renderer/icons');
+const { TRAY_KINDS, levelTone } = require('../src/renderer/icons');
 
 const ASSETS = path.join(__dirname, '..', 'assets');
 if (!fs.existsSync(ASSETS)) fs.mkdirSync(ASSETS, { recursive: true });
@@ -202,7 +202,7 @@ app.whenReady().then(async () => {
   // crashing Windows' shell COM layer (combase.dll). At runtime tray.js just loads a file.
   const TRAY_DIR = path.join(ASSETS, 'tray');
   if (!fs.existsSync(TRAY_DIR)) fs.mkdirSync(TRAY_DIR, { recursive: true });
-  const trayColor = (p) => (p <= 20 ? '#ff3b30' : p <= 45 ? '#ff9f0a' : '#34c759');
+  const trayColor = (p) => ({ low: '#ff3b30', mid: '#ff9f0a', high: '#34c759' })[levelTone(p)];
   const variants = [];
   for (let p = 0; p <= 100; p += 5) variants.push({ file: `tray-${p}.png`, fill: p, color: trayColor(p), charging: false, offline: false });
   variants.push({ file: 'tray-charging.png', fill: 100, color: '#34c759', charging: true, offline: false });

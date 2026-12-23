@@ -24,7 +24,7 @@ function iconFor(product, driverId) {
   if (driverId === 'mchose' || driverId === 'audeze' || driverId === 'inzone' || driverId === 'inzone-serial' || p.includes('headset') || p.includes('headphone') || p.includes('earbud') || p.includes('buds')
     || /\b(barracuda|blackshark|kraken|nari)\b/.test(p)) return 'headset'; // Razer headsets don't say "headset"
   if (driverId === 'playstation' || p.includes('xbox')) return 'controller';
-  if (driverId === 'kysona' || driverId === 'hs6209' || p.includes('mouse') || /\bmx (master|anywhere)\b/.test(p)) return 'mouse';
+  if (driverId === 'kysona' || driverId === 'hs6209' || driverId === 'cosmic-byte' || driverId === 'beken' || p.includes('mouse') || /\bmx (master|anywhere)\b/.test(p)) return 'mouse';
   if (p.includes('keyboard')) return 'keyboard';
   if (/\b(g|gpro) ?\d{3}\b/.test(p)) return 'mouse'; // G502, G903...; a G keyboard says "Keyboard" (G913 TKL)
   if (p.includes('controller') || p.includes('gamepad') || p.includes('dualsense')) return 'controller';
@@ -50,5 +50,11 @@ function iconSvg(name, size = 20) {
 // Every icon a device can be given in the app has one, so the tray follows the app's choice.
 const TRAY_KINDS = ['mouse', 'keyboard', 'headset', 'controller', 'mic', 'speaker', 'camera', 'pen', 'plug'];
 
+// The level colours, one set of limits for the cards, the details, the tray panel and the tray icons:
+// low (red) up to 20 %, mid (orange) up to 45 %.
+const LEVEL_LOW = 20;
+const LEVEL_MID = 45;
+const levelTone = (pct) => (pct <= LEVEL_LOW ? 'low' : pct <= LEVEL_MID ? 'mid' : 'high');
+
 // The main process uses this file too, to pick a device's tray picture.
-if (typeof module !== 'undefined' && module.exports) module.exports = { ICON_PATHS, TRAY_KINDS, iconFor, deviceIconName };
+if (typeof module !== 'undefined' && module.exports) module.exports = { ICON_PATHS, TRAY_KINDS, iconFor, deviceIconName, levelTone };

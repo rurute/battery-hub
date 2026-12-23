@@ -33,6 +33,7 @@ const bytech8k = require('./bytech-8k');
 const msiGm41 = require('./msi-gm41');
 const bloody = require('./bloody');
 const darmoshark = require('./darmoshark');
+const cosmicByte = require('./cosmic-byte');
 const zowie = require('./zowie');
 const turtleBeach = require('./turtle-beach');
 const corsairNxp = require('./corsair-nxp');
@@ -48,7 +49,7 @@ const generic = require('./generic');
 // product ids. The ATK N9 headsets are read over their dongle's serial port, so they come before the
 // drivers that would try their HID collections. ATK's 8K keyboard receivers (bytech8k) share 373b with
 // the Kysona mice, so bytech8k comes before kysona.
-const knownDrivers = [atkSerial, krakenSerial, compx, bytech8k, kysona, mchose, mchoseMouse, sinowealth, beken, bitmouse, yjx, cherry, akko, rapoo, gloriousV2, rawm, gearhub, bytech, msiGm41, bloody, darmoshark, zowie, turtleBeach, corsairNxp, atkHoltek, rogOmni, hs6209, tabled, audeze, barracudaX, logitechF2, pulse3d, razer, inzone, inzoneSerial, playstation, nintendo, controllers, elecom, hidpp];
+const knownDrivers = [atkSerial, krakenSerial, compx, bytech8k, kysona, mchose, mchoseMouse, sinowealth, beken, bitmouse, yjx, cherry, akko, rapoo, gloriousV2, rawm, gearhub, bytech, msiGm41, bloody, darmoshark, cosmicByte, zowie, turtleBeach, corsairNxp, atkHoltek, rogOmni, hs6209, tabled, audeze, barracudaX, logitechF2, pulse3d, razer, inzone, inzoneSerial, playstation, nintendo, controllers, elecom, hidpp];
 const byId = new Map(knownDrivers.map((d) => [d.id, d]));
 
 function detectDriver(logicalDevice) {

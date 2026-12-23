@@ -41,7 +41,8 @@ test('HECATE G5 Max: receiver, dock base and cable replies (#310)', () => {
 });
 
 test('AJAZZ AK820 Pro dongle 0c45:fdfd: 20 01 with its checksum, as the same maker\u2019s drivers send it (#307, #314)', () => {
-  const e = entry(0x0c45, 0xfdfd);
+  const e0 = entry(0x0c45, 0xfdfd);
+  const e = { ...e0, steps: e0.fallbackSteps }; // the stock request is the fallback since #307's Jackrabbit read
   assert.equal(e.name, 'AJAZZ AK820 Pro (2.4G dongle)');
   assert.equal(e.steps[0].request.length, 33);
   assert.deepEqual(e.steps[0].request.slice(0, 3), [0x00, 0x20, 0x01]);

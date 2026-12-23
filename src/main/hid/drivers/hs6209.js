@@ -19,7 +19,7 @@ const path = require('path');
 const session = require('../session');
 
 const PRODUCTS = new Map([
-  [0x1ea7, new Set([0x0064, 0x0066, 0x0169])],
+  [0x1ea7, new Set([0x0064, 0x0066, 0x0067, 0x0169])], // 0067 (#588): the same five collections as 32C2:0066, no reading seen from one yet
   [0x32c2, new Set([0x0012, 0x0018, 0x0064, 0x0066])],
   [0x145f, new Set([0x0326])],
   [0x2b89, new Set([0x0043])],

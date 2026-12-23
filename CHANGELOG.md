@@ -6,6 +6,59 @@ All notable changes to this project are documented here. Versions follow
 
 ## [Unreleased]
 
+## [2.1.3] - 2026-12-22
+
+### Added
+- AJAZZ AK820 Pro running the Jackrabbit QMK firmware, on its 2.4G dongle (0c45:fdfd, issue #307): level, charging and voltage, asked with the firmware's own RAW81 message, which its owner tested on the real keyboard. A keyboard on AJAZZ's stock firmware is asked the old way, as before.
+- ASUS ROG Raikiri II Xbox Wireless controller on its dongle (0b05:1c92, issue #565): level and charging, asked with ROG's battery query on the dongle's control channel, as tested with Armoury Crate side by side in another project. Not confirmed on hardware yet.
+- GameSir G7 Pro on its 2.4G dongle in PC mode (3537:6701, issue #560): Windows' own reading for it is a fixed 10 %. Battery Hub now asks the pad the way GameSir's app asks the G7 Pro. Not confirmed on hardware yet.
+- Finalmouse UltralightX on its dongle (361d:0100, issue #571): level, asked the way Finalmouse's own XPANEL web app asks it. Not confirmed on hardware yet.
+- Fractal Design Scape headset on its dongle (36bc:0001, issue #566): level, asked the way Fractal's own Adjust Pro web app asks it. Not confirmed on hardware yet.
+- MCHOSE S9 PRO headset on its C-Media dongle (291d:385d, issue #583): level and charging, asked the same way as the V9 PRO (MCHOSE's own M HUB reads both with one message). Not confirmed on hardware yet.
+- Cosmic Byte Aether mouse on its 2.4G dongle (248a:5b4a, issue #579): level, as Cosmic Byte's own Orbit web app reads it (the level the mouse sends by itself); on its cable (5b49) it shows as charging. Not confirmed on hardware yet.
+- G-Wolves HTX Mini on its 8K Receiver-N (33e4:2717, issue #578) and its cable (2708): level and charging, asked the way G-Wolves' own web driver asks this model (the same way as the VUK). Not confirmed on hardware yet.
+- CHERRY XTRFY K63W Pro on its USB cable (046a:0142): level and charging, tested on the real keyboard. By Tsuki-07 (#564).
+- Attack Shark G3 Pro on its 2.4G receiver (1d57:fa60) and its cable (1d57:212c): level and charging, tested on the real mouse. By serge-create (#582).
+- MCHOSE G87 V2 keyboard on its 1K 2.4G receiver (3837:201b, issue #591): level and charging, asked the way MCHOSE's own M HUB asks it. Not confirmed on hardware yet.
+- 2.4G mice on the receiver 1ea7:0067 (issue #588): level, asked the same way as the other HS6209 receivers, whose layout it shares. Not confirmed on hardware yet.
+- CHERRY XTRFY mice on their 1K receiver (046a:0330, issue #594), and the M64 Wireless on its cable (046a:0332): level and charging, asked the same way as the other mice on Compx receivers. Not confirmed on hardware yet.
+- Fantech KANATA WIRELESS WG9RD on its 2.4G receiver (b6a4:40a1, issue #593) and its cable (40a0), and the other mice YXT's own web driver supports: level and charging, asked the way that driver asks them. Not confirmed on hardware yet.
+
+### Fixed
+- MCHOSE V9 PRO on its C-Media dongle (291d:385d, issue #43): newer headset firmware (0024) answers the battery request with a state byte of 0 on battery, which Battery Hub threw away, so the card said "not answering". An owner's test on real hardware got 55 65 28 00 at 40 %, as MCHOSE M HUB showed; that answer now counts as the level, on battery.
+- Two Logitech devices on one Bolt receiver (046d:c548, issue #569), such as an MX Keys S and an MX Master 3S, showed as one "USB Receiver" card. Each paired device now gets its own card, as on Lightspeed receivers; Bolt keeps its pairing list at other receiver registers (as Solaar reads them). Not confirmed on hardware yet.
+- Rapoo MT760PRO on its NearLink receiver (issue #413): while it charged from the PC, the card could show an old level from a frame the mouse had pushed earlier. Battery Hub now asks the mouse first, as Rapoo's A HUB Office does; its answer carries the charging state. Not confirmed on hardware yet.
+- With the Windows taskbar at the top (or on a side) of the screen, the tray panel opened at the bottom of the screen (issue #567). It now opens next to the taskbar.
+- A damaged settings file no longer stops Battery Hub from starting. The damaged file is kept beside it, and the app goes back to the last good copy it saved (it now keeps one), or starts with fresh settings, and tells you which.
+- A device that got stuck while being read (some do when they lose power mid-answer) stayed unreadable until Battery Hub was restarted. The device reader now restarts itself after the second read in a row that never came back.
+- Low battery and charging alerts could come from a level saved days ago, right after Battery Hub started. They now wait for a level read since the start.
+- "Fully charged" only came after unplugging. It now comes when the device reaches 100 % on its cable, once per charge.
+- A device could stay marked as charging, with no charger, after its level rose a little and settled one point lower. Any drop now ends the guess.
+- Two different devices whose makers gave them the same dummy serial number (000000000000) were joined into one card.
+- If the Windows battery watcher stopped answering, Bluetooth and Xbox cards kept showing its last level as fresh. The card now shows the age of that level, and the watcher is started again.
+- When Windows failed to list the USB devices, Bluetooth and Xbox cards were not read either. They are now, and the log says why the list failed.
+- Start with Windows, switched off in Task Manager or Windows Settings, came back on at the next start. It now stays off, and the switch in Battery Hub shows it.
+- NVIDIA SHIELD controller: its battery request was sent in pieces, so it never answered. Not confirmed on hardware yet.
+- Sony INZONE H9 / H7 on their serial dongle: a slow first answer was cut off too early.
+- The "Restart and install" button could disappear after an update was downloaded, for example when the window was reopened offline.
+- A window whose page crashed stayed blank. It is now opened again. Windows shutting down is no longer logged as a crash.
+- "Time left" on headsets and controllers came out far too long, because the hours they were switched off counted too. It now counts the time they are on.
+- The battery history kept about 4 days, or only hours when a level flickered by one point. It now keeps the 7 days it shows.
+- Spanish, Chinese and Hebrew: the texts that still showed in English (sending a report, the check in Help, setting up a device, old reading alerts) are translated.
+- Setting up a device: going back during a scan and opening another device could show the first scan on the second. Leaving the page now ends the scan.
+- The language list was unreadable in the light theme, and small grey text was too faint in both themes.
+- Start minimized also hid the window when you opened Battery Hub yourself. It now only applies to the start with Windows (in the Microsoft Store copy, still to every start).
+- Two identical dongles without a serial number, such as two of the same mouse, showed as one device and only one was read. Each now gets its own card. By onkeld2313 (#551).
+- Rapoo VT9 PRO 4K, first version, on its receiver (24ae:1205, issue #466): the mouse sends its level only while it moves, so after a start or an update the card could say it is not answering. Battery Hub now listens longer and says it is waiting for the mouse to send its level. Not confirmed on hardware yet.
+
+### Changed
+- Confirmed by their owners: AirPods Max over Bluetooth, in steps of 10 % (the headphones only broadcast their level in tens); MCHOSE G7 Max on its receiver (41e4:1001). MCHOSE's M HUB rounds its level to tens, Battery Hub shows the exact one.
+- Remove on a card asks for a second click, because it also deletes the name, the settings and the history.
+- A card that can't be read says why in plain words instead of the driver's own error. The error itself is still in the support check.
+- Screen readers get the name and state of every switch, and the level on every card.
+- The old reading alert no longer tells you to connect the device another way.
+- Battery colours are the same everywhere: red up to 20 %, orange up to 45 %, as on the cards. The tray panel turned orange only at 20 % and red at 10 %, and the tray face at 25 % and 10 %.
+
 ## [2.1.2] - 2026-12-19
 
 ### Added

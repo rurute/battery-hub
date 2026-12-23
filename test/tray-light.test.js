@@ -37,3 +37,12 @@ test('a Bluetooth device keeps the type Windows gives it (#378)', () => {
   assert.equal(deviceIconName({ product: d.name, deviceType: d.type }), 'keyboard');
   assert.equal(deviceIconName({ product: d.name }), 'plug', 'the name alone says nothing');
 });
+
+test('the tray picture has the colour of the card at every level', () => {
+  const { levelTone } = require('../src/renderer/icons');
+  for (let pct = 0; pct <= 100; pct++) {
+    const shown = Number(/(\d+)\.png$/.exec(tray.imageFile(pct, false, false, null))[1]);
+    assert.equal(levelTone(shown), levelTone(pct), `${pct} %`);
+    assert.ok(Math.abs(shown - pct) <= 4, `${pct} % shows ${shown}`);
+  }
+});

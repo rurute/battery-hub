@@ -318,6 +318,24 @@ function smxBonobo(f) {
   return { capacity: Math.min(100, Math.max(0, Math.round((100 * (raw - 750)) / 235))) };
 }
 // MelGeek Hive's 256 protocol: 10 60 answers and F0 B0 pushes, after the report id when there is one.
+// Finalmouse XPANEL's cell curve (is(): 3.00-4.38 V -> 0.2-100 %, linear between points).
+const FINALMOUSE_CURVE = curve([4380, 4170, 3880, 3740, 3660, 3620, 3000], [100, 75, 50, 25, 10, 5, 0]);
+// An input report 5 from the Finalmouse ULX dongle: 05 <2+len> <cmd> <len> <payload>.
+function finalmouseBattery(f, productId, reading) {
+  if (f.length < 5 || f[0] !== 0x05 || f[1] !== f[3] + 2) return null;
+  const cmd = f[2] & 0x7f, len = f[3];
+  const charging = reading && typeof reading._charging === 'boolean' ? reading._charging : null;
+  const fromMv = (mv) => (mv < 2500 || mv > 4600 ? null : { capacity: fromVoltage(mv, FINALMOUSE_CURVE), charging, voltageMv: mv });
+  if (cmd === 0x24 && len >= 1) return f[4] === 0 ? OFFLINE : null; // the mouse isn't linked
+  if (cmd === 0x25 && len >= 1) { if (reading) reading._charging = f[4] === 1; return null; }
+  if (cmd === 0x26 && len >= 1) {
+    if (f[4] <= 100) return { capacity: f[4], charging };
+    return len >= 3 ? fromMv(f[5] | (f[6] << 8)) : null;
+  }
+  if (cmd === 0x05 && len >= 2) return fromMv(f[4] | (f[5] << 8));
+  return null;
+}
+
 function melgeekBattery(f) {
   const o = [1, 0].find((i) => (f[i] === 0x10 && f[i + 1] === 0x60) || (f[i] === 0xf0 && f[i + 1] === 0xb0));
   if (o === undefined || f.length < o + 11) return null;
@@ -497,6 +515,51 @@ function hyperxCoreStep() {
   }, { wait: 20, tries: 8 });
 }
 
+// Jackrabbit firmware's RAW81 v2 framing (jdlien/ak820-pro, raw81; as the #307 owner's tested reader
+// builds it): C6 <session> <sequence hi lo> <CRC-16/CCITT-FALSE of the rest, hi lo> <mask> <25 bytes of the
+// command after its 07, each XOR mask>. The dongle treats 5A 5B 5C 61 as window bytes, so none of them may
+// appear in the packet or in the 81 + packet byte sum. The keyboard answers 07 13 02 ..: byte 6 bit 3 set =
+// no battery, 24-25 the level in permille (LE), 26-27 mV, 30 the state (2 charging, 3 full, 4 USB), byte 5
+// the radio module's raw percent.
+const RAW81_WINDOW = new Set([0x5a, 0x5b, 0x5c, 0x61]);
+function crc16Ccitt(bytes) {
+  let crc = 0xffff;
+  for (const b of bytes) {
+    crc ^= b << 8;
+    for (let i = 0; i < 8; i += 1) crc = crc & 0x8000 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+  }
+  return crc;
+}
+function raw81Packet(session, sequence, command) {
+  const body = command.slice(1).concat(new Array(25).fill(0)).slice(0, 25);
+  let mask = 0;
+  while (RAW81_WINDOW.has(mask) || body.some((b) => RAW81_WINDOW.has(b ^ mask))) mask += 1;
+  const header = [0xc6, session, sequence >> 8, sequence & 0xff];
+  const tail = [mask, ...body.map((b) => b ^ mask)];
+  const crc = crc16Ccitt(header.concat(tail));
+  return header.concat([crc >> 8, crc & 0xff], tail);
+}
+function raw81Request() {
+  const clean = (bytes) => !bytes.some((b) => RAW81_WINDOW.has(b));
+  for (let tries = 0; tries < 4096; tries += 1) {
+    const session = 1 + Math.floor(Math.random() * 255);
+    const sequence = Math.floor(Math.random() * 65536);
+    if (session === 0x81 || !clean([session, sequence >> 8, sequence & 0xff])) continue;
+    const packet = raw81Packet(session, sequence, [0x07, 0x13, 0x02]);
+    if (clean(packet) && !RAW81_WINDOW.has((0x81 + packet.reduce((a, b) => a + b, 0)) & 0xff)) return packet;
+  }
+  return null;
+}
+function raw81Battery(f) {
+  if (f.length < 31 || f[0] !== 0x07 || f[1] !== 0x13 || f[2] !== 0x02) return null;
+  if (f[6] & 0x08) return null; // no battery
+  const permille = f[24] | (f[25] << 8);
+  const capacity = permille <= 1000 ? Math.floor((permille + 5) / 10) : (f[5] <= 100 ? f[5] : null);
+  if (capacity === null) return null;
+  const mv = f[26] | (f[27] << 8);
+  return { capacity, charging: f[30] === 2, ...(mv > 0 && mv < 0xffff ? { voltageMv: mv } : {}) };
+}
+
 function mchoseStatus(f) {
   if (f.length < 4 || f[0] !== 0x55) return null;
   if (f[1] === 0x0a) return OFFLINE;
@@ -615,6 +678,29 @@ function deluxRequest() {
   return pad([0x0c, 0x01, 0x20, 0x00, deluxSeq], 33);
 }
 
+// YXT mice (vendor b6a4), as YXT's own web driver reads them (device.yxt-tech.com, ReadConnStaBatLev, read
+// 2026-12-22; issue #593): feature report 6, 41 bytes with the id, on FF01/0001. Request: byte 3 = 81 (read
+// CONNSTA_BATLEV), 4 a sequence number, 8 = 3 (bytes wanted). Answer: 81 at 3, 0 at 5, 8 not 0, then 9 = the
+// mouse is linked, 10 = level with bit 7 for charging, 11 = the chip. MarcoVilera/peripheral-battery reads the
+// WG9RD the same way; wushuai0802/myfinder-device-battery checked 40c1 on hardware (75 %).
+let yxtSeq = 0;
+function yxtRequest() {
+  yxtSeq = (yxtSeq % 255) + 1;
+  return pad([0x06, 0x00, 0x00, 0x81, yxtSeq, 0x00, 0x00, 0x00, 0x03], 41);
+}
+function yxtBattery(f) {
+  if (f.length < 12 || f[0] !== 0x06 || f[3] !== 0x81 || f[5] !== 0x00 || f[8] === 0x00) return null;
+  if (!f[9] && !f[10] && !f[11]) return null; // our own request read back, no answer yet
+  if (!f[9]) return OFFLINE;
+  const capacity = f[10] & 0x7f;
+  return capacity < 1 || capacity > 100 ? null : { capacity, charging: (f[10] & 0x80) !== 0 };
+}
+const YXT_STEPS = [{ via: 'feature', request: yxtRequest, reportId: 0x06, length: 41, wait: 120, tries: 5, parse: yxtBattery }];
+// [cable, receiver]: the mice in that driver's list. Its keyboards (4100/4101) are left out.
+const YXT_MICE = [[0x40a0, 0x40a1, 'Fantech KANATA WIRELESS WG9RD'], [0x4000, 0x4001, 'YXT M100'], [0x4002, 0x4003, 'YXT M120'],
+  [0x4080, 0x4081, 'YXT M200'], [0x4090, 0x4091, 'YXT M210'], [0x40a2, 0x40a3, 'YXT M320'], [0x40b0, 0x40b1, 'YXT M400'],
+  [0x40c0, 0x40c1, 'YXT M450']];
+
 // ASUS ROG and TUF mice in G-Helper's lists (AsusMouse.cs, Models/*.cs) with a percent-level battery,
 // read like the Gladius III AimPoint: 12 07 on interface N, page 0xFF01 when Windows shows it, else
 // the interface's collection. Some take a 64-byte report (+ in G-Helper). [wireless, cable, name, iface, 64-byte cable]
@@ -662,6 +748,23 @@ function asusMice() {
     steps: [{ request: pad([0x00, 0x12, 0x07], 65), parse: asusMouseQuarters }],
   });
   entries.push({ name: 'ASUS ROG Harpe II Ace (receiver)', family: 'ASUS ROG Harpe II Ace', kind: 'mouse', vendorId: 0x0b05, productIds: [0x1ad0], channel: { usagePage: 0xff01 }, steps: [{ request: pad([0x03, 0x12, 0x07], 64), parse: asusMouse }] });
+  // ROG Raikiri II Xbox Wireless controller on its dongle (0b05:1c92, issue #565): the same ROG 12 query as
+  // report B0 with 04, on FF03/0001: B0 12 04 00 00 <level> .. <charging at 10>. HaloBattery's Raikiri build
+  // (its issue #269) read 65 % on a real dongle while Armoury Crate showed 65 %; the owner's scan here has
+  // B0 12 04 00 00 60 .. (96 %, near the 99 % they saw) and B0 FF AA, ROG's "nothing answered". The
+  // charging byte is ASUS GearLink's label, not seen changing on hardware. Not confirmed here yet.
+  entries.push({
+    name: 'ASUS ROG Raikiri II', kind: 'controller', vendorId: 0x0b05, productIds: [0x1c92],
+    channel: { usagePage: 0xff03, usage: 0x01 },
+    steps: [{
+      request: pad([0xb0, 0x12, 0x04], 64),
+      parse: (f) => {
+        if (f.length >= 3 && f[0] === 0xb0 && f[1] === 0xff && f[2] === 0xaa) return OFFLINE;
+        if (f.length < 11 || f[0] !== 0xb0 || f[1] !== 0x12 || f[2] !== 0x04 || f[5] < 1 || f[5] > 100) return null;
+        return { capacity: f[5], charging: f[10] === 1 };
+      },
+    }],
+  });
   return entries;
 }
 
@@ -1290,9 +1393,14 @@ const DEVICES = [
     // two owners then saw 100 % while the keyboard showed 3 and 4 of its 5 bars (#314: Bluetooth said
     // 60 %; #334), so that byte is not the level and the bars were dropped. The card says the dongle
     // gives no level (#314, #333, #334) rather than that the keyboard doesn't answer.
+    // An AK820 Pro running jdlien's Jackrabbit QMK firmware (github.com/jdlien/ak820-pro) does answer, over
+    // the same dongle, a RAW81 v2 packet carrying HC_CONN 07 13 02; its owner tested this on real hardware
+    // (#307: 51 %, 3888 mV). That is tried first, briefly; a stock keyboard doesn't answer it and gets the
+    // stock request below, as before.
     name: 'AJAZZ AK820 Pro (2.4G dongle)', kind: 'keyboard', vendorId: 0x0c45, productIds: [0xfdfd],
     channel: [{ interface: 3, usagePage: 0xff60 }, { interface: 3 }],
-    steps: [{
+    steps: [{ request: () => { const p = raw81Request(); return p ? [0x00, ...p] : null; }, parse: raw81Battery, timeoutMs: 400 }],
+    fallbackSteps: [{
       request: [0,32,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,33],
       parse(f) {
         if (f.length < 4 || f[0] !== 0x20 || f[1] !== 0x01 || f[2] !== 0x00) return null;
@@ -1666,10 +1774,17 @@ const DEVICES = [
   {
     // The X9's protocol behind a C-Media dongle (HeadsetControl mchose_v9_pro, issue #43).
     // 291d:385d is C-Media's generic dongle id, also on the GamePro Skadi (#318) and the Secret Gear SX2
-    // Ultra (#488), which don't answer this; MCHOSE's M HUB itself takes only "V9 PRO" / "G9 PRO" names.
-    name: 'MCHOSE V9 PRO', kind: 'headset', vendorId: 0x291d, productIds: [0x385d], product: /\b[VG]9\s*PRO\b/i,
+    // Ultra (#488), which don't answer this; MCHOSE's M HUB itself takes only the "V9 PRO", "G9 PRO" and
+    // "S9 PRO" names (the S9 PRO, issue #583: M HUB main-CFtD5eBZ.js, read 2026-12-21, same BLK profile).
+    // Headset firmware 0024 / dongle 0012 answers 55 65 <level> 00 on battery: an owner's probe on real
+    // hardware (#43) got 55 65 28 00 at 40 %, as M HUB showed. So state 0 counts as on battery here.
+    name: 'MCHOSE V9 PRO', kind: 'headset', vendorId: 0x291d, productIds: [0x385d], product: /\b[VGS]9\s*PRO\b/i,
     channel: { usagePage: 0xff90 },
-    steps: [{ request: pad([0x55, 0x65, 0x01], 64), parse: mchoseStatus }],
+    steps: [{
+      request: pad([0x55, 0x65, 0x01], 64),
+      parse: (f) => mchoseStatus(f) || (f.length >= 4 && f[0] === 0x55 && f[1] === 0x65 && f[3] === 0 && f[2] >= 1 && f[2] <= 100
+        ? { capacity: f[2], charging: false } : null),
+    }],
   },
   {
     // ENDORFY Viro Wireless on its 2.4G receiver 3738:00ee (issue #401), as ENDORFY's own Viro Studio 1.0.0.4
@@ -2502,8 +2617,11 @@ const DEVICES = [
   // feature report 0 of 64 bytes, 00 02 8F <1 on the receiver, 0 on the cable>, then the reply
   // A1 02 8F .. <charging> <level> (with or without a byte before it). The collection is the one with the
   // 64-byte feature report (0xFFFF here). Not confirmed on hardware.
-  ...[[[0x3917], 1, false], [[0x3908], 0, true]].map(([productIds, link, wired]) => ({
-    name: wired ? 'G-Wolves VUK (cable)' : 'G-Wolves VUK', family: 'G-Wolves VUK', kind: 'mouse', vendorId: 0x33e4, productIds, wired,
+  // The HTX Mini on its 8K Receiver-N 33e4:2717 (issue #578) and its cable 2708 is old protocol too
+  // (mouse.fit 1.0.0.56 env-models.json: "HTX Mini", IsNewProtocol 0, PIDWireless 2717, PIDWired 2708).
+  ...[['G-Wolves VUK', [0x3917], 1, false], ['G-Wolves VUK', [0x3908], 0, true],
+    ['G-Wolves HTX Mini', [0x2717], 1, false], ['G-Wolves HTX Mini', [0x2708], 0, true]].map(([family, productIds, link, wired]) => ({
+    name: wired ? `${family} (cable)` : family, family, kind: 'mouse', vendorId: 0x33e4, productIds, wired,
     channel: { usagePage: 0xffff },
     steps: [{
       via: 'feature', request: pad([0x00, 0x00, 0x02, 0x8f, link], 65), reportId: 0x00, length: 65, wait: 50, tries: 4,
@@ -2540,6 +2658,11 @@ const DEVICES = [
       },
     }],
   })),
+  ...YXT_MICE.flatMap(([cable, receiver, family]) => [[receiver, false], [cable, true]].map(([id, wired]) => ({
+    name: wired ? `${family} (cable)` : family, family, kind: 'mouse', ...(wired ? { wired: true } : {}), vendorId: 0xb6a4, productIds: [id],
+    // asked a second time when nothing came: the 40c1 only answers after a first read of the report
+    channel: { usagePage: 0xff01, usage: 0x01 }, steps: YXT_STEPS, fallbackSteps: YXT_STEPS,
+  }))),
   {
     // Delux M800 Pro / Kmart wireless mouse receiver and cable (fuyue521 misc_mice.cpp; OpenMouse's kmart,
     // confirmed on 5b2f): feature report 0C 01 20 00 <sequence> (the sequence must change), level at 18,
@@ -2592,6 +2715,32 @@ const DEVICES = [
     productIds: [0x183a, 0x187a, 0x1854, 0x185e, 0x1862, 0x185a, 0x1876, 0x1842, 0x184a],
     channel: { interface: 3 },
     steps: [{ request: [0x00, 0x92], parse: aeroxBattery }],
+  },
+  {
+    // Finalmouse UltralightX dongle 361d:0100 (issue #571), from Finalmouse's own XPANEL web app (WebHID,
+    // read 2026-12-20): output report 4 = <2+len> <80|cmd> <len> <payload>, answers on input report 5 as
+    // <2+len> <cmd> <len> <payload>. XPANEL asks "all" (cmd 60) and takes the battery from the burst:
+    // 26 = state of charge (> 100 = none) + mV, 05 = cell mV (XPANEL's own curve), 25 = charging, 24 = link
+    // (0 = mouse not linked). The owner's scan has the dongle's own 0D frames (signal strength, -22 dBm),
+    // not the battery. Which of 26 / 05 the ULX firmware sends isn't known, so either is taken; the short
+    // request is padded by Windows to the collection's own length. Not confirmed on hardware yet.
+    name: 'Finalmouse UltralightX', kind: 'mouse', vendorId: 0x361d, productIds: [0x0100],
+    channel: { usagePage: 0xff00, usage: 0x01 },
+    steps: [{ request: [0x04, 0x02, 0xe0, 0x00], parse: finalmouseBattery, timeoutMs: 3000 }],
+    fallbackSteps: [{ request: [0x04, 0x02, 0x85, 0x00], parse: finalmouseBattery, timeoutMs: 3000 }],
+  },
+  {
+    // Fractal Design Scape headset on its dongle 36bc:0001 (issue #566), from Fractal's own Adjust Pro web
+    // app (WebHID, classes BTDongle and Headset, read 2026-12-20): output report 2 = <device> <command> on
+    // the FF00/0001 collection, answered on input report 2 as <device> <command> <status 0> <data>.
+    // 11 21 = the dongle's state (data[3] 1 = headset connected); F1 21 = the headset's state through the
+    // dongle, battery % at data[14]. Adjust Pro has no charging flag. Not confirmed on hardware yet.
+    name: 'Fractal Design Scape', kind: 'headset', vendorId: 0x36bc, productIds: [0x0001],
+    channel: { usagePage: 0xff00, usage: 0x01 },
+    steps: [
+      { request: [0x02, 0x11, 0x21], parse: (f) => (f.length < 5 || f[0] !== 0x02 || f[1] !== 0x11 || f[2] !== 0x21 || f[3] !== 0 ? null : f[4] === 1 ? {} : OFFLINE) },
+      { request: [0x02, 0xf1, 0x21], parse: (f) => (f.length < 16 || f[0] !== 0x02 || f[1] !== 0xf1 || f[2] !== 0x21 || f[3] !== 0 || f[15] > 100 ? null : { capacity: f[15] }) },
+    ],
   },
 ];
 

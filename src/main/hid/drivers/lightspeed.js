@@ -8,7 +8,12 @@
 const session = require('../session');
 
 const LOGITECH = 0x046d;
-const RECEIVER_PIDS = [0xc547]; // Lightspeed receivers this is known to work on
+// c548 is the Bolt receiver (issue #569: MX Keys S and MX Master 3S on one Bolt showed as one card). Bolt
+// keeps its pairings at other 0xB5 sub-addresses (Solaar, BoltReceiver): 0x50+slot <sub> <kind in the low
+// nibble> <wpid lo> <wpid hi> <serial ..>, and the name at 0x60+slot, asked with 01: <sub> 01 <length>
+// <ASCII...>. Bolt is not confirmed on hardware yet.
+const BOLT = 0xc548;
+const RECEIVER_PIDS = [0xc547, BOLT]; // receivers split into one card per paired device
 // Lightspeed receivers that hold one device (Linux's hid-logitech-dj lists c539 and c53f as its
 // gaming receivers). They aren't split: the receiver's card is that one device, so it can ask the
 // device which unit it is (see hidpp.identify), and its cable card joins it (issue #243, G903).
@@ -54,6 +59,19 @@ function parsePairing(params) {
   return { wpid, kind: params[7] };
 }
 
+function parseBoltPairing(params) {
+  if (params.length < 4) return null;
+  const wpid = (params[3] << 8) | params[2];
+  if (!wpid) return null;
+  return { wpid, kind: params[1] & 0x0f };
+}
+
+function parseBoltName(params) {
+  const length = Math.min(14, params[2] || 0);
+  if (!length || params.length < 3 + length) return null;
+  return String.fromCharCode(...params.slice(3, 3 + length)).replace(/\0+$/, '') || null;
+}
+
 // Device name (0xB5 0x40+n): <sub> <length> <ASCII...>
 function parseName(params) {
   const length = params[1];
@@ -96,14 +114,19 @@ const TIMEOUT = /^timeout/;
 // at least one slot. A slot that only timed out is listed in timedOut: it is most likely empty, but
 // a reply can also be lost (G HUB talks to the same receiver), so what it held before is kept. Any
 // other failure means the receiver could not be reached, and the whole scan counts as unanswered.
-async function scanReceiver(ask) {
+// The registers of one kind of receiver: where its pairings and names sit and how to read them.
+const UNIFYING_LAYOUT = { pairing: (slot) => [PAIRING + slot - 1], name: (slot) => [NAME + slot - 1], parsePairing, parseName };
+const BOLT_LAYOUT = { pairing: (slot) => [0x50 + slot], name: (slot) => [0x60 + slot, 0x01], parsePairing: parseBoltPairing, parseName: parseBoltName };
+const layoutOf = (device) => (device.productId === BOLT ? BOLT_LAYOUT : UNIFYING_LAYOUT);
+
+async function scanReceiver(ask, layout = UNIFYING_LAYOUT) {
   let answered = false;
   const devices = [];
   const timedOut = [];
   for (const slot of SLOTS) {
     let pairing;
     try {
-      pairing = parsePairing(await ask(PAIRING + slot - 1));
+      pairing = layout.parsePairing(await ask(...layout.pairing(slot)));
       answered = true;
     } catch (e) {
       if (REGISTER_ERROR.test(e.message)) answered = true;
@@ -113,7 +136,7 @@ async function scanReceiver(ask) {
     }
     if (!pairing) continue;
     let name = null;
-    try { name = parseName(await ask(NAME + slot - 1)); } catch (_) {}
+    try { name = layout.parseName(await ask(...layout.name(slot))); } catch (_) {}
     devices.push({ slot, ...pairing, name });
   }
   return { answered, devices, timedOut };
@@ -133,7 +156,7 @@ const ERROR = 0x8f;
 const REPLY_MS = 400;
 const READ_SLICE_MS = 50;
 
-const request = (sub) => [SHORT, RECEIVER_INDEX, GET_LONG_REGISTER, PAIRING_REGISTER, sub, 0x00, 0x00];
+const request = (sub, p1 = 0x00) => [SHORT, RECEIVER_INDEX, GET_LONG_REGISTER, PAIRING_REGISTER, sub, p1, 0x00];
 
 // The params of the receiver's answer to this sub-address; throws on its error answer.
 function replyTo(frame, sub) {
@@ -150,10 +173,10 @@ const channelOf = (device, usage) => device.channels.find((c) => c.usagePage ===
 function realAsk(parent) {
   const short = channelOf(parent, 0x01);
   const long = channelOf(parent, 0x02);
-  return async (sub) => {
+  return async (sub, p1 = 0x00) => {
     const ends = [[short.path, await session.acquire(short.path)], [long.path, await session.acquire(long.path)]];
     for (const [path, dev] of ends) await session.readQueued(path, dev); // a late reply to an old request is stale
-    await session.write(short.path, ends[0][1], request(sub));
+    await session.write(short.path, ends[0][1], request(sub, p1));
     const deadline = Date.now() + REPLY_MS;
     while (Date.now() < deadline) {
       for (const [path, dev] of ends) {
@@ -178,7 +201,7 @@ async function expandReceivers(devices, { fresh = false, ask = realAsk } = {}) {
     const children = [];
     for (const { receiver, key } of receiversOf(device)) {
       if (fresh || !cache.has(key)) {
-        const scan = await serialize(channelOf(receiver, 0x02).path, () => scanReceiver(ask(receiver))).catch(() => ({ answered: false }));
+        const scan = await serialize(channelOf(receiver, 0x02).path, () => scanReceiver(ask(receiver), layoutOf(receiver))).catch(() => ({ answered: false }));
         if (scan.answered) {
           const kept = (cache.get(key) || [])
             .filter((d) => scan.timedOut.includes(d.slot) && !scan.devices.some((f) => f.wpid === d.wpid));
@@ -204,5 +227,5 @@ function _reset() {
 }
 
 module.exports = {
-  RECEIVER_PIDS, SINGLE_RECEIVER_PIDS, isSingleReceiver, isTarget, parsePairing, parseName, childOf, receiversOf, serialize, scanReceiver, expandReceivers, request, replyTo, _reset,
+  RECEIVER_PIDS, SINGLE_RECEIVER_PIDS, isSingleReceiver, isTarget, parsePairing, parseName, parseBoltPairing, parseBoltName, childOf, receiversOf, serialize, scanReceiver, expandReceivers, request, replyTo, _reset,
 };

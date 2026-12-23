@@ -784,6 +784,121 @@ test('Beken receivers also send 03 55 40 and fa55 is listened to', () => {
   assert.equal(detectDriver({ vendorId: 0x1d57, productId: 0xfa55, channels: [ch(1, 2), ch(0x0a, 1)] }).id, 'beken');
 });
 
+test('Attack Shark G3 Pro: receiver 1d57:fa60 model 0x0e (4 s interval) and cable 1d57:212c', async () => {
+  const beken = require('../src/main/hid/drivers/beken');
+  const session = require('../src/main/hid/session');
+  const ch = [{ usagePage: 1, usage: 2, path: 'm' }, { usagePage: 0x0a, usage: 0, path: 'v' }, { usagePage: 0x0b, usage: 0, path: 'w' }];
+  assert.equal(detectDriver({ vendorId: 0x1d57, productId: 0x212c, channels: ch }).id, 'beken');
+  assert.deepEqual(beken.parseFrame([0x03, 0x0e, 0x40, 0x01, 0x40]), { capacity: 64, charging: false });
+  assert.deepEqual(beken.parseFrame([0x03, 0x0e, 0x40, 0x01, 0x64]), { capacity: 100, charging: false });
+  assert.deepEqual(beken.parseFrame([0x03, 0x0e, 0x40, 0x03, 0x60], 0x212c), { capacity: 96, charging: true });
+  assert.deepEqual(beken.parseFrame([0x03, 0x0e, 0x40, 0x03, 0x64], 0x212c), { capacity: 100, charging: true });
+  assert.deepEqual(beken.parseFrame([0x03, 0x0e, 0x40, 0x02, 0x64], 0x212c), { capacity: 100, charging: false });
+  assert.equal(beken.parseFrame([0x03, 0x0e, 0x01, 0x00, 0x00]), null);
+  assert.equal(beken.pick([{ capacity: 100, charging: false }]), null);
+  assert.deepEqual(beken.pick([{ capacity: 100, charging: false }], { allowLoneFull: true }), { capacity: 100, charging: false });
+
+  const saved = { ...session };
+  const realNow = Date.now;
+  try {
+    let opened = [];
+    let reads = 0;
+    let queue = [];
+    let acquireCalls = 0;
+    let failQueuedOnce = false;
+    let now = 1_000_000;
+    Date.now = () => now;
+    const chFor = (tag) => [{ usagePage: 1, usage: 2, path: `${tag}:m` }, { usagePage: 0x0a, usage: 0, path: `${tag}:v` }, { usagePage: 0x0b, usage: 0, path: `${tag}:w` }];
+
+    Object.assign(session, {
+      acquire: async (p) => { acquireCalls++; opened.push(p); return { p }; },
+      readQueued: async () => {
+        if (failQueuedOnce) { failQueuedOnce = false; throw new Error('could not read data from device'); }
+        return [];
+      },
+      read: async () => {
+        reads++;
+        if (queue.length) return queue.shift();
+        now += 6000;
+        return [];
+      },
+    });
+
+    // Receiver 1d57:fa60: accepts lone 100% 0x0e immediately in 1 read on 0x0a only
+    opened = []; reads = 0; queue = [[0x03, 0x0e, 0x40, 0x01, 0x64]];
+    assert.deepEqual(await beken.readBattery({ vendorId: 0x1d57, productId: 0xfa60, channels: chFor('rx1') }), { capacity: 100, charging: false });
+    assert.equal(reads, 1);
+    assert.deepEqual(opened, ['rx1:v']);
+
+    // Cable 1d57:212c: charging 96%, charging 100%, full 100% (state 0x02)
+    for (const [frame, expected] of [
+      [[0x03, 0x0e, 0x40, 0x03, 0x60], { capacity: 96, charging: true }],
+      [[0x03, 0x0e, 0x40, 0x03, 0x64], { capacity: 100, charging: true }],
+      [[0x03, 0x0e, 0x40, 0x02, 0x64], { capacity: 100, charging: false }],
+    ]) {
+      opened = []; reads = 0; queue = [frame];
+      assert.deepEqual(await beken.readBattery({ vendorId: 0x1d57, productId: 0x212c, channels: chFor('cab') }), expected);
+      assert.equal(reads, 1);
+      assert.deepEqual(opened, ['cab:v']);
+    }
+
+    // Non-G3-Pro (0x55): still waits past the first frame (doesn't exit on frame 1 like 0x0e), drops lone 100%, and skips 0x0b
+    opened = []; reads = 0; queue = [[0x03, 0x55, 0x40, 0x01, 0x64], [0x03, 0x55, 0x40, 0x01, 0x4d], [0x03, 0x55, 0x40, 0x01, 0x4d]];
+    assert.deepEqual(await beken.readBattery({ vendorId: 0x1d57, productId: 0xfa60, channels: chFor('x11a') }), { capacity: 77, charging: false });
+    assert.equal(reads, 2);
+    assert.deepEqual(opened, ['x11a:v']);
+
+    opened = []; reads = 0; queue = [[0x03, 0x55, 0x40, 0x01, 0x64]];
+    await assert.rejects(beken.readBattery({ vendorId: 0x1d57, productId: 0xfa60, channels: chFor('x11b') }), /mouse is not answering/);
+    assert.deepEqual(opened, ['x11b:v']);
+
+    // Stale handle after re-plug: retries listen() once on "could not read" before PowerShell fallback
+    opened = []; reads = 0; acquireCalls = 0; failQueuedOnce = true; queue = [[0x03, 0x0e, 0x40, 0x01, 0x51]];
+    assert.deepEqual(await beken.readBattery({ vendorId: 0x1d57, productId: 0xfa60, channels: chFor('retry') }), { capacity: 81, charging: false });
+    assert.equal(acquireCalls, 2);
+
+    // listenReadOnly(): lone 0x0e 100% accepted, lone 0x55 100% rejected, passes LISTEN_MS=5000
+    const childProcess = require('child_process');
+    const origExecFile = childProcess.execFile;
+    const bekenPath = require.resolve('../src/main/hid/drivers/beken');
+    const savedBeken = require.cache[bekenPath];
+    try {
+      let stdout = '030e400164\r\n';
+      let lastArgs = null;
+      childProcess.execFile = (_cmd, args, _opts, cb) => { lastArgs = args; cb(null, stdout); };
+      delete require.cache[bekenPath];
+      const freshBeken = require('../src/main/hid/drivers/beken');
+      Object.assign(session, { acquire: async () => { throw new Error('cannot open'); } });
+
+      assert.deepEqual(await freshBeken.readBattery({ vendorId: 0x1d57, productId: 0xfa60, channels: chFor('ro1') }), { capacity: 100, charging: false });
+      assert.ok(lastArgs.includes('5000'));
+
+      stdout = '0355400164\r\n';
+      await assert.rejects(freshBeken.readBattery({ vendorId: 0x1d57, productId: 0xfa60, channels: chFor('ro2') }), /mouse is not answering/);
+    } finally {
+      childProcess.execFile = origExecFile;
+      require.cache[bekenPath] = savedBeken;
+    }
+
+    // Stale queued frame discarded after > 2 min gap (e.g. receiver sat idle while charging on cable)
+    let queuedFrames = [[0x03, 0x0e, 0x40, 0x01, 0x28]];
+    Object.assign(session, {
+      acquire: async (p) => ({ p }),
+      readQueued: async () => { const f = queuedFrames; queuedFrames = []; return f; },
+    });
+    reads = 0; queue = [];
+    assert.deepEqual(await beken.readBattery({ vendorId: 0x1d57, productId: 0xfa60, channels: chFor('gap') }), { capacity: 40, charging: false });
+    now += 3 * 60 * 1000;
+    queuedFrames = [[0x03, 0x0e, 0x40, 0x01, 0x28]];
+    reads = 0; queue = [[0x03, 0x0e, 0x40, 0x01, 0x64]];
+    assert.deepEqual(await beken.readBattery({ vendorId: 0x1d57, productId: 0xfa60, channels: chFor('gap') }), { capacity: 100, charging: false });
+    assert.equal(reads, 1);
+  } finally {
+    Date.now = realNow;
+    Object.assign(session, saved);
+  }
+});
+
 test('ATK Holtek receivers answer get-config 82 with level | charging at byte 8', () => {
   const atk = require('../src/main/hid/drivers/atk-holtek');
   assert.deepEqual(atk.REQUEST, [0x00, 0x82, 0, 0, 0, 0, 0, 0, 0]);

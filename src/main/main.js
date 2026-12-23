@@ -3,6 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const { autoUpdater } = require('electron-updater');
 const msix = require('./msix');
+const loginItem = require('./login-item');
 
 // The Microsoft Store copy (an MSIX package): the Store updates it and its startup is a startup task.
 const IS_STORE = msix.isStore();
@@ -27,11 +28,25 @@ try {
     fs.writeFileSync(LOG_FILE, text.slice(text.indexOf('\n', text.length - 256 * 1024) + 1));
   }
 } catch (_) {}
+const printError = console.error.bind(console);
 function logLine(tag, msg) {
   const line = `[${new Date().toISOString()}] ${tag} ${msg}\n`;
   try { fs.appendFileSync(LOG_FILE, line); } catch (_) {}
-  if (tag === 'ERROR' || tag === 'FATAL') console.error(line.trim());
+  if (tag === 'ERROR' || tag === 'FATAL') printError(line.trim());
 }
+// What the other modules report with console.error goes to the log too. A problem that comes back on
+// every poll is written once in ten minutes, so it can't fill the file.
+const SAME_ERROR_MS = 10 * 60 * 1000;
+const loggedAt = new Map();
+console.error = (...args) => {
+  const text = args.map((a) => (a instanceof Error ? a.stack || a.message : String(a))).join(' ');
+  const now = Date.now();
+  if (now - (loggedAt.get(text) || -Infinity) < SAME_ERROR_MS) return;
+  if (loggedAt.size > 200) loggedAt.clear();
+  loggedAt.set(text, now);
+  logLine('WARN', text);
+  printError(text);
+};
 // A stray exception in a callback (a bad HID frame, a tray redraw race) must never take
 // the whole app down — log it and keep running.
 process.on('uncaughtException', (err) => logLine('FATAL', `uncaughtException: ${err && err.stack || err}`));
@@ -46,6 +61,33 @@ if (!IS_STORE) app.setAppUserModelId('Battery Hub');
 const { detectDriver } = require('./hid/drivers');
 const hidClient = require('./hid/hid-client');
 const unconfirmed = require('./hid/unconfirmed');
+// Single instance — a second launch just focuses the running window. Crucially we
+// `return` here so a second instance does NOT run any of the setup below: otherwise it
+// would briefly boot its own poller (fighting the primary for the mouse's exclusive HID
+// handle) and tray before quitting — a race that can crash both. `return` is valid at the
+// top level of a CommonJS module (Node wraps it in a function). It comes before the settings
+// are opened, so only one copy of the app ever checks or repairs that file.
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+  return;
+}
+
+// A damaged settings file is set aside and the last good copy used (settings-file.js); without this
+// the app never started again. One that can't be read at all is left alone: say so and stop.
+const settingsFile = require('./settings-file');
+const SETTINGS_FILE = path.join(app.getPath('userData'), 'battery-hub.json');
+let settingsState;
+try {
+  settingsState = settingsFile.prepare(SETTINGS_FILE);
+} catch (e) {
+  logLine('FATAL', `settings file can't be read: ${e && e.message}`);
+  dialog.showErrorBox('Battery Hub', `Battery Hub can't read its settings file, so it stopped to keep your settings safe.\n\n${SETTINGS_FILE}\n${e && e.message}\n\nAnother program may be using it. Try again in a moment.`);
+  app.exit(1);
+  return;
+}
+if (settingsState.kept) logLine('ERROR', `settings file was damaged (${settingsState.status}), kept as ${settingsState.kept}`);
+
 const store = require('./store');
 const poller = require('./poller');
 const usbWatch = require('./usb-watch');
@@ -68,16 +110,6 @@ let freeWindowTimer = null;
 let downloadedUpdate = null; // told again to a rebuilt window, so its Restart & install still shows
 let isQuitting = false;
 
-// Single instance — a second launch just focuses the running window. Crucially we
-// `return` here so a second instance does NOT run any of the setup below: otherwise it
-// would briefly boot its own poller (fighting the primary for the mouse's exclusive HID
-// handle) and tray before quitting — a race that can crash both. `return` is valid at the
-// top level of a CommonJS module (Node wraps it in a function).
-const gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
-  app.quit();
-  return;
-}
 app.on('second-instance', () => { if (app.isReady()) showWindow(); }); // a window can't be built before 'ready'
 
 const windowColor = () => (nativeTheme.shouldUseDarkColors ? '#1f2226' : '#eceff0');
@@ -88,15 +120,23 @@ function applyTheme() {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.setBackgroundColor(windowColor());
 }
 
+const loginItemOptions = () => ({
+  // Run from source (electron.exe), Windows must also be told which app folder to open.
+  baseArgs: app.isPackaged ? [] : [app.getAppPath()],
+  startMinimized: !!store.getSetting('startMinimized'),
+});
+
 async function applyLoginItem() {
   if (IS_STORE) return applyStartupTask();
-  const openAtLogin = !!store.getSetting('launchAtLogin');
-  const startMinimized = !!store.getSetting('startMinimized');
-  app.setLoginItemSettings({
-    openAtLogin,
-    // Run from source (electron.exe), Windows must also be told which app folder to open.
-    args: [...(app.isPackaged ? [] : [app.getAppPath()]), ...(startMinimized ? ['--hidden'] : [])],
-  });
+  loginItem.write(app, !!store.getSetting('launchAtLogin'), loginItemOptions());
+}
+
+// At a start: startup switched off (or on again) in Task Manager stays that way, and the app's switch
+// shows it (login-item.js).
+function syncLoginItem() {
+  const want = !!store.getSetting('launchAtLogin');
+  const on = loginItem.sync(app, want, loginItemOptions());
+  if (on !== want) store.setSettings({ launchAtLogin: on });
 }
 
 // The Store copy starts with Windows through its startup task. The person can turn that off in Task
@@ -163,6 +203,21 @@ function pushTray(deviceState) {
   }
 }
 
+const SETTINGS_BACKUP_EVERY_MS = 6 * 60 * 60 * 1000; // besides the copy each start makes
+
+// The settings file was damaged at this start: say what happened. Whatever the alert settings say,
+// because those may be the ones that were lost.
+function tellSettingsState() {
+  if (!settingsState.kept) return;
+  notifier.post({
+    title: 'Settings file was damaged',
+    body: settingsState.status === 'restored'
+      ? 'Battery Hub went back to its last good copy. The damaged file was kept.'
+      : 'Battery Hub started with fresh settings, so add your devices again. The damaged file was kept.',
+    icon: ICON,
+  });
+}
+
 const STALE_CHECK_MS = 30 * 60 * 1000;
 
 // Old reading alerts (notifier.checkStale), for every saved device. The device keeps which reading
@@ -191,28 +246,12 @@ function showWindow() {
   mainWindow.focus();
 }
 
-// Windows 11 gives frameless/translucent windows hard square corners; ask DWM to
-// round them (DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2) so the app
-// matches native rounded windows. Done via a one-shot PowerShell P/Invoke so we
-// need no native module; fails silently on older Windows.
-function roundWindowCorners(win) {
-  try {
-    const buf = win.getNativeWindowHandle();
-    const hwnd = buf.length === 8 ? buf.readBigInt64LE(0).toString() : buf.readInt32LE(0).toString();
-    const script =
-      'Add-Type @"\n' +
-      'using System;using System.Runtime.InteropServices;\n' +
-      'public class Dwm{[DllImport("dwmapi.dll")]public static extern int DwmSetWindowAttribute(IntPtr h,int a,ref int v,int s);}\n' +
-      '"@\n' +
-      `$h=[IntPtr]${hwnd};$v=2;[Dwm]::DwmSetWindowAttribute($h,33,[ref]$v,4)`;
-    require('child_process').execFile(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', script],
-      { windowsHide: true },
-      () => {}
-    );
-  } catch (_) {}
-}
+// Windows ending the session (or the whole app being ended) stops the pages too: by the end of this
+// delay the app itself is gone, so only a real crash gets a new window.
+const REBUILD_DELAY_MS = 1000;
+const REBUILD_LIMIT = 3;
+const REBUILD_WINDOW_MS = 5 * 60 * 1000;
+let rebuiltAt = [];
 
 function createWindow(forceShow) {
   const startMinimized = !forceShow && (store.getSetting('startMinimized') || process.argv.includes('--hidden'));
@@ -239,17 +278,29 @@ function createWindow(forceShow) {
   mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
 
   mainWindow.once('ready-to-show', () => {
-    roundWindowCorners(mainWindow);
     if (!startMinimized) mainWindow.show();
   });
   mainWindow.webContents.on('did-finish-load', () => {
     if (downloadedUpdate) mainWindow.webContents.send('update-event', downloadedUpdate);
   });
-  mainWindow.on('closed', () => { mainWindow = null; });
+  const own = mainWindow;
+  own.on('closed', () => { if (mainWindow === own) mainWindow = null; });
 
-  mainWindow.webContents.on('render-process-gone', (evt, details) => {
-    console.error('renderer process gone:', details);
-  });
+  // A window whose page crashed stays blank: build a new one if it was open. One closed to the tray is
+  // only freed, and opening it builds it again. A page that keeps crashing is left alone.
+  own.webContents.on('render-process-gone', () => setTimeout(() => {
+    if (isQuitting || sessionEnding || own.isDestroyed()) return;
+    const wasOpen = own.isVisible();
+    const now = Date.now();
+    rebuiltAt = rebuiltAt.filter((t) => now - t < REBUILD_WINDOW_MS);
+    if (wasOpen && rebuiltAt.length >= REBUILD_LIMIT) return;
+    const bounds = own.getBounds();
+    own.destroy();
+    if (!wasOpen) return;
+    rebuiltAt.push(now);
+    createWindow(true);
+    mainWindow.setBounds(bounds);
+  }, REBUILD_DELAY_MS));
 
   // Close-to-tray: hide instead of quitting, unless the user really quit. Blur first so no
   // text control still owns the Windows input (TSF) context when the window vanishes.
@@ -283,8 +334,15 @@ function quitApp() {
 // Surface renderer/GPU/utility process crashes so a blanked window leaves a trail. Not while Windows
 // is ending the session (shutdown, restart, sign-out): it stops every process then, and those aren't
 // crashes. The support check also skips a whole-app end it finds in the log (diagnostics.js).
+// Only a window hears it, so every window listens (query-session-end comes first, but the end can still
+// be called off after that one).
 let sessionEnding = false;
-app.on('session-end', () => { sessionEnding = true; logLine('INFO', 'Windows is ending the session'); });
+app.on('browser-window-created', (e, win) => {
+  win.on('session-end', () => {
+    if (!sessionEnding) logLine('INFO', 'Windows is ending the session');
+    sessionEnding = true;
+  });
+});
 app.on('render-process-gone', (e, wc, details) => { if (!sessionEnding) logLine('FATAL', `render-process-gone: ${JSON.stringify(details)}`); });
 // The app only ever shows its own pages, so nothing in a window may go to a website or open a new
 // one. Links meant for the browser go through app:open-external.
@@ -300,7 +358,7 @@ app.whenReady().then(() => {
   applyTheme();
   // The Store copy only reads its startup task here: Windows may have changed it since.
   if (IS_STORE) applyStartupTask({ ask: false });
-  else applyLoginItem();
+  else syncLoginItem();
   // Opening the app (tray double-click or menu) closes the tray panel, which the first click opened.
   tray.setHandlers(() => { flyout.hide(); showWindow(); }, quitApp, (bounds) => flyout.toggle(bounds, tray.list()));
   tray.setShowType(store.getSetting('trayShowType'));
@@ -313,11 +371,12 @@ app.whenReady().then(() => {
   tray.watchTaskbarTheme(nativeTheme);
   // The installer opens the window whatever the startup setting. Started hidden, there is no window
   // until it is opened from the tray.
+  // Start minimized is about the start with Windows, which passes --hidden: opening the app by hand shows
+  // the window. The Store's startup task can't pass anything, so there every start is a hidden one.
   // Without tray icons a hidden start would leave the app running with nothing to open it from.
   const startHidden = !process.argv.includes('--show') && store.getSetting('trayEnabled')
-    && (store.getSetting('startMinimized') || process.argv.includes('--hidden'));
+    && (process.argv.includes('--hidden') || (IS_STORE && store.getSetting('startMinimized')));
   if (!startHidden) createWindow(true);
-  flyout.prepare(roundWindowCorners);
   scheduleUpdateChecks();
   scheduleReplyChecks();
   poller.setCardsChangedHandler((droppedId) => {
@@ -330,6 +389,10 @@ app.whenReady().then(() => {
   });
   poller.start(broadcast);
   taskbar.start({ store, logLine, app }); // fork:
+  tellSettingsState();
+  setInterval(() => {
+    try { settingsFile.backup(SETTINGS_FILE); } catch (e) { logLine('ERROR', `settings copy failed: ${e && e.message}`); }
+  }, SETTINGS_BACKUP_EVERY_MS);
   // Windows says when a HID device comes or goes: a device on its charging cable shows in seconds.
   usbWatch.start(() => poller.onUsbChange());
   // A device with no reading sends no updates, so its old reading alert is checked on a clock.
@@ -608,6 +671,9 @@ function scheduleUpdateChecks() {
 ipcMain.handle('app:check-updates', async () => {
   if (!app.isPackaged) return { status: 'dev', version: app.getVersion() };
   if (IS_STORE) return { status: 'store', version: app.getVersion() };
+  // Already downloaded: another check could only hide its Restart and install button (a window asks for
+  // one each time it opens, and offline it fails).
+  if (downloadedUpdate) { sendUpdate(downloadedUpdate); return { ...downloadedUpdate }; }
   try {
     await autoUpdater.checkForUpdates(); // progress/results arrive via the 'update-event' channel
     return { status: 'checking', version: app.getVersion() };

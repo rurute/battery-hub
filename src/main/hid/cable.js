@@ -12,7 +12,7 @@
 // Where it comes from:
 //   - the table's "(cable)" entries, paired with their wireless entry by name or by `family`
 //   - Razer's names (OpenRazer's "<model> wired", "<model> wireless", "<model> receiver")
-//   - the pairs a driver lists (Glorious, CHERRY MX 3.0S, the ATK N9 headsets, the IO Nova SE)
+//   - the pairs a driver lists (Glorious, CHERRY MX 3.0S, the ATK N9 headsets, the IO Nova SE, the Attack Shark G3 Pro)
 //   - the MCHOSE V9 Turbo+ headset, seen on hardware: dongle 3837:600a (with the radio chip
 //     3837:6008 "V9 Turbo"), and the headset on its cable 3837:6009 "MCHOSE V9 Turbo+ HEADSET"
 //   - otherwise, for drivers that read one maker's mice or keyboards on both the receiver and the
@@ -32,13 +32,23 @@ const EXPLICIT = new Map([
   // CHERRY MX 3.0S Wireless (akko.js): dongle 00ea, cable 00e3
   ['046a:00ea', { key: 'family:CHERRY MX 3.0S Wireless', cable: false }],
   ['046a:00e3', { key: 'family:CHERRY MX 3.0S Wireless', cable: true }],
+  // CHERRY XTRFY 1K mouse receiver and the M64 Wireless on its cable (kysona.js)
+  ['046a:0330', { key: 'family:CHERRY XTRFY mice', cable: false }],
+  ['046a:0332', { key: 'family:CHERRY XTRFY mice', cable: true }],
   // ATK N9 PRO and N9 Ultra (atk-serial.js): dongle, cable
   ['373b:11cb', { key: 'family:ATK N9 PRO', cable: false }],
   ['373b:11ca', { key: 'family:ATK N9 PRO', cable: true }],
   ['373b:1204', { key: 'family:ATK N9 Ultra', cable: false }],
   ['373b:1203', { key: 'family:ATK N9 Ultra', cable: true }],
-  // IO Nova SE on its cable (beken.js); its receiver is one of the Xenta ones below
+  // Xenta/Beken 2.4G receivers and wired cables (beken.js)
+  ['1d57:fa60', { key: 'beken:1d57', cable: false }],
+  ['1d57:fa61', { key: 'beken:1d57', cable: false }],
+  ['1d57:fa65', { key: 'beken:1d57', cable: false }],
   ['1d57:2015', { key: 'beken:1d57', cable: true }],
+  ['1d57:212c', { key: 'beken:1d57', cable: true }],
+  // Cosmic Byte Aether: dongle and cable (cosmic-byte.js)
+  ['248a:5b4a', { key: 'family:Cosmic Byte Aether', cable: false }],
+  ['248a:5b49', { key: 'family:Cosmic Byte Aether', cable: true }],
   // ASUS ROG OMNI receiver (rog-omni.js); the ASUS mice on their cable name it as their family in table.js
   ['0b05:1ace', { key: 'family:ASUS ROG OMNI receiver', cable: false }],
 ]);
@@ -102,7 +112,7 @@ const familyOfCard = (card) => {
 // mixed up. live: [{ device, driverId }]. Known cable ids come first.
 function cableMembers(card, cards, live) {
   const family = familyOfCard(card);
-  if (!family) return [];
+  if (!family || family.cable === true) return [];
   const sameFamily = cards.filter((c) => !c.hidden && (familyOfCard(c) || {}).key === family.key);
   if (sameFamily.length !== 1) return [];
   const claimed = new Set(cards.flatMap((c) => [c.id, ...(c.links || []).map((l) => l.id)]));

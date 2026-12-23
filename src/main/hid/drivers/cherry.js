@@ -1,16 +1,19 @@
 // CHERRY wireless keyboards on the EVision 0xFF1C/0x0092 collection (verified on the CHERRY XTRFY
-// K63W Pro UWB dongle, 046A:0144). Uses the same 64-byte report 4 framing as Akko/Telink, with
-// 16-bit LE sum of bytes 3..63 at bytes 1..2, but checks link state with command 0xAA and reads
-// battery with command 0x9A (falling back to 0x1A for models that use the older command):
+// K63W Pro, wired 046A:0142 and UWB dongle 046A:0144). Uses the same 64-byte report 4 framing as
+// Akko/Telink, with 16-bit LE sum of bytes 3..63 at bytes 1..2: wireless dongles check link state
+// with command 0xAA, and both wired and wireless modes read battery with command 0x9A (falling back
+// to 0x1A for models that use the older command):
 //
 //   online check:  04 AA 00 AA 00 ...       -> 04 .. .. AA .. .. .. 00 FF (0xFF at byte 8 = online)
 //   battery query: 04 A0 00 9A 06 00 ...    -> 04 .. .. 9A .. .. .. 00 <percent> <charging>
 //
-// Byte 7 is the status code (0x00 = ok, 0xFF/0xFE = unsupported or error).
+// Byte 7 is the status code (0x00 = ok, 0xFF/0xFE = unsupported or error). Wired mode rejects 0xAA
+// with status 0xFF and answers 0x9A directly.
 const { exchange, pad } = require('./exchange');
 
 const CHERRY = 0x046a;
-const PRODUCTS = new Set([0x0144]); // CHERRY XTRFY K63W Pro UWB dongle
+const WIRED_PRODUCTS = new Set([0x0142]); // CHERRY XTRFY K63W Pro (USB cable)
+const PRODUCTS = new Set([0x0142, 0x0144]); // CHERRY XTRFY K63W Pro (wired + UWB dongle)
 const ONLINE_REQUEST = pad([0x04, 0xaa, 0x00, 0xaa], 64);
 const BATTERY_9A_REQUEST = pad([0x04, 0xa0, 0x00, 0x9a, 0x06], 64);
 const BATTERY_1A_REQUEST = pad([0x04, 0x20, 0x00, 0x1a, 0x06], 64);
@@ -22,6 +25,7 @@ function matches(logicalDevice) {
 
 function parseOnline(f) {
   if (f.length < 9 || f[0] !== 0x04 || f[3] !== 0xaa) return null;
+  if (f[7] === 0xff || f[7] === 0xfe) return { unsupported: true };
   return { online: f[7] === 0x00 && f[8] === 0xff };
 }
 
@@ -37,11 +41,13 @@ function parseBattery(cmd) {
 async function readBattery(logicalDevice) {
   const channel = channelOf(logicalDevice);
   if (!channel) throw new Error('no command channel');
-  try {
-    const link = await exchange(channel, ONLINE_REQUEST, parseOnline, 1500);
-    if (!link.online) throw new Error('keyboard is off');
-  } catch (e) {
-    if (e.message === 'keyboard is off') throw e;
+  if (!WIRED_PRODUCTS.has(logicalDevice.productId)) {
+    try {
+      const link = await exchange(channel, ONLINE_REQUEST, parseOnline, 1500);
+      if (!link.unsupported && !link.online) throw new Error('keyboard is off');
+    } catch (e) {
+      if (e.message === 'keyboard is off') throw e;
+    }
   }
   let reading;
   try {

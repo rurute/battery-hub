@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const { execFile } = require('child_process');
 const { moodFor } = require('./mood');
 const { tr } = require('./lang');
-const { TRAY_KINDS, deviceIconName } = require('../renderer/icons');
+const { TRAY_KINDS, deviceIconName, levelTone } = require('../renderer/icons');
 const { urgencyCompare } = require('../renderer/estimate');
 
 // System-tray battery indicators, in one of two modes:
@@ -52,7 +52,9 @@ function imageFile(fill, charging, offline, kind) {
   const prefix = kind ? `tray-${kind}-` : 'tray-';
   if (offline || fill == null) return `${prefix}offline.png`;
   if (charging) return `${prefix}charging.png`;
-  const bucket = Math.max(0, Math.min(100, Math.round(fill / 5) * 5));
+  let bucket = Math.max(0, Math.min(100, Math.round(fill / 5) * 5));
+  // 21 or 46 % rounds down to a picture in the next colour: take the one above, to match the card.
+  if (levelTone(bucket) !== levelTone(fill)) bucket += 5;
   return `${prefix}${bucket}.png`;
 }
 

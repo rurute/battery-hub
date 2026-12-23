@@ -1,5 +1,5 @@
 const { driverById, detectDriver } = require('./hid/drivers');
-const { identityOf, routesOf, planMerges, planReceiverMoves, planSerialMoves } = require('./identity');
+const { identityOf, sameMaker, routesOf, planMerges, planReceiverMoves, planSerialMoves } = require('./identity');
 const cable = require('./hid/cable');
 const system = require('./system-batteries');
 const hidClient = require('./hid/hid-client');
@@ -55,7 +55,9 @@ let holds = 0;       // something else needs the devices to itself (a calibratio
 // climbs by at least two points within the window, and hasn't gone down since, is
 // being charged. One point up is often just noise (40, 39, 40). A rise across a long
 // silence (the device was off or asleep) or a big jump in one step is a battery
-// recovering after rest or a reconnect, not charging, so either starts over. Levels that only come
+// recovering after rest or a reconnect, not charging, so either starts over. So does any drop: a level
+// that settles again after a recovery (55, 60, 59, 59) would otherwise stay "charging" for the rest of
+// the window. Levels that only come
 // in coarse steps (an Xbox controller's 5, 35, 65, 100; Bluetooth devices that count in tens) move
 // by a whole step at a time, so a step between two such levels isn't a jump.
 const trend = new Map(); // id -> { c, at }[] (most recent last)
@@ -69,7 +71,7 @@ function inferCharging(id, capacity, now = Date.now()) {
   const prev = history[history.length - 1];
   const step = prev ? Math.abs(capacity - prev.c) : 0;
   const coarse = prev && capacity % 5 === 0 && prev.c % 5 === 0;
-  if (prev && (now - prev.at > TREND_GAP_MS || (step > TREND_MAX_STEP && !coarse))) history = [];
+  if (prev && (capacity < prev.c || now - prev.at > TREND_GAP_MS || (step > TREND_MAX_STEP && !coarse))) history = [];
   history = history.filter((r) => now - r.at <= TREND_WINDOW_MS);
   history.push({ c: capacity, at: now });
   trend.set(id, history);
@@ -108,9 +110,17 @@ async function readOnCable(card, members) {
   return { pluggedIn: members.some((m) => m.family.cable === true) };
 }
 
+// Cards that came back online without a level yet: their next reading still has the time they were off
+// before it (commitReading). A headset says it is on before it sends its level, and a first read can fail.
+const backWithoutLevel = new Set();
+function noteComingBack(id) {
+  if ((store.getDevices()[id] || {}).online === false) backWithoutLevel.add(id);
+}
+
 // On its cable with no level to be had there or from its receiver: the last level, charging.
 function commitPluggedIn(id, onUpdate) {
   if (!isTracked(id)) return;
+  noteComingBack(id);
   trend.delete(id);
   const cfg = store.getDevices()[id];
   const last = cfg.lastReading;
@@ -129,6 +139,9 @@ function isTracked(id) {
   return !!cfg && !cfg.hidden;
 }
 
+const UNKNOWN_GAP_MS = 30 * 60 * 1000;
+const readThisRun = new Set();
+
 // Persist a fresh reading and push it to the renderer. Shared by the poll path and
 // the event-driven monitor path.
 function commitReading(id, reading, onUpdate) {
@@ -138,13 +151,19 @@ function commitReading(id, reading, onUpdate) {
     : reading.charging;
   const cfg = store.getDevices()[id] || { id };
   const now = Date.now();
+  // Off or gone since the last point. While Battery Hub itself wasn't running nobody knows, so a long
+  // gap before the first reading of a run counts the same.
+  const last = (cfg.history || [])[(cfg.history || []).length - 1];
+  const away = cfg.online === false || backWithoutLevel.has(id) || (!readThisRun.has(id) && !!last && now - last.t > UNKNOWN_GAP_MS);
+  readThisRun.add(id);
+  backWithoutLevel.delete(id);
   const patch = {
     lastReading: { ...reading, charging },
     lastReadingAt: now,
     lastError: null,
     failedReads: 0,
     online: true,
-    history: pushHistory(cfg.history, reading.capacity, charging, now),
+    history: pushHistory(cfg.history, reading.capacity, charging, now, away),
   };
   store.upsertDevice(id, patch);
   onUpdate({ ...cfg, ...patch });
@@ -220,6 +239,7 @@ function onHeadsetStatus(id, state, onUpdate) {
   else if (state === 'off') patch = { online: false, lastError: 'headset is off' };
   else if (state === 'python-missing') patch = { online: true, lastError: 'needs Python + hid module' };
   else patch = { online: true };
+  if (patch.online) noteComingBack(id);
   store.upsertDevice(id, patch);
   onUpdate({ ...store.getDevices()[id] });
 }
@@ -244,7 +264,12 @@ async function getLiveDevices(force) {
   if (!force && liveCache && (Date.now() - liveCacheAt) < LIVE_TTL_MS) return liveCache;
   const fresh = wantFresh;
   wantFresh = false;
-  liveCache = await hidClient.enumerate({ fresh });
+  try {
+    liveCache = await hidClient.enumerate({ fresh });
+  } catch (e) {
+    wantFresh = wantFresh || fresh; // still owed to the next list
+    throw e;
+  }
   liveCacheAt = Date.now();
   return liveCache;
 }
@@ -361,7 +386,7 @@ async function reconcile(live) {
   const claimed = new Set(Object.values(store.getDevices()).flatMap((c) => routesOf(c).map((r) => r.id)));
   for (const route of routes) {
     if (!route.identity || claimed.has(route.id)) continue;
-    const card = Object.values(store.getDevices()).find((c) => identityOf(c) === route.identity);
+    const card = Object.values(store.getDevices()).find((c) => identityOf(c) === route.identity && sameMaker(c, route));
     if (!card) continue;
     const { identity, ...link } = route;
     store.upsertDevice(card.id, { links: [...(card.links || []), link] });
@@ -386,11 +411,13 @@ function isClaimed(device) {
     console.error('cable check failed:', e && e.message);
   }
   const identity = identityOf(device);
-  return !!identity && cards.some((c) => identityOf(c) === identity);
+  return !!identity && cards.some((c) => identityOf(c) === identity && sameMaker(c, device));
 }
 
 // Windows-reported batteries come from a watcher that keeps running.
 function readWindowsRoute(route) {
+  // No scan yet, or none lately (the watcher hung or was stopped): the card keeps its last level with
+  // that level's age, instead of an old scan passed on as a new reading.
   if (!system.hasScanned()) return { status: 'pending' };
   const found = system.get(route.id);
   if (found && found.connected) return { status: 'ok', reading: { capacity: found.capacity, charging: typeof found.charging === 'boolean' ? found.charging : null } };
@@ -399,8 +426,17 @@ function readWindowsRoute(route) {
 
 
 async function pollAllDevices(onUpdate, only = null) {
-  let live = await getLiveDevices(false);
-  await reconcile(live);
+  // Windows not listing USB devices says nothing about the ones it reads itself (Bluetooth, Xbox) or a
+  // headset with its own reader, so those are still read. A card read over USB keeps what it shows.
+  let live = [];
+  let usbListed = true;
+  try {
+    live = await getLiveDevices(false);
+  } catch (e) {
+    usbListed = false;
+    console.error('listing USB devices failed:', e && e.message);
+  }
+  if (usbListed) await reconcile(live);
   // A card saved as "Unknown device" takes the name the device list now gives it (Razer ids, #336).
   const before = store.getDevices();
   for (const d of live) {
@@ -466,8 +502,10 @@ async function pollAllDevices(onUpdate, only = null) {
 
     // Try each connection, best first, until one answers.
     let result = null;
+    let skippedUsb = false; // a connection of this card could not be looked at
     for (const route of routes) {
       let attempt;
+      if (!usbListed && !system.isSystemId(route.id)) { skippedUsb = true; continue; }
       if (system.isSystemId(route.id)) {
         if (systemScan) await systemScan;
         attempt = readWindowsRoute(route);
@@ -491,9 +529,16 @@ async function pollAllDevices(onUpdate, only = null) {
         // wouldn't help and would defeat the cache every poll, so we leave it and keep the
         // last-known value.
         if ((attempt.status === 'no-candidates' || attempt.status === 'stale') && !rescannedThisPoll) {
-          live = await getLiveDevices(true);
-          liveDrivers = withDrivers(live);
           rescannedThisPoll = true;
+          try {
+            live = await getLiveDevices(true);
+            liveDrivers = withDrivers(live);
+          } catch (e) {
+            usbListed = false;
+            skippedUsb = true;
+            console.error('listing USB devices failed:', e && e.message);
+            continue;
+          }
           attempt = await attemptRead(target, driver, live);
         }
       }
@@ -509,6 +554,7 @@ async function pollAllDevices(onUpdate, only = null) {
       if (!result || result.status === 'no-candidates') result = { ...result, ...attempt };
     }
 
+    if (skippedUsb && (!result || !['ok', 'pending'].includes(result.status))) continue; // not known, so nothing changes
     if (result.status === 'pending') { sawPending = true; continue; } // the first Windows scan is still running
     if (pluggedIn) {
       // On its cable: charging unless full, whatever its receiver says.
@@ -546,6 +592,7 @@ async function pollAllDevices(onUpdate, only = null) {
         trend.delete(id);
         Object.assign(patch, { lastReading: null, lastReadingAt: null });
       }
+      noteComingBack(id);
       store.upsertDevice(id, patch);
       onUpdate({ ...store.getDevices()[id] });
       if (isNapping(result.error.message, saved.lastReadingAt)) napping.push(id);
