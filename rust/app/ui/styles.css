@@ -362,6 +362,20 @@ button { font: inherit; color: inherit; }
 }
 .device-estimate { margin-top: 18px; }
 .device-estimate:empty { display: none; }
+/* The device behind a dock (the Razer Mouse Dock Pro's docked mouse, #336; upgrade-electron
+   e726285): one muted line 2 px under the name, the status 6 below it. The card stays one height,
+   so the rows of cards stay even: the 10 px it adds come out of the card's bottom padding, which
+   leaves the ring and the name level with the cards beside it. */
+.device-model {
+  font-size: 12px; line-height: 14px; color: var(--color-text-muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.card-info > .device-model { grid-row: 2; grid-column: 1; align-self: start; margin-top: 2px; max-width: min(100%, 208px); }
+.card-info:has(> .device-model:not([hidden])) { grid-template-rows: 20px 22px 34px; row-gap: 0; }
+.card-info:has(> .device-model:not([hidden])) > .device-sub,
+.card-info:has(> .device-model:not([hidden])) > .device-estimate,
+.card-info:has(> .device-model:not([hidden])) > .charge-pill { grid-row: 3; }
+.device-card:has(.device-model:not([hidden])) { padding-bottom: 14px; }
 /* With no "~time left" under it, a long status ("Can't read this device. Click for help") may take
    both lines of the status area instead of being cut. */
 .device-card:not(.charging) .card-info:has(.device-estimate:empty) > .device-sub {
@@ -680,6 +694,45 @@ button { font: inherit; color: inherit; }
   .popup-scrim, .popup-panel, .popup-body .view.active, .popup-body .view-header { animation: none !important; transition: none !important; }
 }
 
+/* ---------- welcome (welcome.js) ---------- */
+/* The first start of 3.0: the cards wait hidden through the intro and the welcome, then come in
+   with their own entrance (cardIn restarts when the class goes). */
+body.first-run #device-grid { visibility: hidden; }
+body.first-run-cover #view-dashboard { visibility: hidden; }
+body.first-run #device-grid .device-card { animation: none; }
+/* The intro before it (intro.js): the Watcher beside a "2.0" that rolls over to "3.0", over the
+   whole window body. */
+.ix { position: absolute; inset: 0; z-index: 7; overflow: hidden; display: grid; place-items: center; background: var(--color-window); }
+.ix-stage { position: relative; display: flex; align-items: center; gap: 10px; direction: ltr; }
+.ix-wwrap { position: relative; width: 240px; height: 240px; }
+.ix-w { position: absolute; inset: 0; will-change: transform, opacity; transform-origin: 50% 95%; }
+.ix-w > img, .ix-w > svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.ix-w-shadow { position: absolute; left: 50%; top: 224px; width: 140px; height: 18px; border-radius: 50%; transform-origin: 50% 50%;
+  background: radial-gradient(closest-side, rgba(0,0,0,.55), rgba(0,0,0,0)); }
+.ix-num { display: flex; align-items: flex-start; margin-top: -4px; font: 600 96px/1 var(--font-display); letter-spacing: -2px; color: var(--color-text); }
+.ix-roll { display: inline-block; height: 1em; overflow: hidden; }
+.ix-roll > span { display: flex; flex-direction: column; }
+.ix-roll > span > span { height: 1em; }
+/* The final app's one-time hello with the Buy Me a Coffee link: a small panel on the pop-up's
+   scrim, logo, title, two short lines and two buttons centered under them, the coffee one the
+   primary. Kept small on purpose (the user's "not massive", like WinRAR's). */
+.welcome-panel {
+  max-width: 380px; align-items: center; text-align: center;
+  padding: var(--space-xl) var(--space-xl) var(--space-lg);
+}
+.welcome-logo { width: 72px; height: 72px; margin-bottom: var(--space-md); }
+.welcome-layer.measure .popup-panel { animation: none; }
+.welcome-fly { position: fixed; z-index: 100; transform-origin: 0 0; pointer-events: none; }
+.welcome-arrive .welcome-panel > :not(.welcome-logo) { animation: welcomeWords 0.32s cubic-bezier(0.23, 1, 0.32, 1) backwards; animation-delay: 0.42s; }
+.welcome-arrive .welcome-panel > p { animation-delay: 0.48s; }
+.welcome-arrive .welcome-panel > .welcome-actions { animation-delay: 0.54s; }
+@keyframes welcomeWords { from { opacity: 0; transform: translateY(6px); } }
+.welcome-panel h2 { font: 600 20px/26px var(--font-display); color: var(--color-text); margin: 0 0 var(--space-sm); }
+.welcome-body { font-size: 13px; line-height: 19px; color: var(--color-text); margin: 0; }
+.welcome-note { font-size: 12px; line-height: 16px; color: var(--color-text-muted); margin: var(--space-sm) 0 0; }
+.welcome-actions { display: flex; gap: var(--space-sm); justify-content: center; margin-top: var(--space-lg); }
+.welcome-coffee svg { width: 16px; height: 16px; }
+
 /* ---------- settings ---------- */
 .settings-group-title {
   font-size: 11px; line-height: 14px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px;
@@ -804,10 +857,48 @@ body.density-compact .device-type-icon { display: none; }
 body.density-compact .device-name { font-size: 13px; line-height: 18px; }
 body.density-compact .card-title { height: 18px; }
 body.density-compact .device-sub { font-size: 11px; }
+/* Compact shows no "~time left", so the status row needs one line (21, the badge's 20): the model
+   line fits in the same height and the padding stays. */
+body.density-compact .device-model { font-size: 11px; line-height: 13px; }
+body.density-compact .card-info:has(> .device-model:not([hidden])) { grid-template-rows: 18px 19px 21px; }
+body.density-compact .device-card:has(.device-model:not([hidden])) { padding-bottom: var(--space-lg); }
 body.density-compact .device-estimate { display: none; }
 
 .spinner { width: 16px; height: 16px; border: 2px solid var(--color-control); border-top-color: var(--color-text); border-radius: 50%; animation: spin 0.7s linear infinite; display: inline-block; vertical-align: middle; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* ---------- pressed: feedback from the moment of the press until the release ----------
+   The Electron app's styles.css shrinks its controls while they are held; this design had only hover
+   (the user, 2026-12-12: "a feedback when start clicking until release the click"). Pressing shrinks
+   the control at once (80 ms); letting go springs it back. Controls with a hover box also get a
+   stronger box while held: the text color at 16%, which shows on every surface in both themes (as
+   the pop-up's close button's hover does; --color-control is the panel's own color in places). */
+:root { --color-pressed: color-mix(in srgb, var(--color-text) 16%, transparent); --press-release: 0.24s cubic-bezier(0.34, 1.56, 0.64, 1); }
+.wc-btn, .icon-btn, .device-type-icon, .menu-dropdown button, .icon-choice, .icon-picker-auto, .segmented button, .link-btn, .byte-cell {
+  transition: transform var(--press-release), background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+.btn { transition: transform var(--press-release), background 0.12s ease, opacity 0.12s ease; }
+.device-card { transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), border-color 0.15s ease, background 0.15s ease, opacity 0.15s ease; }
+.toggle { transition: transform var(--press-release), background 0.18s ease; }
+:is(.wc-btn, .icon-btn, .device-type-icon, .menu-dropdown button, .icon-choice, .icon-picker-auto, .segmented button, .link-btn, .byte-cell, .btn, .device-card, .toggle):active {
+  transition-duration: 0.08s; transition-timing-function: ease-out;
+}
+.wc-btn:active { transform: scale(0.86); }
+#detail-close:active, .popup-close:active, .icon-btn:active { background: var(--color-pressed); color: var(--color-text); }
+.icon-btn:active { transform: scale(0.88); }
+.btn:not(:disabled):active { transform: scale(0.96); }
+.btn-primary:not(:disabled):active { opacity: 0.78; }
+.btn-ghost:not(:disabled):active, .btn-danger:not(:disabled):active { background: var(--color-pressed); }
+.menu-dropdown button:active, .icon-choice:active, .icon-picker-auto:active { background: var(--color-pressed); transform: scale(0.97); }
+.device-type-icon:active { transform: scale(0.85); color: var(--color-text-selected); }
+/* The card, unless the press is on one of its own controls (they have their own feedback). */
+.device-card:active:not(:has(button:active, .device-type-icon:active, .menu-dropdown:active, .icon-picker:active)) { transform: scale(0.97); border-color: var(--edge-hover); }
+.toggle:active { transform: scale(0.92); }
+.toggle:active .toggle-knob { transform: scaleX(1.35); transform-origin: left center; }
+.toggle.on:active .toggle-knob { transform: translateX(15px) scaleX(1.35); transform-origin: right center; }
+.segmented button:active { transform: scale(0.92); }
+.link-btn:active { opacity: 0.6; }
+.byte-cell:active { transform: scale(0.9); background: var(--color-pressed); }
 
 /* ---------- reduce animations (Settings) ---------- */
 body.reduce-motion *, body.reduce-motion *::before, body.reduce-motion *::after {
@@ -815,6 +906,11 @@ body.reduce-motion *, body.reduce-motion *::before, body.reduce-motion *::after 
   transition-duration: 0.001ms !important; transition-delay: 0ms !important; scroll-behavior: auto !important;
 }
 body.reduce-motion .spinner, body.reduce-motion .btn.spinning .refresh-icon { animation-duration: 0.7s !important; animation-iteration-count: infinite !important; }
+/* Reduce animations: nothing shrinks or stretches while held; the press still shows, as a dimmed control. */
+body.reduce-motion :is(.wc-btn, .icon-btn, .device-type-icon, .menu-dropdown button, .icon-choice, .icon-picker-auto, .segmented button, .byte-cell, .btn, .device-card, .toggle, .toggle .toggle-knob):active,
+body.reduce-motion .toggle:active .toggle-knob { transform: none !important; }
+body.reduce-motion .toggle.on:active .toggle-knob { transform: translateX(15px) !important; }
+body.reduce-motion :is(.wc-btn, .device-type-icon, .segmented button, .toggle, .btn:not(:disabled), .device-card):active { opacity: 0.7; }
 
 /* ---------- the Rust preview's tag in the title bar (theme.js) ---------- */
 .rust-tag {

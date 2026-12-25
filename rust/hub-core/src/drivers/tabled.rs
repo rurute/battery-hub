@@ -279,7 +279,15 @@ pub fn run_step<P: HidPort + ?Sized>(hid: &mut P, channel: &Channel, step: &Step
         return Ok(Part::empty()); // a step the earlier ones made needless
     }
     let request = step.request.build(reading);
-    let mut accept = |frame: &[u8]| (step.parse)(frame, product_id, reading);
+    // What the step's parser noted from earlier frames (Fields::note) is part of what it sees next.
+    let mut seen = reading.clone();
+    let mut accept = |frame: &[u8]| match (step.parse)(frame, product_id, &seen) {
+        Some(Part::Fields(f)) if f.keep_listening => {
+            seen.merge(&f);
+            None
+        }
+        other => other,
+    };
     match step.via {
         Via::Feature => return feature_read(hid, channel, step, request.as_deref(), reading, &mut accept),
         Via::FeatureInput => return feature_then_input(hid, channel, step, request.as_deref(), &mut accept),
@@ -301,18 +309,23 @@ pub fn run_step<P: HidPort + ?Sized>(hid: &mut P, channel: &Channel, step: &Step
 
 /// tabled.js `runSteps`: the steps in order, each one's fields merged into the reading. An OFFLINE
 /// answer is "<kind> is off"; steps that never gave a level are "waiting for device to report".
+/// An `optional` step may stay unanswered or be refused; its "off" still counts.
 /// A step may pass something to the next (a `_` key); it isn't part of the reading.
 pub fn run_steps<P: HidPort + ?Sized>(hid: &mut P, channel: &Channel, entry: &Entry, steps: &[Step], product_id: u16) -> Res<Reading> {
     let mut reading = Partial::default();
     for step in steps {
-        match run_step(hid, channel, step, product_id, &reading)? {
+        let part = match run_step(hid, channel, step, product_id, &reading) {
+            Ok(Part::Fail(_)) | Err(_) if step.optional => Part::empty(),
+            part => part?,
+        };
+        match part {
             Part::Offline => return Err(format!("{} is off", entry.kind)),
             Part::Fail(message) => return Err(message),
             Part::Fields(fields) => reading.merge(&fields),
         }
     }
     let capacity = reading.capacity.ok_or_else(|| "waiting for device to report".to_string())?;
-    Ok(Reading { capacity, charging: reading.charging, voltage_mv: reading.voltage_mv, parts: None })
+    Ok(Reading { capacity, charging: reading.charging, voltage_mv: reading.voltage_mv, parts: None, model: None })
 }
 
 /// tabled.js `readChannel`: the steps, then the fallback steps when they got no answer at all
@@ -413,6 +426,16 @@ impl Driver for Tabled {
     }
 
     fn read_battery(&self, hid: &mut Hid, device: &LogicalDevice, _profile: Option<&Profile>) -> Res<Reading> {
+        // Cards for HS6209 receivers (1EA7 and others) saved while the table read them have their own
+        // driver now (upgrade-electron 028c888).
+        if super::hs6209::matches(device) {
+            return super::hs6209::read_battery(hid, device);
+        }
+        // The same for ASUS's SPEEDNOVA receiver, which can hold a keyboard as well as a mouse
+        // (upgrade-electron ba2d6f5).
+        if super::rog_omni::RogOmni.matches(device) {
+            return super::rog_omni::RogOmni.read_battery(hid, device, None);
+        }
         read_battery(hid, device)
     }
 }
@@ -572,6 +595,38 @@ mod tests {
         assert_ne!(dev.features_sent[0][4], dev.features_sent[1][4], "a fresh sequence number");
         assert_eq!(dev.features_sent[1][..4], [0x0c, 0x01, 0x20, 0x00]);
         assert_eq!(dev.last_get, Some((0x0c, 33)));
+    }
+
+    // test/check-1222.test.js 'Fantech WG9RD b6a4:40a1 is asked as YXT's own web driver asks it' (#593)
+    #[test]
+    fn fantech_wg9rd_is_asked_as_yxts_own_web_driver_asks_it_593() {
+        let d = device(0xb6a4, 0x40a1, "Fantech KANATA WIRELESS WG9RD 2.4GHz", &[
+            (1, 2, 0, "p0"), (1, 6, 0, "p1"), (0x0c, 1, 0, "p2"), (1, 0x80, 0, "p3"), (0xff00, 1, 0, "p4"), (0xff01, 1, 0, "p5"),
+        ]);
+        assert_eq!(crate::drivers::detect(&d).map(|d| d.id()), Some("tabled"));
+        let entry = table::find(&d).expect("the WG9RD entry");
+        assert_eq!(paths(&channels_for(&d, entry.channel.as_deref())), ["p5"]);
+        let answer = |state: [u8; 3]| pad(&[&[0x06, 0, 0, 0x81, 1, 0, 0, 0, 3][..], &state[..]].concat(), 41);
+        let echo = || answer([0, 0, 0]); // our request, before the answer is there
+        let read = |features: Vec<Vec<u8>>| {
+            let mut dev = Fake { features: features.into(), feature_length_only: Some(41), ..Default::default() };
+            let reading = read_channel(&mut dev, &channel("p5", 0xff01, 1, 0), entry, 0x40a1);
+            (reading.map(|r| (r.capacity, r.charging)), dev)
+        };
+        let (reading, dev) = read(vec![echo(), answer([1, 68, 2])]);
+        assert_eq!(reading, Ok((68, Some(false))));
+        assert_eq!(dev.last_get, Some((0x06, 41)), "Windows takes only the exact size");
+        assert_eq!(dev.features_sent[0].len(), 41);
+        assert_eq!((&dev.features_sent[0][..4], &dev.features_sent[0][5..9]), (&[6, 0, 0, 0x81][..], &[0, 0, 0, 3][..]));
+        assert_ne!(dev.features_sent[0][4], dev.features_sent[1][4], "a fresh sequence number");
+        assert_eq!(read(vec![echo(), answer([1, 0x80 | 45, 2])]).0, Ok((45, Some(true))));
+        assert_eq!(read(vec![answer([0, 0, 2])]).0, Err("mouse is off".to_string()));
+        // Nothing but our own request in the first round (5 tries): it is asked a second time.
+        let (reading, dev) = read((0..5).map(|_| echo()).chain([answer([1, 75, 2])]).collect());
+        assert_eq!(reading, Ok((75, Some(false))));
+        assert_eq!(dev.features_sent.len(), 4, "each round is asked again at the report's own size");
+        // A keyboard id of the same maker is not read.
+        assert!(table::find(&crate::device::test_device(0xb6a4, 0x4101, "", &[(0xff01, 1)])).is_none());
     }
 
     #[test]
@@ -820,6 +875,18 @@ mod tests {
         assert_eq!(run_steps(&mut volt, &channel("volt", 0xff00, 1, 0), &mv, &mv.steps, 1), Ok(Reading::level(9).with_voltage(3700)));
     }
 
+    // 98f7766: a parser's note (JS `reading._charging = ...; return null`) is seen by the step's later frames
+    #[test]
+    fn a_noted_frame_keeps_the_step_listening_and_is_seen_by_the_next() {
+        let mut dev = Fake { reads: VecDeque::from([vec![0x25, 1], vec![0x26, 70]]), queued_noop: true, ..Default::default() };
+        let entry = entry_of(vec![Step::new(vec![0x04], |f, _, r| match f.first() {
+            Some(0x25) => Some(Fields::note("_charging", i64::from(f[1])).into()),
+            Some(0x26) => Some(Part::new(f[1], r.scratch_value("_charging") == Some(1))),
+            _ => None,
+        })]);
+        assert_eq!(run_steps(&mut dev, &channel("note", 0xff00, 1, 0), &entry, &entry.steps, 1), Ok(Reading::new(70, true)));
+    }
+
     // test/check-1201b 'AK820 Pro: the level-0 answer on FF60 is kept, not overwritten by another
     // interface-3 collection timing out'
     #[test]
@@ -828,7 +895,10 @@ mod tests {
         level_0.resize(33, 0);
         let mut no_bars = vec![0x02, 0x00, 0x00, 0x00];
         no_bars.resize(33, 0);
-        let mut dev = Fake { reads: VecDeque::from([level_0, no_bars]), queued_noop: true, only_path: Some("ff60"), ..Default::default() };
+        // the dongle keeps answering like this (the JS fake alternates both frames without end), so the
+        // Jackrabbit RAW81 step tried first (20f20af) times out and the stock request reads the level 0
+        let answer = Some(level_0.clone());
+        let mut dev = Fake { reads: VecDeque::from([level_0, no_bars]), answer, queued_noop: true, only_path: Some("ff60"), ..Default::default() };
         let d = device(0x0c45, 0xfdfd, "", &[(0xff60, 0x61, 3, "ff60"), (0xff59, 0x61, 3, "other")]);
         let entry = crate::drivers::table::find(&d).expect("the AK820 Pro entry");
         assert_eq!(entry.name, "AJAZZ AK820 Pro (2.4G dongle)");

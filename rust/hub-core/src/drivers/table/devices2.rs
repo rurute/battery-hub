@@ -52,6 +52,91 @@ fn ak820_pro_level(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Par
     Some(Part::level(f[3].min(100)))
 }
 
+/// Jackrabbit firmware's RAW81 v2 framing (jdlien/ak820-pro, raw81; as the #307 owner's tested reader
+/// builds it): C6 <session> <sequence hi lo> <CRC-16/CCITT-FALSE of the rest, hi lo> <mask> <25 bytes of
+/// the command after its 07, each XOR mask>. The dongle treats 5A 5B 5C 61 as window bytes, so none of
+/// them may appear in the packet or in the 81 + packet byte sum. (upgrade-electron 20f20af)
+const RAW81_WINDOW: [u8; 4] = [0x5a, 0x5b, 0x5c, 0x61];
+
+fn crc16_ccitt(bytes: &[u8]) -> u16 {
+    let mut crc: u16 = 0xffff;
+    for &b in bytes {
+        crc ^= u16::from(b) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+        }
+    }
+    crc
+}
+
+fn raw81_packet(session: u8, sequence: u16, command: &[u8]) -> Vec<u8> {
+    let mut body = command[1..].to_vec();
+    body.resize(25, 0);
+    let mut mask = 0u8;
+    while RAW81_WINDOW.contains(&mask) || body.iter().any(|b| RAW81_WINDOW.contains(&(b ^ mask))) {
+        mask += 1;
+    }
+    let [seq_hi, seq_lo] = sequence.to_be_bytes();
+    let header = [0xc6, session, seq_hi, seq_lo];
+    let mut tail = vec![mask];
+    tail.extend(body.iter().map(|b| b ^ mask));
+    let crc = crc16_ccitt(&[&header[..], &tail[..]].concat());
+    let mut packet = header.to_vec();
+    packet.extend(crc.to_be_bytes());
+    packet.extend(tail);
+    packet
+}
+
+/// A random-enough number for the RAW81 session and sequence (JS `Math.random`): std's randomly
+/// seeded hasher over a counter.
+fn raw81_random() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    h.finish()
+}
+
+/// HC_CONN 07 13 02 in a RAW81 packet with a fresh session and sequence that keep clear of the
+/// window bytes; `None` if none was found (the step is skipped).
+fn raw81_request() -> Option<Vec<u8>> {
+    let clean = |bytes: &[u8]| !bytes.iter().any(|b| RAW81_WINDOW.contains(b));
+    for _ in 0..4096 {
+        let r = raw81_random();
+        let session = 1 + (r % 255) as u8;
+        let sequence = (r >> 16) as u16;
+        let [hi, lo] = sequence.to_be_bytes();
+        if session == 0x81 || !clean(&[session, hi, lo]) {
+            continue;
+        }
+        let packet = raw81_packet(session, sequence, &[0x07, 0x13, 0x02]);
+        let sum = packet.iter().fold(0x81u32, |a, &b| a + u32::from(b)) as u8;
+        if clean(&packet) && !RAW81_WINDOW.contains(&sum) {
+            return Some(packet);
+        }
+    }
+    None
+}
+
+/// The Jackrabbit answer 07 13 02 ..: byte 6 bit 3 set = no battery, 24-25 the level in permille (LE),
+/// 26-27 mV, 30 the state (2 charging, 3 full, 4 USB), byte 5 the radio module's raw percent.
+fn raw81_battery(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
+    if f.len() < 31 || f[0] != 0x07 || f[1] != 0x13 || f[2] != 0x02 || f[6] & 0x08 != 0 {
+        return None;
+    }
+    let permille = u16::from_le_bytes([f[24], f[25]]);
+    let capacity = if permille <= 1000 {
+        ((permille + 5) / 10) as u8
+    } else if f[5] <= 100 {
+        f[5]
+    } else {
+        return None;
+    };
+    let mv = u16::from_le_bytes([f[26], f[27]]);
+    let fields = Fields::new(capacity, f[30] == 2);
+    Some(if mv > 0 && mv < 0xffff { fields.with_voltage(u32::from(mv)) } else { fields }.into())
+}
+
 /// VGN V4 / BY Tech getBatteryStatus: report 9, 64 bytes, 87 00 00 01 00 00, the last byte 255
 /// minus the sum of the bytes before it (report id included) = 0x6E.
 fn bytech_87_request() -> Vec<u8> {
@@ -75,10 +160,10 @@ fn bytech_87_level(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Par
 }
 
 /// GET_DEVICE_INFO 55 10 reply, first packet (address 0): level info[17] (byte 25), charging
-/// info[18] == 1 (byte 26). AULA MINI60 HE and the SONiX 0c45:fefc receiver.
+/// info[18] (byte 26) 1 or 2. AULA MINI60 HE and the SONiX 0c45:fefc receiver.
 fn device_info_first(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
     (f.len() > 26 && f[0] == 0x55 && f[1] == 0x10 && f[3] == 0 && f[4] == 0 && (1..=100).contains(&f[25]))
-        .then(|| Part::new(f[25], f[26] == 1))
+        .then(|| Part::new(f[25], f[26] == 1 || f[26] == 2))
 }
 
 /// JS `SONIX_INFO_STEPS`: AJAZZ's GET_DEVICE_INFO on SONiX 2.4G receivers (ajazz.driveall.cn and its
@@ -173,30 +258,6 @@ pub(super) fn entries() -> Vec<Entry> {
             })],
             ..Entry::new("GANSS GS3075T", "keyboard", 0x0c45, &[0xfefe])
         },
-        // 2.4G mice on the 1EA7 receiver (issues #48, #447, #457, #395): report B5 on 0xFFB5/0x0001, 8
-        // bytes. B5 05 makes the dongle send its registers as B5 05 <address> 04 ..; the heartbeat it
-        // sends on its own, B5 67 .., ends in the same byte as register 0x94's byte 6. TaskbarVitals
-        // took that byte for the percent, but it is a link flag: full status-page dumps of a Raigor III
-        // on 1ea7:0066 (ferloom issue #904) keep it at 0x40 from nearly empty to full and drop it to 00
-        // when the mouse is switched off, and #447's card stayed at 49 % for days. So the receiver
-        // tells only whether the mouse is on.
-        Entry {
-            channel: Some(vec![Rule::page(0xffb5).usage(0x01)]),
-            steps: vec![Step::new(vec![0xb5, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], |f, _, _| {
-                if f.len() < 8 || f[0] != 0xb5 {
-                    return None;
-                }
-                let link = if f[1] == 0x05 && f[2] == 0x94 {
-                    f[6]
-                } else if f[1] == 0x67 {
-                    f[7]
-                } else {
-                    return None;
-                };
-                Some(if link == 0 { OFFLINE } else { Part::fail("mouse gives no battery level over this receiver") })
-            })],
-            ..Entry::new("2.4G mouse (1EA7 receiver)", "mouse", 0x1ea7, &[0x0064, 0x0066])
-        },
         // ASUS ROG mice (see asus_mouse): the Gladius III AimPoint (issue #118) takes 12 07 unnumbered,
         // the ROG OMNI receiver (issues #86, #424) has its own driver, rog_omni.rs.
         Entry {
@@ -237,7 +298,7 @@ pub(super) fn entries() -> Vec<Entry> {
             })],
             ..Entry::new("MSI VERSA 300 Elite Wireless", "mouse", 0x0db0, &[0x9e22])
         },
-        // Waizowl OGM 8K receiver (issue #169): the Nordic framing of Darmoshark's N5, whose frames all
+        // Waizowl OGM 8K receiver (issue #169): the Nordic framing of Darmoshark's N5, whose requests
         // sum to 0xA1; the frame the scan caught, 1f 00 81 01, does too. 41 00 81 01 asks for the base
         // info; the level is at byte 6, or at 11 when bytes 6-7 are 15 19.
         // 1915:0723 is the Darmoshark N5 receiver, the same frames (HaloBattery #430, 63 %).
@@ -246,15 +307,19 @@ pub(super) fn entries() -> Vec<Entry> {
         Entry {
             channel: Some(vec![Rule::page(0xff0a).usage(0x01)]),
             steps: vec![Step::new(nordic_request(0x41, 222), nordic_battery)],
-            ..Entry::new("Waizowl OGM 8K", "mouse", 0x1915, &[0x0728, 0x0723])
+            // 0725 is the Darmoshark M5 Pro's "MOJI 8K NRF Dongle" (issue #483): Darmoshark's own web driver
+            // (darmoshark.cc, read 2026-12-13) lists it and reads it with this same getPower frame
+            // (upgrade-electron 5b32f6e).
+            ..Entry::new("Waizowl OGM 8K", "mouse", 0x1915, &[0x0728, 0x0723, 0x0725])
         },
         // Corsair Void Wireless v2 on its cable (1b1c:2a09, issue #106): wired Bragi devices answer as
         // the receiver target (OpenLinkHub, hs80rgbWU).
         Entry {
             family: Some("Corsair Void Wireless v2".into()),
             wired: true,
-            channel: Some(vec![Rule::page(0xff42)]),
-            steps: vec![bragi_step(&[0x00], BRAGI_RECEIVER, 0x0f, bragi_battery)],
+            // Framed for Windows like the receivers (issue #514, upgrade-electron 441463a).
+            channel: Some(vec![Rule::page(0xff42).usage(0x01)]),
+            steps: vec![bragi_step(&[], BRAGI_RECEIVER, 0x0f, bragi_battery)],
             ..Entry::new("Corsair Void Wireless v2 (cable)", "headset", 0x1b1c, &[0x2a09])
         },
         // The AULA F108 Pro's dongle uses Apple's vendor id (05ac:024f, issue #81), so it is matched on
@@ -277,12 +342,37 @@ pub(super) fn entries() -> Vec<Entry> {
         // AulaToolkit and aula-s75-pro-linux agree: reply 20 01 00 <percent>, no charging flag. The owner's
         // scan: its FF60 collection answered the zero ping with zeros; 0f 01 fe 0e on FF59 is a fixed answer
         // (same on a HATOR Rockfall 3 at 50 %), not battery. Matched on the exact name: Keychron and MCHOSE
-        // also use 05ac:024f. Not confirmed on hardware yet.
+        // also use 05ac:024f. Confirmed by its owner (issue #81, upgrade-electron 4b74364).
         Entry {
             product: Some(re(r"(?i)^2\.4G Dongle$")),
             channel: Some(vec![Rule::page(0xff60).usage(0x61)]),
             steps: vec![Step::new(aula_20_01(), aula_20_01_capped)],
             ..Entry::new("AULA S75 Pro (dongle)", "keyboard", 0x05ac, &[0x024f])
+        },
+        // GANSS GS3104T-PRO on its 2.4G dongle (05ac:024f, product "GS3104T-PRO 2.4G", issue #497),
+        // matched on its name: the id is shared with AULA, AJAZZ, Lofree, Keychron and MCHOSE. GANSS's
+        // own web driver (ganss.driveall.cn, read 2026-12-14) lists this exact name and reads
+        // GET_DEVICE_INFO (AA 10 18) on the FF60 collection: level info[17] (byte 25 of the 55 10
+        // reply), charging info[18]. vigil-watt captured the F108 Pro query on a real GS3104T-Pro
+        // (00 20 01 .. 21 -> 20 01 00 61 .. = 97 %) and X-Battery reads it the same way, so that is
+        // asked first and AA 10 when it gets no answer. The reporter's FF60 answered the scan's zero
+        // ping with 55 00, the driveall reply header. Not confirmed on hardware yet. (upgrade-electron
+        // 3463ae7)
+        Entry {
+            product: Some(re(r"(?i)GS3104T")),
+            channel: Some(vec![Rule::page(0xff60).usage(0x61)]),
+            steps: vec![Step::new(aula_20_01(), |f, _, _| {
+                (f.len() >= 4 && f[0] == 0x20 && f[1] == 0x01 && f[2] == 0x00 && (1..=100).contains(&f[3])).then(|| Part::level(f[3]))
+            })],
+            fallback_steps: Some(vec![Step::new(pad(&[0x00, 0xaa, 0x10, 0x18], 33), |f, _, _| {
+                let o = zero_id_offset(f);
+                if f.len() < o + 27 || f[o] != 0x55 || f[o + 1] != 0x10 || f[o + 3] != 0 || f[o + 4] != 0 {
+                    return None;
+                }
+                let level = f[o + 25];
+                (1..=100).contains(&level).then(|| Part::new(level, f[o + 26] == 0x01 || f[o + 26] == 0x02))
+            })]),
+            ..Entry::new("GANSS GS3104T-PRO (2.4G dongle)", "keyboard", 0x05ac, &[0x024f])
         },
         // AULA and EWEADN keyboards on their SONiX 2.4G receiver 0c45:fefe (the scans of issues #109 and
         // #160 were taken on the cable, 0c45:8006 / 800a), as AulaToolkit and vigil-watt read them
@@ -320,9 +410,26 @@ pub(super) fn entries() -> Vec<Entry> {
         // owners then saw 100 % while the keyboard showed 3 and 4 of its 5 bars (#314: Bluetooth said
         // 60 %; #334), so that byte is not the level and the bars were dropped. The card says the
         // dongle gives no level (#314, #333, #334) rather than that the keyboard doesn't answer.
+        // An AK820 Pro running jdlien's Jackrabbit QMK firmware (github.com/jdlien/ak820-pro) does answer, over
+        // the same dongle, a RAW81 v2 packet carrying HC_CONN 07 13 02; its owner tested this on real hardware
+        // (#307: 51 %, 3888 mV). That is tried first, briefly; a stock keyboard doesn't answer it and gets the
+        // stock request below, as before. (upgrade-electron 20f20af)
         Entry {
             channel: Some(vec![Rule::page(0xff60).interface(3), Rule::any().interface(3)]),
-            steps: vec![Step::new(aula_20_01(), ak820_pro_level)],
+            steps: vec![Step {
+                timeout_ms: Some(400),
+                ..Step::skippable(
+                    |_| {
+                        raw81_request().map(|p| {
+                            let mut r = vec![0x00];
+                            r.extend(p);
+                            r
+                        })
+                    },
+                    raw81_battery,
+                )
+            }],
+            fallback_steps: Some(vec![Step::new(aula_20_01(), ak820_pro_level)]),
             ..Entry::new("AJAZZ AK820 Pro (2.4G dongle)", "keyboard", 0x0c45, &[0xfdfd])
         },
         // VGN V98Pro V4 keyboards on their 2.4G dongles 391d:2a03 (8K), 2a04 (issue #331), TIMI 2a0a.
@@ -470,6 +577,17 @@ pub(super) fn entries() -> Vec<Entry> {
             fallback_steps: Some(vec![Step::new(pad(&[0x10], 32), aj179_battery)]),
             ..Entry::new("AJAZZ AJ179 V2", "mouse", 0x249a, &[0x5c2f])
         },
+        // The AJ179 V2 on its cable while it charges (issue #548: the owner saw an "AJAZZ AJ179" appear then).
+        // AJAZZ's config.xml (as Ajazzy lists it) gives the AJ179 V2 (N624) the cable ids 248A:5C2E, 5D2E and
+        // 5E2E (also in thumb2086's PR #353; #105 was one on 5D2E), with the same 0x10 request on MI_02 as the
+        // receiver; Ajazzy reads an AJ179 V2 MAX this way over its cable. Not confirmed on an AJ179 V2 cable.
+        Entry {
+            wired: true,
+            channel: Some(vec![Rule::any().interface(2)]),
+            steps: vec![Step::new(pad(&[0x00, 0x10], 33), aj179_battery)],
+            fallback_steps: Some(vec![Step::new(pad(&[0x10], 32), aj179_battery)]),
+            ..Entry::new("AJAZZ AJ179 V2 (cable)", "mouse", 0x248a, &[0x5c2e, 0x5d2e, 0x5e2e])
+        },
         // Keychron Nape Pro trackball (ZMK) on the Link-KM receiver 3434:d026 or its own cable 0440, from
         // nvalis/nape_pro (docs/protocol-reference.md, checked on a real d026), KeychronNapeBatteryWidget
         // and NapeBar: on the raw HID collection 0xFF60/0x61 (32-byte reports), B2 asks the receiver for
@@ -512,8 +630,9 @@ pub(super) fn entries() -> Vec<Entry> {
                     None
                 } else if f[18] == 0xff {
                     Some(Part::charging(true))
-                } else if (1..=100).contains(&f[18]) {
-                    Some(Part::new(f[18], false))
+                } else if f[18] >= 1 {
+                    // above 100 shows as 100, as GameSir Connect does (upgrade-electron a89926b)
+                    Some(Part::new(f[18].min(100), false))
                 } else {
                     None
                 }
@@ -533,6 +652,24 @@ pub(super) fn entries() -> Vec<Entry> {
             channel: Some(vec![Rule::page(0xffa0).usage(0x01)]),
             steps: vec![Step::new(pad(&[0x07, 0x03, 0x0a, 0x01], 32), gamesir_super_nova)],
             ..Entry::new("GameSir Super Nova", "controller", 0x3537, &[0x103e])
+        },
+        // BEITONG BTP-KP70A on its XInput dongle 20bc:5130 (issue #458; upgrade-electron e3ecfb6), as BEITONG's
+        // own iControl 1.0.6 reads it (kp70.js, read 2026-12-12): the 0x00FF/0x0003 collection, 64-byte
+        // reports, report 2. Its base-info request is header 0x15 (command 5, sub 1); the answer 02 15
+        // <level> .. <charge state, low nibble, 1 = charging>. The owner's scan caught one by itself:
+        // 02 15 54 00 .. = 84 %, while Windows' coarse Xbox reading said full. The bytes iControl's native
+        // module appends to the request weren't read, so the dongle's own 02 15 reports are taken too. Not
+        // confirmed on hardware.
+        Entry {
+            channel: Some(vec![Rule::page(0x00ff).usage(0x03)]),
+            steps: vec![Step::new(pad(&[0x02, 0x15], 64), |f, _, _| {
+                if f.len() < 5 || f[0] != 0x02 || f[1] != 0x15 || !(1..=100).contains(&f[2]) {
+                    return None;
+                }
+                Some(Part::new(f[2], f[4] & 0x0f == 1))
+            })
+            .with_timeout(2000)],
+            ..Entry::new("BEITONG BTP-KP70A", "controller", 0x20bc, &[0x5130])
         },
         // MCHOSE K87 V3 / G87 V3 on the 2.4G receiver 3837:1015 (issue #305), as MCHOSE's own M HUB reads
         // it (CZ SDK QhwSDK.getBattery, command 2308 = 0x0904, filter 0xFF80/0x0001; re-checked
@@ -618,7 +755,6 @@ mod tests {
                 "Alienware Pro Wireless Keyboard",
                 "Red Square Alumix TKL",
                 "GANSS GS3075T",
-                "2.4G mouse (1EA7 receiver)",
                 "ASUS ROG Gladius III AimPoint",
                 "HUAWEI CD28-S (NearLink receiver)",
                 "MSI VERSA 300 Elite Wireless",
@@ -626,6 +762,7 @@ mod tests {
                 "Corsair Void Wireless v2 (cable)",
                 "AULA F108 Pro (dongle)",
                 "AULA S75 Pro (dongle)",
+                "GANSS GS3104T-PRO (2.4G dongle)",
                 "AULA, EWEADN keyboards (SONiX 2.4G receiver)",
                 "AJAZZ AK820 Pro (2.4G dongle)",
                 "VGN V98Pro V4 (2.4G dongle)",
@@ -636,9 +773,11 @@ mod tests {
                 "NuPhy keyboards (NuPhy IO)",
                 "AJAZZ AJ200 (NL AI)",
                 "AJAZZ AJ179 V2",
+                "AJAZZ AJ179 V2 (cable)",
                 "Keychron Nape Pro",
                 "GameSir Nova 2 Lite",
                 "GameSir Super Nova",
+                "BEITONG BTP-KP70A",
                 "MCHOSE K87 V3, G87 V3 (2.4G)",
             ]
         );
@@ -654,6 +793,7 @@ mod tests {
             ("GANSS GS3075T", "GS3075T 2.4G"),
             ("AULA F108 Pro (dongle)", "F108Pro Dongle"),
             ("AULA S75 Pro (dongle)", "2.4G Dongle"),
+            ("GANSS GS3104T-PRO (2.4G dongle)", "GS3104T-PRO 2.4G"),
             ("AJAZZ AF82 (2.4G dongle)", "2.4G"),
             ("AULA MINI60 HE", "KEYBOARD MINI 60 HE"),
         ];
@@ -715,6 +855,38 @@ mod tests {
         assert_eq!((ch.usage_page, ch.usage), (Some(0xff02), UsageRule::Is(0x02)));
     }
 
+    // test/check-1212.test.js 'GANSS GS3104T-PRO on 05ac:024f is told apart by its name: 20 01, then
+    // GANSS's AA 10 (#497)'
+    #[test]
+    fn ganss_gs3104t_pro_on_05ac_024f_is_told_apart_by_its_name() {
+        let e = get(0x05ac, 0x024f, "GS3104T-PRO 2.4G");
+        assert_eq!(e.name, "GANSS GS3104T-PRO (2.4G dongle)");
+        assert_eq!(get(0x05ac, 0x024f, "2.4G").name, "AJAZZ AF82 (2.4G dongle)");
+        assert_eq!(req(&e.steps[0]), aula_20_01());
+        let mut r = vec![0u8; 32];
+        r[0] = 0x20;
+        r[1] = 0x01;
+        r[3] = 0x61;
+        assert_eq!((e.steps[0].parse)(&r, 0x024f, &p()), Some(Part::level(97)));
+        r[3] = 101;
+        assert_eq!((e.steps[0].parse)(&r, 0x024f, &p()), None, "not capped, unlike the F108 Pro");
+        let fallback = &e.fallback_steps.as_ref().unwrap()[0];
+        assert_eq!(req(fallback)[..4], [0x00, 0xaa, 0x10, 0x18]);
+        assert_eq!(req(fallback).len(), 33);
+        let mut g = vec![0u8; 33];
+        g[0] = 0x55;
+        g[1] = 0x10;
+        g[2] = 0x18;
+        g[25] = 60;
+        g[26] = 1;
+        assert_eq!((fallback.parse)(&g, 0x024f, &p()), Some(Part::new(60, true)));
+        g[26] = 2;
+        assert_eq!((fallback.parse)(&g, 0x024f, &p()), Some(Part::new(60, true)));
+        g[26] = 0;
+        assert_eq!((fallback.parse)(&g, 0x024f, &p()), Some(Part::new(60, false)));
+        assert_eq!((fallback.parse)(&[0x55, 0, 0, 0], 0x024f, &p()), None);
+    }
+
     // test/keyboards-2026-11-27 'GANSS GS3075T: AA 10 18 by name on the SONiX receiver, AULA stays on 20 01'
     #[test]
     fn ganss_by_name_on_the_sonix_receiver() {
@@ -754,23 +926,6 @@ mod tests {
         assert_eq!((rsq.parse)(&pad(&[0x07, 0x05, 0xa1, 0x01, 0x0a, 0x07, 0x8b, 5, 2, 71], 33), 0xe411, &p()), Some(Part::level(71)));
         assert_eq!(get(0x342d, 0xe411, "RSQ_20055_2.4G").name, "Red Square Alumix TKL");
         assert!(entry(0x342d, 0xe411, "Some keyboard").is_none());
-    }
-
-    // test/protocols 'ROG Claymore II asks 12 01 and the 1EA7 receiver answers at register 0x94 or in its heartbeat'
-    #[test]
-    fn the_1ea7_receiver() {
-        let mouse = &get(0x1ea7, 0x0064, "").steps[0];
-        assert_eq!(req(mouse), [0xb5, 0x05, 0, 0, 0, 0, 0, 0]);
-        // The byte TaskbarVitals read is a link flag (#447: Raigor III dumps, 0x40 from empty to full).
-        let no_level = Some(Part::fail("mouse gives no battery level over this receiver"));
-        assert_eq!((mouse.parse)(&[0xb5, 0x05, 0x94, 0x04, 0xff, 0x09, 0x40, 0x38], 0x0064, &p()), no_level);
-        assert_eq!((mouse.parse)(&[0xb5, 0x67, 0x8e, 0x38, 0x89, 0xff, 0x09, 0x40], 0x0064, &p()), no_level);
-        assert_eq!((mouse.parse)(&[0xb5, 0x67, 0x8e, 0x38, 0x89, 0xff, 0x09, 0x00], 0x0064, &p()), Some(OFFLINE));
-        assert_eq!((mouse.parse)(&[0xb5, 0x05, 0x94, 0x04, 0, 0, 0, 0], 0x0066, &p()), Some(OFFLINE));
-        assert_eq!((mouse.parse)(&[0xb5, 0x05, 0x93, 0x04, 0, 0, 63, 0], 0x0064, &p()), None);
-        assert_eq!((mouse.parse)(&[0xb5, 0x67, 1], 0x0064, &p()), None);
-        assert_eq!((mouse.parse)(&[0xb4, 0x67, 0, 0, 0, 0, 0, 0x40], 0x0064, &p()), None);
-        assert_eq!(get(0x1ea7, 0x0066, "").name, "2.4G mouse (1EA7 receiver)");
     }
 
     // test/research-1210.test.js 'HECATE G3 Max (#453), ENDORFY Viro (#401), HUAWEI CD28-S (#319), MSI
@@ -846,7 +1001,8 @@ mod tests {
         reply[63] = 0xa1u8.wrapping_sub(reply[..63].iter().fold(0u8, |a, b| a.wrapping_add(*b)));
         assert_eq!((ogm.parse)(&reply, 0x0728, &p()), Some(Part::level(40)), "15 19: the level at byte 11");
         reply[63] = reply[63].wrapping_add(1);
-        assert_eq!((ogm.parse)(&reply, 0x0728, &p()), None);
+        // an answer's bytes needn't add up (HaloBattery PR #613)
+        assert_eq!((ogm.parse)(&reply, 0x0728, &p()), Some(Part::level(40)));
         // test/mice-2026-11-27: the Darmoshark N5 receiver shares the entry
         assert_eq!(get(0x1915, 0x0723, "").name, "Waizowl OGM 8K");
 
@@ -855,7 +1011,7 @@ mod tests {
         assert_eq!(void.steps.len(), 1);
         assert!(void.wired);
         assert_eq!(void.family.as_deref(), Some("Corsair Void Wireless v2"));
-        assert_eq!(req(&void.steps[0]), pad(&[0x00, 0x02, BRAGI_RECEIVER, BRAGI_GET, 0x0f, 0x00], 65));
+        assert_eq!(req(&void.steps[0]), pad(&[0x02, BRAGI_RECEIVER, BRAGI_GET, 0x0f, 0x00], 64));
         // the receiver target answers from 00; 0x02ee tenths = 75 %
         assert_eq!((void.steps[0].parse)(&[0x01, 0x00, 0x02, 0x00, 0xee, 0x02], 0x2a09, &p()), Some(Part::level(75)));
     }
@@ -909,20 +1065,58 @@ mod tests {
         assert_eq!((fb.parse)(&reply, 0xfefe, &p()), Some(Part::new(77, true)));
     }
 
-    // test/scan-1130 'AJAZZ AK820 Pro dongle 0c45:fdfd: 20 01 with its checksum'
+    // test/check-1219 'AK820 Pro with Jackrabbit firmware (#307): RAW81 HC_CONN first, the stock request as fallback'
     #[test]
-    fn ajazz_ak820_pro_dongle() {
+    fn ajazz_ak820_pro_jackrabbit_raw81_first() {
         let e = get(0x0c45, 0xfdfd, "");
         assert_eq!(e.name, "AJAZZ AK820 Pro (2.4G dongle)");
-        let r = req(&e.steps[0]);
+        assert_eq!(req(&e.fallback_steps.as_ref().unwrap()[0])[1], 32, "stock 20 01 request kept as fallback");
+        assert_eq!(e.steps[0].timeout_ms, Some(400));
+        assert_eq!(crc16_ccitt(b"123456789"), 0x29b1); // Python binascii.crc_hqx(b'123456789', 0xFFFF)
+        for _ in 0..50 {
+            let r = req(&e.steps[0]);
+            assert_eq!((r.len(), r[0]), (33, 0x00));
+            let p = &r[1..];
+            assert_eq!(p[0], 0xc6);
+            assert!(!p.iter().any(|b| RAW81_WINDOW.contains(b)), "no window byte");
+            assert!(!RAW81_WINDOW.contains(&(p.iter().fold(0x81u32, |a, &b| a + u32::from(b)) as u8)));
+            assert_eq!(u16::from_be_bytes([p[4], p[5]]), crc16_ccitt(&[&p[..4], &p[6..]].concat()));
+            let body: Vec<u8> = p[7..].iter().map(|b| b ^ p[6]).collect();
+            assert_eq!(body.len(), 25);
+            assert_eq!(body[..3], [0x13, 0x02, 0x00]);
+            assert!(body[2..].iter().all(|&b| b == 0));
+        }
+        let parse = &e.steps[0].parse;
+        let mut reply = vec![0u8; 32];
+        reply[..3].copy_from_slice(&[0x07, 0x13, 0x02]);
+        reply[5] = 83;
+        reply[24..26].copy_from_slice(&514u16.to_le_bytes());
+        reply[26..28].copy_from_slice(&3888u16.to_le_bytes());
+        reply[30] = 1;
+        assert_eq!(parse(&reply, 0xfdfd, &p()), Some(Fields::new(51, false).with_voltage(3888).into())); // the owner's 51.4 %
+        reply[30] = 2;
+        assert_eq!(parse(&reply, 0xfdfd, &p()).unwrap().fields().unwrap().charging, Some(true));
+        reply[6] = 0x08;
+        assert_eq!(parse(&reply, 0xfdfd, &p()), None, "no battery");
+        assert_eq!(parse(&[0x20, 0x01, 0x00, 0x00], 0xfdfd, &p()), None);
+    }
+
+    // test/scan-1130 'AJAZZ AK820 Pro dongle 0c45:fdfd: 20 01 with its checksum' (the stock request is the
+    // fallback since #307's Jackrabbit read)
+    #[test]
+    fn ajazz_ak820_pro_dongle() {
+        let e0 = get(0x0c45, 0xfdfd, "");
+        assert_eq!(e0.name, "AJAZZ AK820 Pro (2.4G dongle)");
+        let e = &e0.fallback_steps.as_ref().unwrap()[..];
+        let r = req(&e[0]);
         assert_eq!(r.len(), 33);
         assert_eq!(r[..3], [0x00, 0x20, 0x01]);
         assert_eq!(r[32], 0x21, "the sum of the bytes at byte 32");
-        let ch = e.channel.as_ref().unwrap();
+        let ch = e0.channel.as_ref().unwrap();
         assert_eq!(ch.len(), 2);
         assert_eq!((ch[0].interface, ch[0].usage_page, ch[0].usage), (Some(3), Some(0xff60), UsageRule::Any));
         assert_eq!((ch[1].interface, ch[1].usage_page, ch[1].usage), (Some(3), None, UsageRule::Any));
-        let parse = &e.steps[0].parse;
+        let parse = &e[0].parse;
         assert_eq!(parse(&[0x20, 0x01, 0x00, 55], 0xfdfd, &p()), Some(Part::level(55)));
         assert_eq!(parse(&[0x20, 0x00, 0x05, 55], 0xfdfd, &p()), None, "the answer must start 20 01 00");
         assert_eq!(parse(&[0x20, 0x01, 0x00, 180], 0xfdfd, &p()), Some(Part::level(100)));
@@ -931,7 +1125,7 @@ mod tests {
             Some(Part::fail("keyboard gives no battery level over its 2.4 GHz dongle")),
             "level 0, also to AJAZZ's app"
         );
-        assert_eq!(e.steps.len(), 1, "the 02 answer is not read as bars: it said 100 % at 3 and 4 of 5 bars (#314, #334)");
+        assert_eq!(e.len(), 1, "the 02 answer is not read as bars: it said 100 % at 3 and 4 of 5 bars (#314, #334)");
         assert_eq!(parse(&[0, 0, 0, 0], 0xfdfd, &p()), None);
         assert_eq!(req(&get(0x0c45, 0xfefe, "").steps[0]).last(), Some(&33), "the AULA receiver keeps its checksum");
     }
@@ -971,6 +1165,31 @@ mod tests {
             f[13] = b;
             assert_eq!(parse(&f), None);
         }
+    }
+
+    // test/check-1219 'AJAZZ AJ179 V2 cable 248a:5c2e/5d2e/5e2e (#548): same 0x10 request on MI_02, paired with the receiver card'
+    #[test]
+    fn ajazz_aj179_v2_cable_asks_like_the_receiver() {
+        let rx = get(0x249a, 0x5c2f, "");
+        for pid in [0x5c2e, 0x5d2e, 0x5e2e] {
+            let e = get(0x248a, pid, "");
+            assert_eq!(e.name, "AJAZZ AJ179 V2 (cable)");
+            assert!(e.wired);
+            let ch = e.channel.as_ref().unwrap();
+            assert_eq!((ch.len(), ch[0].interface), (1, Some(2)));
+            assert_eq!(req(&e.steps[0]), req(&rx.steps[0]));
+            assert_eq!(req(&e.fallback_steps.as_ref().unwrap()[0]), req(&rx.fallback_steps.as_ref().unwrap()[0]));
+            let mut reply = vec![0u8; 32];
+            reply[0] = 0x10;
+            reply[12] = 1;
+            reply[13] = 58;
+            assert_eq!((e.steps[0].parse)(&reply, pid, &p()), Some(Part::new(58, true)));
+            let id = format!("248a:{pid:04x}");
+            assert!(crate::unconfirmed::IDS.contains(&id.as_str()), "{id}");
+        }
+        let fam = |v: u16, pid: u16| crate::cable::family_of(v, pid, "", Some("tabled")).map(|f| (f.key, f.cable));
+        assert_eq!(fam(0x248a, 0x5d2e), Some(("family:AJAZZ AJ179 V2".to_string(), Some(true))));
+        assert_eq!(fam(0x249a, 0x5c2f), Some(("family:AJAZZ AJ179 V2".to_string(), None)));
     }
 
     // test/ajazz-aj179-v2.test.js 'AJ179 V2: the VALKYRIE VK M3 reply reads 67 %, the status frame is skipped'
@@ -1370,5 +1589,38 @@ mod tests {
         let lite = test_device(0x3537, 0x1040, "XBOX 360 For Windows", &[(0xff7a, 1)]);
         assert!(crate::drivers::table::find(&lite).is_none());
         assert!(!crate::unconfirmed::IDS.contains(&"3537:1040"));
+    }
+
+    // upgrade-electron a89926b: a Nova 2 Lite level above 100 shows as 100, as GameSir Connect does;
+    // 0xFF is still charging
+    #[test]
+    fn gamesir_nova_2_lite_caps_a_level_above_100() {
+        let nova = entries().into_iter().find(|e| e.name == "GameSir Nova 2 Lite").unwrap();
+        let at = |b: u8| {
+            let mut f = vec![0u8; 64];
+            f[0] = 0x01;
+            f[18] = b;
+            (nova.steps[0].parse)(&f, 0x1098, &Default::default())
+        };
+        assert_eq!(at(104), Some(Part::new(100, false)));
+        assert_eq!(at(77), Some(Part::new(77, false)));
+        assert_eq!(at(0xff), Some(Part::charging(true)));
+        assert_eq!(at(0), None);
+    }
+
+    // test/check-1212.test.js 'BEITONG BTP-KP70A dongle 20bc:5130: iControl 02 15 base info, the owner's 84 % (#458)'
+    #[test]
+    fn beitong_btp_kp70a_icontrol_base_info() {
+        let hx = |s: &str| frame(&s.split_whitespace().map(|b| u8::from_str_radix(b, 16).unwrap()).collect::<Vec<u8>>());
+        let found = crate::drivers::table::find(&test_device(0x20bc, 0x5130, "", &[(0x00ff, 0x03)])).expect("an entry");
+        assert!(found.name.contains("KP70A"));
+        assert_eq!(found.kind, "controller");
+        let [step] = &found.steps[..] else { panic!("one step") };
+        assert_eq!(req(step)[..3], [0x02, 0x15, 0x00]);
+        assert_eq!(step.timeout_ms, Some(2000));
+        assert_eq!((step.parse)(&hx("02 15 54 00 50 01 01 f0 0f 00 00 f2 ab e7"), 0, &p()), Some(Part::new(84, false)));
+        assert_eq!((step.parse)(&hx("02 15 32 00 01"), 0, &p()), Some(Part::new(50, true)));
+        assert_eq!((step.parse)(&hx("02 21 00 12 02 45 58 e7"), 0, &p()), None);
+        assert!(crate::unconfirmed::IDS.contains(&"20bc:5130"));
     }
 }

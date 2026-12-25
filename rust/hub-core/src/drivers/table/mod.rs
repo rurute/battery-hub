@@ -96,9 +96,17 @@ pub struct Fields {
     pub charging: Option<bool>,
     pub voltage_mv: Option<u32>,
     pub scratch: Vec<(&'static str, i64)>,
+    /// Noted, not the answer: the step merges these fields into the reading its parser sees and keeps
+    /// listening (JS: a parser that writes `reading._x` and returns null).
+    pub keep_listening: bool,
 }
 
 impl Fields {
+    /// JS `reading._key = value; return null`: remembered for the step's next frames, which it keeps
+    /// reading.
+    pub fn note(key: &'static str, value: i64) -> Self {
+        Fields { scratch: vec![(key, value)], keep_listening: true, ..Default::default() }
+    }
     pub fn level(capacity: u8) -> Self {
         Fields { capacity: Some(capacity), ..Default::default() }
     }
@@ -222,6 +230,9 @@ pub struct Step {
     pub tries: Option<u32>,
     /// `timeoutMs` (default 1500).
     pub timeout_ms: Option<u64>,
+    /// `optional: true`: the step may stay unanswered or be refused; what the other steps read still
+    /// counts.
+    pub optional: bool,
 }
 
 impl Default for Step {
@@ -239,6 +250,7 @@ impl Default for Step {
             wait_ms: None,
             tries: None,
             timeout_ms: None,
+            optional: false,
         }
     }
 }
@@ -257,6 +269,7 @@ impl Step {
             wait_ms: None,
             tries: None,
             timeout_ms: None,
+            optional: false,
         }
     }
 
@@ -316,6 +329,12 @@ impl Step {
     /// Sets `timeoutMs`.
     pub fn with_timeout(mut self, timeout_ms: u64) -> Self {
         self.timeout_ms = Some(timeout_ms);
+        self
+    }
+
+    /// `optional: true`.
+    pub fn optional(mut self) -> Self {
+        self.optional = true;
         self
     }
 
@@ -475,6 +494,23 @@ pub fn find(device: &LogicalDevice) -> Option<&'static Entry> {
     find_in(devices(), device)
 }
 
+/// table.js `iconKind(logicalDevice)`: the card's icon type for a device this table reads (issue
+/// #499: an AULA F75 dongle named "2.4G ..." got the plug icon); `None` when the entry says nothing
+/// the icons know. (upgrade-electron 0e45be5)
+pub fn icon_kind(device: &LogicalDevice) -> Option<&'static str> {
+    const ICON_KINDS: [&str; 4] = ["mouse", "keyboard", "headset", "controller"];
+    find(device).map(|e| e.kind).filter(|k| ICON_KINDS.contains(k))
+}
+
+/// The device type a table entry knows, for devices the table reader reads (main.js `tableKindOf`).
+pub fn table_kind_of(device: &LogicalDevice) -> Option<&'static str> {
+    if crate::drivers::detect(device).is_some_and(|d| d.id() == "tabled") {
+        icon_kind(device)
+    } else {
+        None
+    }
+}
+
 /// `find` over any list of entries (tests, and the entry runs before they join `DEVICES`).
 pub fn find_in<'a>(entries: &'a [Entry], device: &LogicalDevice) -> Option<&'a Entry> {
     entries.iter().find(|e| {
@@ -486,11 +522,84 @@ pub fn find_in<'a>(entries: &'a [Entry], device: &LogicalDevice) -> Option<&'a E
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     use crate::device::test_device;
 
+    fn rules_json(rules: &[Rule]) -> serde_json::Value {
+        let one = |r: &Rule| {
+            let usage = match r.usage {
+                UsageRule::Any => json!("any"),
+                UsageRule::Absent => json!("none"),
+                UsageRule::Is(u) => json!(u),
+            };
+            json!({ "page": r.usage_page, "usage": usage, "interface": r.interface, "path": r.path.as_ref().map(Regex::as_str) })
+        };
+        rules.iter().map(one).collect()
+    }
+
+    fn steps_json(steps: &[Step]) -> serde_json::Value {
+        let one = |s: &Step| {
+            let request = match &s.request {
+                Request::None => json!(null),
+                Request::Bytes(b) => json!(b),
+                made => {
+                    let (a, b) = (made.build(&Partial::default()), made.build(&Partial::default()));
+                    if a != b { json!("changes") } else { a.map_or(json!("skipped"), |a| json!(a)) }
+                }
+            };
+            let via = match s.via {
+                Via::Exchange => "exchange",
+                Via::Feature => "feature",
+                Via::FeatureInput => "feature-input",
+            };
+            json!({
+                "via": via, "request": request, "noReply": s.no_reply, "reportId": s.report_id, "reportIds": s.report_ids, "length": s.length,
+                "wait": s.wait_ms.unwrap_or(50), "tries": s.tries.filter(|t| *t != 0).unwrap_or(4), "timeout": s.timeout_ms.filter(|t| *t != 0).unwrap_or(1500),
+                "optional": s.optional,
+            })
+        };
+        steps.iter().map(one).collect()
+    }
+
+    /// Every entry says what the Electron app's table says, in the same order: ids, collections,
+    /// requests and times (the parsers have tests of their own). electron-table.json is written by
+    /// rust/scripts/export-table.js; run it with every port of a table change.
+    #[test]
+    fn the_table_is_the_electron_apps() {
+        let theirs: Vec<serde_json::Value> = serde_json::from_str(include_str!("electron-table.json")).unwrap();
+        let mut wrong = Vec::new();
+        for (i, (js, e)) in theirs.iter().zip(devices()).enumerate() {
+            let ours = json!({
+                "name": e.name, "family": e.family, "kind": e.kind, "vendorId": e.vendor_id, "productIds": e.product_ids,
+                "product": e.product.as_ref().map(Regex::as_str), "wired": e.wired, "channel": e.channel.as_deref().map(rules_json),
+                "steps": steps_json(&e.steps), "fallbackSteps": e.fallback_steps.as_deref().map(steps_json),
+                "fallbackOnRefusal": e.fallback_on_refusal,
+                "wake": e.wake.as_ref().map(|w| json!({ "channel": rules_json(&w.channel), "request": w.request, "wait": w.wait_ms.unwrap_or(200) })),
+            });
+            for (key, js) in js.as_object().unwrap() {
+                if &ours[key] != js {
+                    wrong.push(format!("#{i} {}: {key}\n  electron {js}\n  rust     {}", e.name, ours[key]));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} differences:\n{}", wrong.len(), wrong.join("\n"));
+        assert_eq!(theirs.len(), devices().len());
+    }
+
     fn named(vendor_id: u16, product_id: u16, product: &str) -> LogicalDevice {
         test_device(vendor_id, product_id, product, &[(0xff60, 0x61)])
+    }
+
+    // test/check-1212.test.js 'a device the table reads gets its entry's type for the icon (#499)'
+    #[test]
+    fn a_device_the_table_reads_gets_its_entrys_type_for_the_icon() {
+        let kb = devices().iter().find(|e| e.kind == "keyboard" && e.product.is_none()).unwrap();
+        assert_eq!(icon_kind(&named(kb.vendor_id, kb.product_ids[0], "2.4G Dongle")), Some("keyboard"));
+        let mouse = devices().iter().find(|e| e.kind == "mouse" && e.product.is_none()).unwrap();
+        assert_eq!(icon_kind(&named(mouse.vendor_id, mouse.product_ids[0], "")), Some("mouse"));
+        assert_eq!(icon_kind(&named(0x1234, 0x5678, "")), None);
     }
 
     // test/tabled.test.js 'a product-gated entry only claims a device with that name', on entries

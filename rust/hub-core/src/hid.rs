@@ -17,12 +17,13 @@
 //! it with a time limit, as the Electron app's PowerShell helpers did. They never touch the
 //! long-lived handles.
 //!
-//! Everything here runs on the thread that owns the `Hid` (the poller thread).
+//! Everything here runs on the thread that owns the `Hid` (reader.rs's worker).
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
 
 use hidapi::{HidApi, HidDevice, HidError};
 
@@ -45,6 +46,26 @@ pub const ERR_GET_FEATURE: &str = "could not get feature report from device";
 pub const ERR_SEND_FEATURE: &str = "could not send feature report to device";
 /// HidD_SetOutputReport failed (the Electron app did this through PowerShell).
 pub const ERR_SEND_OUTPUT: &str = "could not send output report to device";
+/// The time for this read is up ([`Hid::set_deadline`]): what hid-client.js `call` gave up with.
+pub const ERR_TIMED_OUT: &str = "readBattery timed out";
+
+/// hidapi keeps one error text for the whole process and replaces it on every listing and open, so
+/// two threads doing that at once could free it twice.
+static LIST_OR_OPEN: Mutex<()> = Mutex::new(());
+
+/// Wait for the turn to list or open. A thread stuck in there never gives it back, so after 2 s it
+/// goes on without.
+fn list_or_open() -> Option<MutexGuard<'static, ()>> {
+    let since = Instant::now();
+    loop {
+        match LIST_OR_OPEN.try_lock() {
+            Ok(turn) => return Some(turn),
+            Err(TryLockError::Poisoned(p)) => return Some(PoisonError::into_inner(p)),
+            Err(TryLockError::WouldBlock) if since.elapsed() > Duration::from_secs(2) => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+}
 
 /// Where generation numbers come from: one counter for the whole process, so a number is never
 /// given twice, not even by two `Hid`s (the poller's and the MCHOSE reader's).
@@ -53,17 +74,43 @@ static GENERATIONS: AtomicU64 = AtomicU64::new(0);
 pub struct Hid {
     api: HidApi,
     sessions: Sessions<HidDevice>,
+    deadline: Option<Instant>,
+    /// The Windows container id of each path without a serial number seen so far. Kept, so a
+    /// device's id can't change because Windows once didn't say.
+    containers: HashMap<CString, String>,
 }
 
 impl Hid {
     pub fn new() -> Res<Self> {
+        let _turn = list_or_open();
         let api = HidApi::new().map_err(|e| format!("HID unavailable: {e}"))?;
-        Ok(Hid { api, sessions: Sessions::default() })
+        Ok(Hid { api, sessions: Sessions::default(), deadline: None, containers: HashMap::new() })
+    }
+
+    /// The time by which the work in progress has to be done. After it every call that needs the
+    /// device fails with [`ERR_TIMED_OUT`], and a read that would wait past it waits less. The open
+    /// handles are left as they are.
+    pub fn set_deadline(&mut self, at: Option<Instant>) {
+        self.deadline = at;
+    }
+
+    /// What is left until the deadline (`None`: no deadline), or [`ERR_TIMED_OUT`].
+    fn time_left(&self) -> Res<Option<Duration>> {
+        time_left(self.deadline, Instant::now())
+    }
+
+    /// The collections of one product (or of all a maker's, with `product_id` 0) with their usage
+    /// pages: quicker than [`Hid::list`], as only these are opened for their names.
+    pub fn paths_of(&mut self, vendor_id: u16, product_id: u16) -> Res<Vec<(CString, u16)>> {
+        let _turn = list_or_open();
+        self.api.reset_devices().and_then(|()| self.api.add_devices(vendor_id, product_id)).map_err(|e| format!("could not list HID devices: {e}"))?;
+        Ok(self.api.device_list().map(|d| (d.path().to_owned(), d.usage_page())).collect())
     }
 
     /// Every HID device connected now, grouped into logical devices (catalog.js
     /// listLogicalDevices). Lightspeed receivers are split by drivers::lightspeed afterwards.
     pub fn list(&mut self) -> Res<Vec<LogicalDevice>> {
+        let _turn = list_or_open();
         self.api.refresh_devices().map_err(|e| format!("could not list HID devices: {e}"))?;
         let raw: Vec<RawInfo> = self
             .api
@@ -80,12 +127,22 @@ impl Hid {
                 interface: i.interface_number(),
             })
             .collect();
-        Ok(device::group(raw))
+        let containers = &mut self.containers;
+        Ok(device::group(raw, |path| {
+            if let Some(known) = containers.get(path) {
+                return Some(known.clone());
+            }
+            let id = crate::system::container_of_path(&path.to_string_lossy())?;
+            containers.insert(path.to_owned(), id.clone());
+            Some(id)
+        }))
     }
 
     /// Open the collection if it isn't open yet (session.js acquire).
     pub fn acquire(&mut self, path: &CStr) -> Res<()> {
+        self.time_left()?;
         if self.sessions.dev(path).is_none() {
+            let _turn = list_or_open();
             let dev = self.api.open_path(path).map_err(|_| cannot_open(path))?;
             self.sessions.open(path, dev);
         }
@@ -114,6 +171,7 @@ impl Hid {
     /// The next input report (report id first), or an empty vec if none came within `timeout_ms`
     /// (session.js read). A failed read closes the handle: it leaves no read pending.
     pub fn read(&mut self, path: &CStr, timeout_ms: i32) -> Res<Vec<u8>> {
+        let timeout_ms = clamp_wait(timeout_ms, self.time_left()?);
         let mut buf = vec![0u8; READ_BUFFER];
         let result = self.handle(path)?.read_timeout(&mut buf, timeout_ms);
         match result {
@@ -148,7 +206,8 @@ impl Hid {
     }
 
     /// session.js write: an output report, `bytes[0]` the report id (0 for unnumbered); a failed
-    /// one drops the handle, since it usually means the device was unplugged. hidapi pads a short
+    /// one drops the handle, since it usually means the device was unplugged; one Windows refused
+    /// for its form ([`refused_form`]) doesn't. hidapi pads a short
     /// write to the collection's report length; a longer one is refused by Windows.
     ///
     /// hidapi waits 1 s for the device to take the report and then gives up without cancelling
@@ -171,7 +230,7 @@ impl Hid {
             if write_left_running(&e) {
                 self.sessions.write_left_running(path);
             }
-            if !keep {
+            if !keep && !refused_form(&e) {
                 self.sessions.drop_handle(path);
             }
             ERR_WRITE.to_string()
@@ -200,8 +259,8 @@ impl Hid {
                 buf.truncate(n);
                 Ok(buf)
             }
-            Err(_) => {
-                if !keep {
+            Err(e) => {
+                if !keep && !refused_form(&e) {
                     self.sessions.drop_handle(path);
                 }
                 Err(ERR_GET_FEATURE.to_string())
@@ -212,8 +271,10 @@ impl Hid {
     /// Send a feature report; `bytes[0]` is the report id. A failure drops the handle.
     pub fn send_feature_report(&mut self, path: &CStr, bytes: &[u8]) -> Res<()> {
         let result = self.handle(path)?.send_feature_report(bytes);
-        result.map_err(|_| {
-            self.sessions.drop_handle(path);
+        result.map_err(|e| {
+            if !refused_form(&e) {
+                self.sessions.drop_handle(path);
+            }
             ERR_SEND_FEATURE.to_string()
         })
     }
@@ -226,7 +287,8 @@ impl Hid {
     /// [`OUTPUT_REPORT_LIMIT`]. So whatever happens, the handle the caller reads on, and the
     /// input reports queued on it, are left alone; the reply arrives as an input report there.
     pub fn send_output_report(&self, path: &CStr, bytes: &[u8]) -> Res<()> {
-        OwnHandle::open(path, OUTPUT_REPORT_LIMIT)
+        let limit = self.time_left()?.map_or(OUTPUT_REPORT_LIMIT, |left| left.min(OUTPUT_REPORT_LIMIT));
+        OwnHandle::open(path, limit)
             .and_then(|mut own| own.send_output_report(bytes))
             .map_err(|_| ERR_SEND_OUTPUT.to_string())
     }
@@ -237,7 +299,29 @@ impl Hid {
     /// then is cancelled, see [`OwnHandle`]). Returns the whole buffer, report id at [0], as the
     /// script printed it.
     pub fn get_input_report(&self, path: &CStr, report_id: u8, length: usize, limit: Duration) -> Result<Vec<u8>, OwnFailure> {
+        let limit = match self.time_left() {
+            Ok(left) => left.map_or(limit, |left| left.min(limit)),
+            Err(_) => return Err(OwnFailure::TimedOut),
+        };
         OwnHandle::open(path, limit)?.get_input_report(report_id, length)
+    }
+}
+
+fn time_left(deadline: Option<Instant>, now: Instant) -> Res<Option<Duration>> {
+    match deadline {
+        Some(at) if now >= at => Err(ERR_TIMED_OUT.to_string()),
+        at => Ok(at.map(|at| at - now)),
+    }
+}
+
+/// A read's wait (`-1`: for ever) kept within what is left.
+fn clamp_wait(timeout_ms: i32, left: Option<Duration>) -> i32 {
+    let Some(left) = left else { return timeout_ms };
+    let left = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+    if timeout_ms < 0 {
+        left
+    } else {
+        timeout_ms.min(left)
     }
 }
 
@@ -250,6 +334,14 @@ fn cannot_open(path: &CStr) -> String {
 /// cancelling it. Any other failure is WriteFile refusing it outright.
 fn write_left_running(e: &HidError) -> bool {
     matches!(e, HidError::HidApiError { message } if message.starts_with("hid_write/WaitForSingleObject"))
+}
+
+/// Whether Windows refused a report for its form: a length or report id this collection doesn't
+/// have (ERROR_INVALID_PARAMETER, ERROR_INVALID_FUNCTION). The device is there and the handle is
+/// good. Dropping it then lost the reports queued on it, and with a read pending it could only be
+/// parked: one more handle open for ever at every poll of a device that takes the second form.
+fn refused_form(e: &HidError) -> bool {
+    matches!(e, HidError::HidApiError { message } if message.contains("(0x00000057)") || message.contains("(0x00000001)"))
 }
 
 /// One open handle, and the I/O that may still be running on it.
@@ -370,6 +462,23 @@ mod tests {
     }
 
     #[test]
+    fn past_the_deadline_nothing_is_asked_and_a_wait_ends_at_it() {
+        let now = Instant::now();
+        let s = Duration::from_secs(1);
+        assert_eq!(time_left(None, now), Ok(None));
+        assert_eq!(time_left(Some(now + s), now), Ok(Some(s)));
+        assert_eq!(time_left(Some(now), now), Err(ERR_TIMED_OUT.into()));
+        assert_eq!(time_left(Some(now), now + s), Err(ERR_TIMED_OUT.into()));
+        assert_eq!(clamp_wait(3000, None), 3000);
+        assert_eq!(clamp_wait(3000, Some(s)), 1000);
+        assert_eq!(clamp_wait(200, Some(s)), 200);
+        assert_eq!(clamp_wait(0, Some(s)), 0);
+        assert_eq!(clamp_wait(-1, Some(s)), 1000);
+        // shown and counted like any device that didn't answer
+        assert!(crate::diagnostics::is_expected_failure(ERR_TIMED_OUT, true));
+    }
+
+    #[test]
     fn a_handle_that_replaces_a_parked_one_has_no_read_pending() {
         let log = Log::default();
         let mut s = Sessions::default();
@@ -431,6 +540,21 @@ mod tests {
     }
 
     #[test]
+    fn only_a_report_refused_for_its_form_keeps_the_handle() {
+        let e = |m: &str| HidError::HidApiError { message: m.into() };
+        assert!(refused_form(&e("WriteFile: (0x00000057) The parameter is incorrect.")));
+        assert!(refused_form(&e("HidD_SetFeature: (0x00000001) Incorrect function.")));
+        for gone in [
+            "WriteFile: (0x0000048F) The device is not connected.",
+            "WriteFile: (0x0000001F) A device attached to the system is not functioning.",
+            "hid_write/WaitForSingleObject: (0x000003E5) Overlapped I/O operation is in progress.",
+        ] {
+            assert!(!refused_form(&e(gone)), "{gone}");
+        }
+        assert!(!refused_form(&HidError::HidApiErrorEmpty));
+    }
+
+    #[test]
     fn dropping_parks_the_busy_handles_and_closes_the_rest() {
         let log = Log::default();
         let mut s = Sessions::default();
@@ -473,6 +597,23 @@ mod tests {
     /// On this PC's DualSense (054c:0ce6), the first question of the inspector's sweep: feature
     /// report 1 in an 8-byte buffer, which its gamepad collection refuses. The keeping variant
     /// leaves the handle open; session.js's drops it.
+    /// `cargo test -p hub-core -- --ignored --nocapture lists_the_connected`: the ids of what is
+    /// connected, to compare with the Electron app's, and what the container ids cost.
+    #[test]
+    #[ignore = "lists this PC's devices"]
+    fn lists_the_connected_devices() {
+        let mut hid = Hid::new().unwrap();
+        let first = hid.list().unwrap();
+        for d in &first {
+            println!("ID {}|{}", d.id, d.channels.len());
+        }
+        let bare: Vec<String> = first.iter().filter(|d| d.serial.is_empty()).flat_map(|d| &d.channels).map(|c| c.path_str()).collect();
+        let started = Instant::now();
+        let found = bare.iter().filter(|p| crate::system::container_of_path(p).is_some()).count();
+        println!("{found} of {} paths without a serial have a container id, asked in {:?}", bare.len(), started.elapsed());
+        assert_eq!(hid.list().unwrap().iter().map(|d| &d.id).collect::<Vec<_>>(), first.iter().map(|d| &d.id).collect::<Vec<_>>());
+    }
+
     #[test]
     #[ignore = "needs the DualSense connected"]
     fn a_refused_feature_report_keeps_or_drops_the_handle() {
