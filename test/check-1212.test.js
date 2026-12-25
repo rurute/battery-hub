@@ -167,7 +167,7 @@ test('HS6209 receivers (FFB5): command 01 gives the percent at byte 3, the link 
     assert.strictEqual(detectDriver({ vendorId: v, productId: p, channels: ffb5 }).id, 'hs6209', `${v.toString(16)}:${p.toString(16)}`);
   }
   assert.strictEqual(h.matches({ vendorId: 0x1ea7, productId: 0x0064, channels: [{ usagePage: 0x01, usage: 0x02 }] }), false);
-  assert.deepStrictEqual(h.parseFrame([0xb5, 0x01, 0x01, 56, 27, 2, 14, 40]), { capacity: 56, charging: false }); // PopGo sample
+  assert.deepStrictEqual(h.parseFrame([0xb5, 0x01, 0x01, 56, 27, 2, 14, 40]), { capacity: 56 }); // PopGo sample; nothing in it says charging
   assert.strictEqual(h.parseFrame([0xb5, 0x01, 0x01, 0, 0, 0, 0, 0]), null);
   assert.deepStrictEqual(h.parseFrame([0xb5, 0x67, 0x8e, 0x38, 0x89, 0xff, 0x09, 0x40]), { link: 0x40 });
   assert.ok(require('../src/main/hid/unconfirmed').IDS.has('145f:0326'));

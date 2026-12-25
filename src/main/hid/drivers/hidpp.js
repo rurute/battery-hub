@@ -113,7 +113,9 @@ function parseVoltage(p) {
 const SHORT = 0x10;
 const SHORT_LENGTH = 7;
 const READ_SHORT_REGISTER = 0x81;
-const OLD_LEVELS = { 7: 90, 5: 50, 3: 20, 1: 5 };
+const OLD_LEVELS = { 7: 90, 6: 50, 5: 50, 4: 20, 3: 20, 2: 5, 1: 5 };
+const OLD_CHARGING = new Set([0x21, 0x24, 0x25]); // charging, fast, slow (Linux hidpp10_battery_status_map_status)
+const OLD_FULL = new Set([0x22, 0x26]); // full, topping up; 0x23 is a charging error
 const INVALID_ADDRESS = 0x02; // HID++ 1.0 error: this device has no such register
 
 function parseCharge(p) {
@@ -123,8 +125,8 @@ function parseCharge(p) {
 }
 
 function parseLevel(p) {
-  const full = (p[1] & 0x22) === 0x22;
-  return { capacity: full ? 100 : OLD_LEVELS[p[0]] || 0, charging: (p[1] & 0x21) === 0x21 || full };
+  const full = OLD_FULL.has(p[1]);
+  return { capacity: full ? 100 : OLD_LEVELS[p[0]] || 0, charging: OLD_CHARGING.has(p[1]) || full };
 }
 
 const REGISTERS = [
@@ -212,13 +214,15 @@ async function findRoute(channel, logicalDevice) {
   throw failure;
 }
 
-async function readRoute(channel, route) {
+const lastLevels = new Map(); // route key -> the last level: many devices report 0 (unknown) while they charge
+async function readRoute(channel, route, key) {
   const params = route.via
     ? await readRegister(route.via, route.device, route.register)
     : await call(channel, route.device, route.index, route.entry.fn);
   const reading = route.entry.parse(params);
-  if (!reading.capacity) throw new Error('waiting for device to report');
-  return reading;
+  if (reading.capacity) { lastLevels.set(key, reading.capacity); return reading; }
+  if (reading.charging && lastLevels.has(key)) return { ...reading, capacity: lastLevels.get(key) };
+  throw new Error('waiting for device to report');
 }
 
 async function readBattery(logicalDevice) {
@@ -238,7 +242,7 @@ async function readOn(channel, logicalDevice) {
   }
   if (known) {
     try {
-      return await readRoute(channel, known);
+      return await readRoute(channel, known, key);
     } catch (e) {
       routes.delete(key); // a device can move slot or wake with other firmware
       if (!isOutcome(e)) throw e;
@@ -248,7 +252,7 @@ async function readOn(channel, logicalDevice) {
   const route = await findRoute(channel, logicalDevice);
   routes.set(key, route);
   try {
-    return await readRoute(channel, route);
+    return await readRoute(channel, route, key);
   } catch (e) {
     routes.delete(key);
     throw e;

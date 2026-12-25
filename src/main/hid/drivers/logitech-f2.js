@@ -21,6 +21,7 @@ const SOFTWARE_ID = 0x0b; // keeps the replies apart from G HUB's
 const HEADER = [0xf2, 0x01, 0x05, 0x1e, 0xfa, 0x82, 0x40, 0xce, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00];
 const BATTERY_FEATURE = [0x01, 0x04];
 const REPLY_MS = 1000;
+const NO_SUCH_FEATURE = 0x05;
 const READ_SLICE_MS = 100;
 
 const channelOf = (d) => d.channels.find((c) => c.usagePage === 0xff03 && c.usage === 0x01) || null;
@@ -39,7 +40,7 @@ function replyTo(r, index, fn) {
   const m = r.slice(HEADER.length);
   const fnsw = (fn << 4) | SOFTWARE_ID;
   if (m[0] === index && m[1] === fnsw) return { data: m.slice(2) };
-  if (m[0] === 0xff && m[1] === index && m[2] === fnsw) return { error: true };
+  if (m[0] === 0xff && m[1] === index && m[2] === fnsw) return { error: true, code: m[3] };
   return null;
 }
 
@@ -65,6 +66,7 @@ async function readBattery(logicalDevice) {
   const dev = await session.acquire(channel.path);
   const feature = await call(channel, dev, 0x00, 0, BATTERY_FEATURE);
   if (!feature) throw new Error('headset is not answering');
+  if (feature.error && feature.code !== NO_SUCH_FEATURE) throw new Error('headset is off');
   if (feature.error || !feature.data[0]) throw new Error('headset has no battery feature');
   const battery = await call(channel, dev, feature.data[0], 0, []);
   if (!battery || battery.error) throw new Error('headset is off');

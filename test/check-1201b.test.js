@@ -8,7 +8,7 @@ const entry = (vendorId, productId, product) => table.find({ vendorId, productId
 const frame = (bytes) => pad(bytes, 64);
 
 test('ROG Delta II reads CC 12 07 byte 6 and CC 12 08 byte 5, as G-Helper does', () => {
-  for (const pid of [0x1afa, 0x1d41, 0x1b84, 0x1ad3]) assert.equal(entry(0x0b05, pid).name, 'ASUS ROG Delta II, Pelta, Cetra SpeedNova');
+  for (const pid of [0x1afa, 0x1d41, 0x1b84]) assert.equal(entry(0x0b05, pid).name, 'ASUS ROG Delta II, Pelta');
   const delta = entry(0x0b05, 0x1afa);
   assert.deepEqual(delta.steps[0].request.slice(0, 4), [0xcc, 0x12, 0x07, 0x00]);
   assert.equal(delta.steps[0].request.length, 64);

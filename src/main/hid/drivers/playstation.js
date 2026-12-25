@@ -49,6 +49,8 @@ function parseDualShock4(frame, bluetooth, adapter = false) {
   const status = frame[bluetooth ? 32 : 30];
   const units = status & 0x0f;
   const cable = !!(status & 0x10);
+  // A real one on USB is on its cable, so bit 4 is set. A copy on its own dongle leaves the byte at 0.
+  if (!bluetooth && !adapter && status === 0) return { noLevel: true };
   if (!cable) return { capacity: level(Math.min(units, 10)), charging: false };
   if (units <= 10) return { capacity: level(units), charging: true };
   if (units === 11) return { capacity: 100, charging: true };
@@ -69,6 +71,7 @@ async function readBattery(logicalDevice) {
     if (frame.length === 0) continue;
     const reading = parse(frame, bluetooth, logicalDevice.productId === ADAPTER);
     if (reading && reading.off) throw new Error('device is off');
+    if (reading && reading.noLevel) throw new Error('controller gives no battery level over this connection');
     if (reading) return reading;
     if (bluetooth && frame[0] === 0x01 && !askedForFullReport) {
       askedForFullReport = true;

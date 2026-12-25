@@ -31,7 +31,7 @@ const SONIX_INFO_STEPS = [
   {
     request: ajazzInfoRequest(0, false),
     parse: (f) => (f.length > 26 && f[0] === 0x55 && f[1] === 0x10 && f[3] === 0 && f[4] === 0 && f[25] >= 1 && f[25] <= 100
-      ? { capacity: f[25], charging: f[26] === 1 } : null),
+      ? { capacity: f[25], charging: f[26] === 1 || f[26] === 2 } : null),
   },
   // the second packet, as AJAZZ's driver asks for it too; nothing in it is needed
   { request: ajazzInfoRequest(24, true), parse: (f) => (f[0] === 0x55 && f[1] === 0x10 && f[3] === 24 ? {} : null) },
@@ -103,17 +103,26 @@ const STEELSERIES = 0x1038;
 const NOVA_CHANNEL = { usagePage: 0xffc0, usage: 0x01, interface: 3 };
 const NOVA_DISCRETE_LEVELS = new Set([0x2202, 0x2206, 0x220a, 0x223a, 0x227a, 0x22a4]); // reports 0-4
 
+// The dongles also push messages of their own (B9 link, BB, B7) on some models, so an answer must repeat
+// its question. The link byte of B0 is 3 with the headset on; with it off the dongle repeats the last level.
 function novaWireless(f) { // Nova 3P, Nova 5: byte 1 = link, 3 = percent, 4 = charging
-  if (f.length < 5) return null;
-  if (f[1] === 0x02) return OFFLINE;
+  if (f.length < 5 || f[0] !== 0xb0) return null;
+  if (f[1] !== 0x03) return OFFLINE;
   return { capacity: clampPercent(f[3]), charging: f[4] === 0x01 };
 }
 
 function nova7(f, productId) {
-  if (f.length < 4) return null;
-  if (f[3] === 0x00) return OFFLINE;
+  if (f.length < 4 || f[0] !== 0xb0) return null;
+  if (f[1] === 0x01 || f[1] === 0x02 || f[3] === 0x00) return OFFLINE;
   const capacity = NOVA_DISCRETE_LEVELS.has(productId) ? scale(f[2], 0, 4) : clampPercent(f[2]);
   return { capacity, charging: f[3] === 0x01 || f[3] === 0x02 };
+}
+
+function arctis7Level() {
+  return {
+    request: [0x06, 0x18],
+    parse: (f) => (f.length < 3 || f[0] !== 0x06 || f[1] !== 0x18 ? null : f[2] === 0 ? OFFLINE : { capacity: clampPercent(f[2]) }),
+  };
 }
 
 // ---- Logitech headsets: HID++ long report asking for the battery voltage ----
@@ -142,7 +151,7 @@ function hidppVoltageStep(command, points) {
   return {
     request: pad([0x11, 0xff, ...command], 20),
     parse(f) {
-      if (f.length < 7 || f[0] !== 0x11) return null;
+      if (f.length < 7 || (f[0] !== 0x11 && f[0] !== 0x10)) return null;
       // HeadsetControl reads an error answer as the headset being offline. Answers and errors
       // repeat the request's feature index and function, which keeps out G HUB's traffic.
       if (f[2] === 0xff) return f[3] === command[0] && f[4] === command[1] ? OFFLINE : null;
@@ -160,6 +169,29 @@ const KINGSTON = 0x0951;
 const CLOUD_FLIGHT_CHARGING_MV = 0x100b;
 const CLOUD_FLIGHT_CURVE = curve([3975, 3900, 3800, 3700, 3648, 0], [100, 80, 50, 25, 8, 0]);
 
+// Charging answers of HyperX's dongles: 1 charging, 2 full. A 0 looks the same as our own question
+// handed back, so it isn't taken for an answer and charging stays unknown.
+const hyperxCharging = (state) => (state === 1 ? { charging: true } : state === 2 ? { charging: false } : null);
+
+// Cloud III and Cloud II Core: 66 89 gives <mV hi> <mV lo> <level> at bytes 2-4. While the headset is
+// asleep or off the dongle answers 66 89 00 00 00 (issue #601), and it can send the same frame before the
+// real answer, so it is skipped: with nothing after it the headset isn't answering. 66 8A asks for charging.
+function hyperxCloud3Steps() {
+  return [
+    {
+      request: pad([0x66, 0x89], 52),
+      parse: (f) => (f.length < 5 || f[0] !== 0x66 || f[1] !== 0x89 || (!f[2] && !f[3] && !f[4]) ? null
+        : f[4] > 100 ? OFFLINE : { capacity: f[4] }),
+    },
+    {
+      request: pad([0x66, 0x8a], 52), optional: true, timeoutMs: 400,
+      parse: (f) => (f.length < 3 || f[0] !== 0x66 || (f[1] !== 0x8a && f[1] !== 0x0c) ? null : hyperxCharging(f[2])),
+    },
+  ];
+}
+
+// The Cloud II's level answer has the cell's millivolts at bytes 5-6; all zero is no reading.
+const cloud2Level = (f) => ((!f[5] && !f[6] && !f[7]) || f[7] > 100 ? null : { capacity: f[7] });
 function cloud2Step(command, parse, length = 52) {
   return {
     request: pad([0x06, 0xff, 0xbb, command, 0x00], length),
@@ -194,7 +226,7 @@ function bragiStep(prefix, target, property, parse) {
     },
   };
 }
-const bragiBattery = (value) => (value >= 1 && value <= 1000 ? { capacity: clampPercent(Math.round(value / 10)) } : null);
+const bragiBattery = (value) => (value >= 10 && value <= 1000 ? { capacity: clampPercent(Math.round(value / 10)) } : null);
 
 // OpenLinkHub's framing for Corsair mouse and keyboard dongles and for those devices on their cable
 // (slipstream, k65plusWdongle and the *WU packages: transfer(), getBatterLevel()): 00 <target> 02
@@ -235,6 +267,11 @@ function aeroxBattery(f) {
   if (level < 0 || level > 100) return OFFLINE;
   return { capacity: level, charging: !!(f[1] & 0x80) };
 }
+// A mouse's answer repeats its command; 40 FF is the dongle saying the mouse is away (rivalcfg #187).
+// The rest is SteelSeries GG's own traffic on the same channel: 61 .. and AA .. answers, <command> 00 acks
+// (steel-mouse issue 23, OpenMouse docs/steelseries-testing.md).
+const aeroxMouse = (echo) => (f) => (f.length < 2 ? null
+  : f[0] === 0x40 && f[1] === 0xff ? OFFLINE : f[0] !== echo ? null : aeroxBattery(f));
 
 // Domain 0x80 asks a receiver for the headset behind it; 0x00 asks a headset on its own cable.
 function razerHeadsetRequest(command, domain = 0x80) {
@@ -245,10 +282,10 @@ function razerHeadsetRequest(command, domain = 0x80) {
 
 // Razer's AudioValkyrie headsets (BlackShark V3 family): class 0x21 forwarded by the dongle (byte 9 = 0x80),
 // reply 02 02 60 00 00 00 05 00 00 80 21 <01 reply | 02 push> 01 <level>; 0xff = the radio link isn't up.
-function blackSharkV3Battery() {
+function blackSharkV3Battery(domain = 0x80) {
   return {
-    request: razerHeadsetRequest(0x21),
-    parse: (f) => (f.length < 14 || f[0] !== 0x02 || f[1] !== 0x02 || f[2] !== 0x60 || f[9] !== 0x80
+    request: razerHeadsetRequest(0x21, domain),
+    parse: (f) => (f.length < 14 || f[0] !== 0x02 || f[1] !== 0x02 || f[2] !== 0x60 || (f[9] !== domain && f[9] !== 0x80)
       || f[10] !== 0x21 || (f[11] !== 0x01 && f[11] !== 0x02) || f[12] !== 0x01 ? null
       : f[13] === 0 || f[13] > 100 ? OFFLINE : { capacity: f[13] }),
   };
@@ -263,6 +300,15 @@ function razerMediaTek(domain) {
     parse: (f) => (f.length < 14 || f[0] !== 0x02 || (f[2] & 0xe0) !== 0x60 || (f[9] !== domain && f[9] !== 0x80)
       || f[10] !== 0x21 || (f[11] !== 0x01 && f[11] !== 0x02) || f[12] !== 0x01 ? null
       : f[13] === 0 || f[13] > 100 ? OFFLINE : { capacity: f[13] }),
+  };
+}
+
+// Class 0x2A of the same frame: 1 = on the cable and charging, 0 = not.
+function razerCharging(domain = 0x80) {
+  return {
+    request: razerHeadsetRequest(0x2a, domain), optional: true, timeoutMs: 600,
+    parse: (f) => (f.length < 14 || f[0] !== 0x02 || (f[2] & 0xe0) !== 0x60 || (f[9] !== domain && f[9] !== 0x80)
+      || f[10] !== 0x2a || (f[11] !== 0x01 && f[11] !== 0x02) || f[12] !== 0x01 || f[13] > 1 ? null : { charging: f[13] === 1 }),
   };
 }
 
@@ -329,6 +375,7 @@ function finalmouseBattery(f, productId, reading) {
   if (cmd === 0x24 && len >= 1) return f[4] === 0 ? OFFLINE : null; // the mouse isn't linked
   if (cmd === 0x25 && len >= 1) { if (reading) reading._charging = f[4] === 1; return null; }
   if (cmd === 0x26 && len >= 1) {
+    if (len >= 3 && !f[4] && !f[5] && !f[6]) return null; // no level and no voltage: not read yet
     if (f[4] <= 100) return { capacity: f[4], charging };
     return len >= 3 ? fromMv(f[5] | (f[6] << 8)) : null;
   }
@@ -378,6 +425,7 @@ function jabraStep(dst) {
     parse(f) {
       if (f.length < 9 || f[0] !== 0x05 || (f[4] >> 6) !== 3 || f[3] !== JABRA_SEQ) return null;
       if (f[5] === 0xfe) return [0xf3, 0xf4, 0xf5].includes(f[6]) ? OFFLINE : null;
+      if (f[5] !== 0x12 || f[6] !== 0x02) return null;
       return f[8] >= 1 && f[8] <= 100 ? { capacity: f[8], charging: !!(f[7] & 0x01) } : null;
     },
   };
@@ -506,6 +554,13 @@ function napeLinked(f) {
 // MCHOSE's 55 65 status, as its M HUB reads it: 2 on battery, 3 charging, 4 full, 26 asleep. A 55 0A
 // frame is the dongle saying the headset is off (HeadsetControl fifine_ht6, the same protocol).
 // The HyperX Cloud Core (Avnera) battery request: millivolts at 11-12, 05 at 9 while charging.
+// Asks the dongle if the headset is on: byte 11 of the answer is 1 on, 3 off (FF 0C 05 .. 03 0E on
+// 0951:170B). Optional, as some dongles only hand back FF 01 00 here.
+function hyperxCoreLink() {
+  return { ...avneraStep([0xff, 0x07, 0x00, 0xfd, 0x04, 0x00, 0x00, 0x02, 0x82, 0x03, 0x05, 0x29, 0x0f, 0x00, 0x00, 0x03, 0x68, 0x10], (f) => (
+    f.length < 13 || f[0] !== 0xff || f[1] !== 0x0c || f[2] !== 0x05 ? null : f[11] === 1 ? {} : f[11] === 3 ? OFFLINE : null
+  ), { wait: 20, tries: 10 }), optional: true };
+}
 function hyperxCoreStep() {
   return avneraStep([0xff, 0x07, 0x00, 0xfd, 0x04, 0x0c, 0xf1, 0x02, 0x01, 0x04, 0xf0, 0x0c], (f) => {
     if (f.length < 13 || f[0] !== 0xff || f[1] !== 0x12 || f[3] !== 0xfe) return null;
@@ -565,16 +620,17 @@ function mchoseStatus(f) {
   if (f[1] === 0x0a) return OFFLINE;
   if (f[1] !== 0x65) return null;
   if (f[3] === 26) return OFFLINE;
-  if (f[3] < 2 || f[3] > 4) return null;
+  if (f[3] < 2 || f[3] > 4 || f[2] < 1) return null;
   return { capacity: clampPercent(f[2]), charging: f[3] === 3 };
 }
 
 // Slipstream V2 reply: <endpoint> .. 01 02 <status> <lo> <hi>, tenths of a percent.
-function slipstreamV2(endpoint) {
+const bragiCharge = (value) => (value === 1 ? { charging: true } : value === 2 || value === 3 ? { charging: false } : null);
+function slipstreamV2(endpoint, parse = bragiBattery) {
   return (f) => {
     if (f.length < 7 || f[0] !== endpoint || f[2] !== 0x01 || f[3] !== 0x02) return null;
     if (f[4] !== 0x00) return OFFLINE;
-    return bragiBattery(f[5] | (f[6] << 8));
+    return parse(f[5] | (f[6] << 8));
   };
 }
 
@@ -637,13 +693,13 @@ function lofreeSteps() {
   ];
 }
 
-// The Nordic framing of Darmoshark's N5 and the OGM: every frame sums to 0xA1.
+// The Nordic framing of Darmoshark's N5 and the OGM: a request sums to 0xA1. An answer doesn't have to
+// (41 00 8c 01 00 00 1d .. at 29 %, HaloBattery PR #613; the maker's hub never checks it), and byte 3 is 1 or 3.
 function nordicRequest(type, last) {
   return pad([0x00, type, 0x00, 0x81, 0x01], 64).concat([last]);
 }
 function nordicBattery(f) {
-  if (f.length < 64 || (f[0] & 0x3f) !== 0x01 || f[3] !== 0x01) return null;
-  if ((f.slice(0, 64).reduce((a, b) => a + b, 0) & 0xff) !== 0xa1) return null;
+  if (f.length < 64 || (f[0] & 0x3f) !== 0x01 || (f[3] !== 0x01 && f[3] !== 0x03)) return null;
   const level = f[6] === 0x15 && f[7] === 0x19 ? f[11] : f[6];
   return level >= 1 && level <= 100 ? { capacity: level } : null;
 }
@@ -655,7 +711,8 @@ function aerox3Gen2(opcode) {
 function vaxeeStep(command, parse) {
   return {
     via: 'feature', request: pad([0x0e, 0xa5, command, 0x01, 0x01], 64), reportId: 0x0e, length: 64, wait: 100, tries: 3,
-    parse: (f) => (f.length < 6 || f[0] !== 0x0e || f[1] !== 0xa5 || f[2] !== command ? null : parse(f[5])),
+    // 03 at byte 3 acknowledges a write
+    parse: (f) => (f.length < 6 || f[0] !== 0x0e || f[1] !== 0xa5 || f[2] !== command || f[3] === 0x03 ? null : parse(f[5])),
   };
 }
 
@@ -671,6 +728,17 @@ const NINJUTSO_STEPS = [
   ninjutsoStep(0x11, (v) => ({ charging: v !== 0 })), // NinjaForce: any non-zero value is charging
 ];
 const NINJUTSO_ONLINE = ninjutsoStep(0x13, (v) => (v === 1 ? {} : OFFLINE)); // receivers: is the mouse online
+
+// On the charger these mice say 100 whatever the level is (53 % -> 100 a minute later, HaloBattery #792),
+// so the last level from before the cable stays until the mouse says it is full.
+let deluxLevel = null;
+function deluxBattery(f) {
+  if (f.length < 20 || f[0] !== 0x0c || f[2] !== 0x20 || f[18] < 1 || f[18] > 100) return null;
+  if (f[19] === 1 && f[18] === 100 && deluxLevel !== null) return { capacity: deluxLevel, charging: true };
+  deluxLevel = f[18];
+  return { capacity: f[18], charging: f[19] === 1 };
+}
+const deluxStep = () => ({ via: 'feature', request: deluxRequest, reportId: 0x0c, length: 33, wait: 50, tries: 4, parse: deluxBattery });
 
 let deluxSeq = 0;
 function deluxRequest() {
@@ -719,7 +787,7 @@ const ASUS_MICE = [
   [null, 0x1c0c, 'ROG Keris II Origin', 0, true],
   [null, 0x1d4c, 'ROG Keris II Origin', 0, true],
   [0x1a68, 0x1a66, 'ROG Keris Wireless AimPoint', 0],
-  [0x1a24, null, 'ASUS MD200', 2],
+  [0x1a24, null, 'MD200', 2],
   [0x1cd3, 0x1cd5, 'ProArt MD301', 3],
   [0x1979, 0x1977, 'ROG Spatha X', 0],
   [0x19f4, null, 'TUF Gaming M4 Wireless', 0],
@@ -807,19 +875,30 @@ const DEVICES = [
   {
     name: 'SteelSeries Arctis 1', kind: 'headset', vendorId: STEELSERIES, productIds: [0x12b3, 0x12b6, 0x12d5, 0x12d7],
     channel: { usagePage: 0xff43, usage: 0x0202, interface: 3 },
-    steps: [{ request: [0x06, 0x12], parse: (f) => (f.length < 4 ? null : f[2] === 0x01 ? OFFLINE : { capacity: clampPercent(f[3]) }) }],
+    steps: [{ request: [0x06, 0x12], parse: (f) => (f.length < 4 || f[0] !== 0x06 || f[1] !== 0x12 ? null : f[2] === 0x01 ? OFFLINE : { capacity: clampPercent(f[3]) }) }],
   },
   {
-    name: 'SteelSeries Arctis 7', kind: 'headset', vendorId: STEELSERIES, productIds: [0x1252, 0x1260, 0x1280, 0x12ad],
+    name: 'SteelSeries Arctis 7', kind: 'headset', vendorId: STEELSERIES, productIds: [0x1252, 0x1260, 0x1280],
     channel: { usagePage: 0xff43, usage: 0x0202, interface: 5 },
-    steps: [{ request: [0x06, 0x18], parse: (f) => (f.length < 3 ? null : { capacity: clampPercent(f[2]) }) }],
+    steps: [arctis7Level()],
+  },
+  {
+    // The 2018 dongle keeps the last level while the headset is off, so the link is asked first: 06 14 ->
+    // 06 14 03 = linked (Linux hid-steelseries, HaloBattery). A dongle that doesn't answer it is read as before.
+    name: 'SteelSeries Arctis 7 (2018)', family: 'SteelSeries Arctis 7', kind: 'headset', vendorId: STEELSERIES, productIds: [0x12ad],
+    channel: { usagePage: 0xff43, usage: 0x0202, interface: 5 },
+    steps: [{
+      request: [0x06, 0x14], optional: true, timeoutMs: 600,
+      parse: (f) => (f.length < 3 || f[0] !== 0x06 || f[1] !== 0x14 ? null : f[2] === 0x03 ? {} : OFFLINE),
+    }, arctis7Level()],
   },
   {
     name: 'SteelSeries Arctis 7+', kind: 'headset', vendorId: STEELSERIES, productIds: [0x220e, 0x2212, 0x2216, 0x2236],
     channel: NOVA_CHANNEL,
     steps: [{
       request: STATUS_REQUEST,
-      parse: (f) => (f.length < 4 ? null : f[1] === 0x01 ? OFFLINE : { capacity: scale(f[2], 0, 4), charging: f[3] === 0x01 }),
+      parse: (f) => (f.length < 4 || f[0] !== 0xb0 ? null : f[1] === 0x01 || f[1] === 0x02 ? OFFLINE
+        : { capacity: scale(f[2], 0, 4), charging: f[3] === 0x01 }),
     }],
   },
   {
@@ -827,7 +906,10 @@ const DEVICES = [
     channel: { interface: 0 },
     steps: [{
       request: [0x00, 0x20],
-      parse: (f) => (f.length < 5 ? null : f[4] === 0xff ? OFFLINE : { capacity: scale(f[3], 0x64, 0x9a), charging: f[4] === 0x01 }),
+      // AA 01 = linked. 55 is no status and 03 the last one kept, both with the headset off
+      // (Linux hid-steelseries, Arctis-Sound-Manager arctis_9.yaml).
+      parse: (f) => (f.length < 5 ? null : f[0] === 0x55 || f[0] === 0x03 || (f[0] === 0xaa && f[1] !== 0x01) ? OFFLINE
+        : f[0] !== 0xaa ? null : f[4] === 0xff ? OFFLINE : { capacity: scale(f[3], 0x64, 0x9a), charging: f[4] === 0x01 }),
     }],
   },
   {
@@ -851,7 +933,7 @@ const DEVICES = [
     steps: [{
       request: [0x06, 0xb0],
       parse: (f) => (f.length < 16 || f[0] !== 0x06 || f[1] !== 0xb0 ? null : f[15] === 0x01 ? OFFLINE
-        : f[6] > 8 ? null : { capacity: scale(f[6], 0, 8), charging: f[15] === 0x02 }),
+        : f[6] > 8 || (!f[6] && !f[15]) ? null : { capacity: scale(f[6], 0, 8), charging: f[15] === 0x02 }),
     }],
   },
   {
@@ -872,6 +954,7 @@ const DEVICES = [
       parse(f) {
         if (f.length !== 15 && f.length !== 20) return null;
         const mv = (f[3] << 8) | f[4];
+        if (mv < 3000) return null; // no live cell: another message, or no headset behind the dongle
         return { capacity: fromVoltage(mv, CLOUD_FLIGHT_CURVE), charging: mv > CLOUD_FLIGHT_CHARGING_MV, voltageMv: mv };
       },
     }],
@@ -884,6 +967,7 @@ const DEVICES = [
       parse(f) {
         if (f.length !== 15 && f.length !== 20) return null;
         const mv = (f[3] << 8) | f[4];
+        if (mv < 3000) return null; // no live cell: another message, or no headset behind the dongle
         return { capacity: fromVoltage(mv, CLOUD_FLIGHT_CURVE), charging: mv > CLOUD_FLIGHT_CHARGING_MV, voltageMv: mv };
       },
     }],
@@ -900,6 +984,10 @@ const DEVICES = [
       request: pad([0x06, 0x00, 0x02, 0x00, 0x9a, 0x00, 0x00, 0x68, 0x4a, 0x8e, 0x0a, 0x00, 0x00, 0x00, 0xbb, 0x02], 62),
       parse: (f) => (f.length < 8 || f[0] === 0x0a || f[2] !== 0xbb || f[3] !== 0x02 ? null
         : f[7] === 0 || f[7] > 100 ? OFFLINE : { capacity: f[7] }),
+    }, {
+      request: pad([0x06, 0x00, 0x02, 0x00, 0x9a, 0x00, 0x00, 0x68, 0x4a, 0x8e, 0x0a, 0x00, 0x00, 0x00, 0xbb, 0x03], 62),
+      optional: true, timeoutMs: 400,
+      parse: (f) => (f.length < 5 || f[0] === 0x0a || f[2] !== 0xbb || f[3] !== 0x03 ? null : hyperxCharging(f[4])),
     }],
   },
   {
@@ -908,25 +996,36 @@ const DEVICES = [
     // on 0xFF13/0x0001; for the Core that project takes the collection with the highest usage.
     name: 'HyperX Cloud III Wireless', kind: 'headset', vendorId: HP, productIds: [0x05b7, 0x0c9d, 0x0fcc], // 0fcc: other receiver (HaloBattery, HyperBatteryMonitor)
     channel: { usagePage: 0xff13, usage: 0x01 },
-    steps: [{ request: pad([0x66, 0x89], 52), parse: (f) => (f.length < 5 || f[0] !== 0x66 || f[1] !== 0x89 ? null : f[4] > 100 ? OFFLINE : { capacity: f[4] }) }],
+    steps: hyperxCloud3Steps(),
   },
   {
     // 0795 is the id it has while charging (HaloBattery #155, answers too); 069f is only in HyperHeadset.
     name: 'HyperX Cloud II Core Wireless', kind: 'headset', vendorId: HP, productIds: [0x0995, 0x0795, 0x069f],
-    steps: [{ request: pad([0x66, 0x89], 52), parse: (f) => (f.length < 5 || f[0] !== 0x66 || f[1] !== 0x89 ? null : f[4] > 100 ? OFFLINE : { capacity: f[4] }) }],
+    steps: hyperxCloud3Steps(),
   },
   {
     // Same project: 0c 02 03 01 00 06 on collection 0x01C0/0x0001, level at byte 6, 0xff while off
     // (issue #33).
     name: 'HyperX Cloud III S Wireless', kind: 'headset', vendorId: HP, productIds: [0x06be, 0x02cc], // 02cc: HaloBattery #106, 89 % = NGENUITY
     channel: { usagePage: 0x01c0, usage: 0x01 },
-    steps: [{ request: pad([0x0c, 0x02, 0x03, 0x01, 0x00, 0x06], 52), parse: (f) => (f.length < 7 || f[0] !== 0x0c || f[5] !== 0x06 ? null : f[6] > 100 ? OFFLINE : { capacity: f[6] }) }],
+    steps: [
+      {
+        // a level of 0 with nothing behind it is our own question handed back
+        request: pad([0x0c, 0x02, 0x03, 0x01, 0x00, 0x06], 52),
+        parse: (f) => (f.length < 7 || f[0] !== 0x0c || f[5] !== 0x06 || (!f[6] && !f[7] && !f[8]) ? null
+          : f[6] > 100 ? OFFLINE : { capacity: f[6] }),
+      },
+      {
+        request: pad([0x0c, 0x02, 0x03, 0x01, 0x00, 0x48], 52), optional: true, timeoutMs: 400,
+        parse: (f) => (f.length < 7 || f[0] !== 0x0c || f[5] !== 0x48 ? null : hyperxCharging(f[6])),
+      },
+    ],
   },
   {
     name: 'HyperX Cloud II Wireless', kind: 'headset', vendorId: HP, productIds: [0x0696],
     channel: { usagePage: 0xff90, usage: 0x0303, interface: 0 },
     steps: [
-      cloud2Step(0x02, (f) => ({ capacity: clampPercent(f[7]) })),
+      cloud2Step(0x02, cloud2Level),
       cloud2Step(0x03, (f) => ({ charging: f[4] === 1 })),
     ],
   },
@@ -939,7 +1038,7 @@ const DEVICES = [
     name: 'HyperX Cloud II Wireless (HP)', kind: 'headset', vendorId: HP, productIds: [0x018b],
     channel: { usagePage: 0xff90, usage: 0x0303 },
     steps: [
-      cloud2Step(0x02, (f) => ({ capacity: clampPercent(f[7]) }), 20),
+      cloud2Step(0x02, cloud2Level, 20),
       cloud2Step(0x03, (f) => ({ charging: f[4] === 1 }), 20),
     ],
   },
@@ -970,7 +1069,7 @@ const DEVICES = [
     name: 'HyperX Cloud Stinger 2 Wireless', kind: 'headset', vendorId: HP, productIds: [0x0d93],
     channel: { usagePage: 0xff90, usage: 0x0303 },
     steps: [
-      cloud2Step(0x02, (f) => ({ capacity: clampPercent(f[7]) }), 20),
+      cloud2Step(0x02, cloud2Level, 20),
       cloud2Step(0x03, (f) => ({ charging: f[4] === 1 }), 20),
     ],
   },
@@ -1143,7 +1242,8 @@ const DEVICES = [
     channel: { usagePage: 0xff32 },
     steps: [{
       request: pad([0x02, 0x0c, 0x03, 0x00, 0x06, 0x0c], 64),
-      parse: (f) => (f.length < 9 || f[0] !== 0x02 || f[1] !== 0x0c || f[4] !== 0x06 ? null : { capacity: clampPercent(f[6]), charging: f[8] !== 0 }),
+      // length 3 is our own question handed back
+      parse: (f) => (f.length < 9 || f[0] !== 0x02 || f[1] !== 0x0c || f[2] <= 3 || f[4] !== 0x06 || f[6] > 100 ? null : { capacity: f[6], charging: f[8] !== 0 }),
     }],
   },
   {
@@ -1288,10 +1388,7 @@ const DEVICES = [
     steps: [{
       request: [0,65,0,129,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,222],
       parse(f) {
-        if (f.length < 64 || (f[0] & 0x3f) !== 0x01 || f[3] !== 0x01) return null;
-        if ((f.slice(0, 64).reduce((a, b) => a + b, 0) & 0xff) !== 0xa1) return null;
-        const level = f[6] === 0x15 && f[7] === 0x19 ? f[11] : f[6];
-        return level >= 1 && level <= 100 ? { capacity: level } : null;
+        return nordicBattery(f);
       },
     }],
   },
@@ -1352,7 +1449,7 @@ const DEVICES = [
         const o = f[0] === 0x00 && f[1] === 0x55 ? 1 : 0;
         if (f.length < o + 27 || f[o] !== 0x55 || f[o + 1] !== 0x10 || f[o + 3] !== 0 || f[o + 4] !== 0) return null;
         const level = f[o + 25];
-        return level >= 1 && level <= 100 ? { capacity: level, charging: f[o + 26] === 0x01 } : null;
+        return level >= 1 && level <= 100 ? { capacity: level, charging: f[o + 26] === 0x01 || f[o + 26] === 0x02 } : null;
       },
     }],
   },
@@ -1452,7 +1549,7 @@ const DEVICES = [
     steps: [{
       request: pad([0x00, 0xaa, 0x10, 0x30, 0x00, 0x00, 0x00, 0x01, 0x00], 65),
       parse: (f) => (f.length > 26 && f[0] === 0x55 && f[1] === 0x10 && f[3] === 0 && f[4] === 0 && f[25] >= 1 && f[25] <= 100
-        ? { capacity: f[25], charging: f[26] === 1 } : null),
+        ? { capacity: f[25], charging: f[26] === 1 || f[26] === 2 } : null),
     }],
   },
   {
@@ -1756,9 +1853,15 @@ const DEVICES = [
     //   reply 02 02 60 00 00 00 05 00 00 80 21 01 01 <level> (01 = reply, 02 = the headset's own push)
     // 0xff means the radio link isn't up. Asking every ~2 s is reported to drop the link; our poll
     // is a minute by default and never under 10 s.
-    name: 'Razer BlackShark V3', kind: 'headset', vendorId: 0x1532, productIds: [0x0576, 0x0577, 0x0579, 0x057a],
+    name: 'Razer BlackShark V3', kind: 'headset', vendorId: 0x1532, productIds: [0x0577, 0x057a],
     channel: { usagePage: 0xff14, usage: 0x01 },
-    steps: [blackSharkV3Battery()],
+    steps: [blackSharkV3Battery(), razerCharging()],
+  },
+  {
+    name: 'Razer BlackShark V3 (cable)', kind: 'headset', wired: true, vendorId: 0x1532, productIds: [0x0576, 0x0579],
+    channel: { usagePage: 0xff14, usage: 0x01 },
+    steps: [blackSharkV3Battery(), razerCharging()],
+    fallbackSteps: [blackSharkV3Battery(0x00), razerCharging(0x00)],
   },
   {
     // Razer BlackShark V3 for PlayStation, "BlackShark V3 PS HID" 1532:101E (issue #516). Synapse 4's own
@@ -1769,7 +1872,7 @@ const DEVICES = [
     // left out: there byte 9 is 0x00. Not confirmed on hardware.
     name: 'Razer BlackShark V3 for PlayStation', kind: 'headset', vendorId: 0x1532, productIds: [0x101e],
     channel: { usagePage: 0xff14, usage: 0x01 },
-    steps: [blackSharkV3Battery()],
+    steps: [blackSharkV3Battery(), razerCharging()],
   },
   {
     // The X9's protocol behind a C-Media dongle (HeadsetControl mchose_v9_pro, issue #43).
@@ -1843,24 +1946,26 @@ const DEVICES = [
     // tenths. HaloBattery corsair.py sabre_v3 (#543: 01 00 01 02 00 ac 03 = 94 %).
     name: 'Corsair SABRE v3 PRO', kind: 'mouse', vendorId: 0x1b1c, productIds: [0x2b42],
     channel: { usagePage: 0xff42, usage: 0x01 },
-    steps: [{ request: pad([0x00, 0x01, 0x01, 0x01, 0x02, 0x0f], 513), parse: slipstreamV2(0x01) }],
+    steps: [{ request: pad([0x00, 0x01, 0x01, 0x01, 0x02, 0x0f], 513), parse: slipstreamV2(0x01) },
+      { request: pad([0x00, 0x01, 0x01, 0x01, 0x02, 0x10], 513), parse: slipstreamV2(0x01, bragiCharge), optional: true, timeoutMs: 600 }],
   },
   {
     name: 'Corsair SABRE v3 PRO (cable)', kind: 'mouse', wired: true, vendorId: 0x1b1c, productIds: [0x2b43],
     channel: { usagePage: 0xff42, usage: 0x01 },
-    steps: [{ request: pad([0x00, 0x00, 0x01, 0x01, 0x02, 0x0f], 65), parse: slipstreamV2(0x00) }],
+    steps: [{ request: pad([0x00, 0x00, 0x01, 0x01, 0x02, 0x0f], 65), parse: slipstreamV2(0x00) },
+      { request: pad([0x00, 0x00, 0x01, 0x01, 0x02, 0x10], 65), parse: slipstreamV2(0x00, bragiCharge), optional: true, timeoutMs: 600 }],
   },
   {
-    name: 'Razer BlackShark V2 HyperSpeed, Kraken V4 (dongle)', kind: 'headset', vendorId: 0x1532, productIds: [0x0565, 0x056c],
+    name: 'Razer BlackShark V2 HyperSpeed, Kraken V4 (dongle)', family: 'Razer BlackShark V2 HyperSpeed, Kraken V4', kind: 'headset', vendorId: 0x1532, productIds: [0x0565, 0x056c],
     channel: { usagePage: 0xff14, usage: 0x01 },
-    steps: [razerMediaTek(0x80)],
+    steps: [razerMediaTek(0x80), razerCharging(0x80)],
   },
   {
     // On the cable; the V2 HyperSpeed's dongle goes quiet while it is plugged in. 0567 is the Kraken V4
     // Pro headset on its cable (Sebax95's detector, the same frame Synapse sends); its dock is left out.
-    name: 'Razer BlackShark V2 HyperSpeed, Kraken V4, Kraken V4 Pro (cable)', kind: 'headset', vendorId: 0x1532, productIds: [0x056e, 0x056b, 0x0567],
+    name: 'Razer BlackShark V2 HyperSpeed, Kraken V4, Kraken V4 Pro (cable)', family: 'Razer BlackShark V2 HyperSpeed, Kraken V4', kind: 'headset', wired: true, vendorId: 0x1532, productIds: [0x056e, 0x056b, 0x0567],
     channel: { usagePage: 0xff14, usage: 0x01 },
-    steps: [razerMediaTek(0x00)],
+    steps: [razerMediaTek(0x00), razerCharging(0x00)],
   },
   {
     // EPOS BTD 800 Bluetooth dongle (1395:0382, issue #324) with an EPOS headset behind it: the battery
@@ -1893,12 +1998,13 @@ const DEVICES = [
     // Not confirmed on hardware for 0536.
     name: 'Razer BlackShark V2 Pro (2020), Nari, Barracuda X (2021)', kind: 'headset', vendorId: 0x1532, productIds: [0x0528, 0x051c, 0x0536],
     channel: { usagePage: 0xff00, usage: 0x01 },
-    steps: [avneraStep([0xff, 0x0a, 0x00, 0xfd, 0x04, 0x12, 0xf1, 0x02, 0x05], (f) => {
+    steps: [avneraStep([0xff, 0x0a, 0x00, 0xfd, 0x04, 0x12, 0xf1, 0x02, 0x05], (f, productId) => {
       if (f.length < 14 || f[0] !== 0xff || f[1] !== 0x0f || f[3] !== 0xfe) return null;
       const mv = (f[12] << 8) | f[13];
       if (mv === 0) return OFFLINE;
-      if (f[11] === 0x06) return { capacity: 100, charging: false, voltageMv: mv };
-      return { capacity: fromVoltage(mv, LI_ION), charging: f[11] === 0x09, voltageMv: mv };
+      const nari = productId === 0x051c;
+      if (f[11] === 0x06 || (nari && f[9] === 0x06)) return { capacity: 100, charging: false, voltageMv: mv };
+      return { capacity: fromVoltage(mv, LI_ION), charging: f[11] === 0x09 || (nari && f[9] === 0x05), voltageMv: mv };
     }, { wait: 100 })],
   },
   {
@@ -1914,9 +2020,9 @@ const DEVICES = [
       if (f.length < 15 || f[0] !== 0xff || f[1] !== 0x0f || f[3] !== 0xfe) return null;
       const mv = (f[12] << 8) | f[13];
       if (mv === 0) return OFFLINE;
-      if (f[11] === 0x06) return { capacity: 100, charging: false, voltageMv: mv };
+      if (f[11] === 0x06 || f[9] === 0x06) return { capacity: 100, charging: false, voltageMv: mv };
       const capacity = f[14] >= 1 && f[14] <= 100 ? f[14] : fromVoltage(mv, LI_ION);
-      return { capacity, charging: f[11] === 0x09, voltageMv: mv };
+      return { capacity, charging: f[11] === 0x09 || f[9] === 0x05, voltageMv: mv };
     }, { wait: 100 })],
   },
   {
@@ -1941,7 +2047,7 @@ const DEVICES = [
     // the headset is off; the receiver also sends events of its own, which are skipped. Measured the same
     // on a Delta II by two projects (erictsai168168/delta2-battery, measureer/ROGDeltaTray, both MIT).
     // Pelta and Cetra SpeedNova only from G-Helper.
-    name: 'ASUS ROG Delta II, Pelta, Cetra SpeedNova', kind: 'headset', vendorId: 0x0b05, productIds: [0x1afa, 0x1d41, 0x1b84, 0x1ad3],
+    name: 'ASUS ROG Delta II, Pelta', kind: 'headset', vendorId: 0x0b05, productIds: [0x1afa, 0x1d41, 0x1b84],
     channel: { usagePage: 0xff00, usage: 0x01 },
     steps: [{
       request: pad([0xcc, 0x12, 0x07], 64),
@@ -1949,8 +2055,30 @@ const DEVICES = [
         : (f[1] === 0xff && f[2] === 0xaa) || (f[1] === 0x12 && f[2] === 0x07 && f[5] === 0xff && f[6] === 0xaa) ? OFFLINE
           : f[1] !== 0x12 || f[2] !== 0x07 || f[6] > 100 ? null : { capacity: f[6] }),
     }, {
-      request: pad([0xcc, 0x12, 0x08], 64),
-      parse: (f) => (f.length < 6 || f[0] !== 0xcc || f[1] !== 0x12 || f[2] !== 0x08 ? null : { charging: f[5] === 1 }),
+      request: pad([0xcc, 0x12, 0x08], 64), optional: true,
+      parse: (f) => (f.length < 6 || f[0] !== 0xcc ? null : f[1] === 0xff && f[2] === 0xaa ? {}
+        : f[1] !== 0x12 || f[2] !== 0x08 ? null : f[5] === 0xff ? {} : { charging: f[5] === 1 }),
+    }],
+  },
+  {
+    // ASUS ROG Cetra SpeedNova earbuds 0b05:1ad3 (G-Helper Models/CetraSpeedNova.cs): CC 12 07 has left,
+    // right, case at bytes 6-8; CC 12 08 the charging bits, 1 left, 2 right. The card shows the lower earbud.
+    name: 'ASUS ROG Cetra SpeedNova', kind: 'headset', vendorId: 0x0b05, productIds: [0x1ad3],
+    channel: { usagePage: 0xff00, usage: 0x01 },
+    steps: [{
+      request: pad([0xcc, 0x12, 0x07], 64),
+      parse(f) {
+        if (f.length < 9 || f[0] !== 0xcc) return null;
+        if (f[1] === 0xff && f[2] === 0xaa) return OFFLINE;
+        if (f[1] !== 0x12 || f[2] !== 0x07) return null;
+        if (f[5] === 0xff && f[6] === 0xaa) return OFFLINE;
+        const buds = [f[6], f[7]].filter((v) => v >= 1 && v <= 100);
+        return buds.length ? { capacity: Math.min(...buds) } : OFFLINE;
+      },
+    }, {
+      request: pad([0xcc, 0x12, 0x08], 64), optional: true,
+      parse: (f) => (f.length < 6 || f[0] !== 0xcc ? null : f[1] === 0xff && f[2] === 0xaa ? {}
+        : f[1] !== 0x12 || f[2] !== 0x08 ? null : f[5] === 0xff ? {} : { charging: (f[5] & 0x03) !== 0 }),
     }],
   },
   {
@@ -1994,7 +2122,7 @@ const DEVICES = [
     // lives about 30 ms, so it is read often.
     name: 'HyperX Cloud Core Wireless', kind: 'headset', vendorId: KINGSTON, productIds: [0x173f, 0x1740],
     channel: { usagePage: 0xff00, usage: 0x01 },
-    steps: [hyperxCoreStep()],
+    steps: [hyperxCoreLink(), hyperxCoreStep()],
   },
   {
     // HyperX Cloud Stinger Core Wireless (issue #526): the Cloud Core's request and answer, as
@@ -2003,12 +2131,12 @@ const DEVICES = [
     // an old answer first, so it is asked a few times. Not confirmed on hardware here.
     name: 'HyperX Cloud Stinger Core Wireless', kind: 'headset', vendorId: KINGSTON, productIds: [0x170b],
     channel: { usagePage: 0xff00, usage: 0x01 },
-    steps: [hyperxCoreStep()],
+    steps: [hyperxCoreLink(), hyperxCoreStep()],
   },
   {
     name: 'HyperX Cloud Stinger Core Wireless (HP)', family: 'HyperX Cloud Stinger Core Wireless', kind: 'headset', vendorId: HP, productIds: [0x0a93, 0x0a8e],
     channel: { usagePage: 0xff00, usage: 0x01 },
-    steps: [hyperxCoreStep()],
+    steps: [hyperxCoreLink(), hyperxCoreStep()],
   },
   {
     // HyperX Cloud Alpha 2 Wireless (HeadsetControl hyperx_cloud_alpha_2_wireless.hpp, PR #590 on
@@ -2026,7 +2154,9 @@ const DEVICES = [
     channel: { usagePage: 0xffc0, usage: 0x01, interface: 3 },
     steps: [{
       request: pad([0x01, 0xb0], 64),
-      parse: (f) => (f.length < 16 || f[0] !== 0x01 || f[1] !== 0xb0 ? null
+      // byte 14 is the link: 1 off on both; on the Omni 2 is searching and 4 paired but off (8 = connected)
+      parse: (f, productId) => (f.length < 16 || f[0] !== 0x01 || f[1] !== 0xb0 ? null
+        : f[14] === 0x01 || (productId === 0x2290 && (f[14] === 0x02 || f[14] === 0x04)) ? OFFLINE
         : f[6] > 100 ? null : f[15] === 0x01 || f[6] === 0 ? OFFLINE : { capacity: f[6], charging: f[15] === 0x02 }),
     }],
   },
@@ -2140,7 +2270,7 @@ const DEVICES = [
     name: 'Mouse on 1919:1919 receiver', kind: 'mouse', vendorId: 0x1919, productIds: [0x1919],
     channel: { usagePage: 0xff00, usage: 0x01 },
     steps: [
-      { via: 'feature', request: pad([0x05, 0x80], 8), reportId: 0x05, length: 8, wait: 30, tries: 3,
+      { via: 'feature', request: pad([0x05, 0x80], 8), reportId: 0x05, length: 8, wait: 60, tries: 3,
         parse: (f) => (f[0] !== 0x05 || f[1] !== 0x80 ? null : f[2] === 0x01 ? {} : OFFLINE) },
       { via: 'feature', request: pad([0x05, 0x90], 8), reportId: 0x05, length: 8, wait: 30, tries: 3, parse: redragonPower },
     ],
@@ -2250,7 +2380,7 @@ const DEVICES = [
         request: pad([0x07, 0x01, 0x01, 0x10, 0x06, 0x20, 0x00, 0x00, 0x02, 0x0a, 0x1a], 64),
         parse(f) {
           if (f.length < 14 || f[0] !== 0x07 || f[1] !== 0x01 || f[2] !== 0x01 || f[3] !== 0x10) return null;
-          if (f[8] !== 0x03 || f[9] !== 0x0a || f[10] !== 0x1a || f[12] < 2) return null;
+          if (f[5] !== 0x02 || f[8] !== 0x03 || f[9] !== 0x0a || f[10] !== 0x1a || f[12] < 2 || f[11] >= f[12]) return null;
           return { capacity: clampPercent(Math.round((f[11] / (f[12] - 1)) * 100)), charging: f[13] !== 0 };
         },
       },
@@ -2459,7 +2589,7 @@ const DEVICES = [
     // the report id), FF = the dongle has no mouse; register 83 gives charging.
     name: 'Pulsar Xlite V4, X3, Feinmann (Fusion2)', kind: 'mouse', vendorId: 0x3710, productIds: [0x5402, 0x5403, 0x5404, 0x3401, 0x3409, 0x3410],
     channel: { interface: 3 },
-    steps: [pulsarFusion2(0x81, (v) => (v === 0xff ? OFFLINE : v >= 1 && v <= 100 ? { capacity: v } : null)), pulsarFusion2(0x83, (v) => ({ charging: v === 1 }))],
+    steps: [pulsarFusion2(0x81, (v) => (v === 0xff ? OFFLINE : v >= 1 && v <= 100 ? { capacity: v } : null)), { ...pulsarFusion2(0x83, (v) => ({ charging: v === 1 })), optional: true }],
   },
   {
     // Zebronics' Compx receiver 3554:fc0a doesn't speak the VXE frame: it keeps the level in feature
@@ -2493,13 +2623,13 @@ const DEVICES = [
     // Rival 650 Wireless (rivalcfg rival650.py): the Rival 3 Wireless's request, on interface 0.
     name: 'SteelSeries Rival 650 Wireless', kind: 'mouse', vendorId: STEELSERIES, productIds: [0x1726],
     channel: { interface: 0 },
-    steps: [{ request: [0x00, 0xaa, 0x01], parse: (f) => (f.length < 3 ? null : f[0] === 0 || f[0] > 100 ? OFFLINE : { capacity: f[0], charging: !!f[2] }) }],
+    steps: [{ request: [0x00, 0xaa, 0x01], parse: (f) => (f.length < 3 ? null : f[0] === 0 || f[0] > 100 || (f[0] === 0x40 && f[1] === 0xff) ? OFFLINE : { capacity: f[0], charging: !!f[2] }) }],
   },
   {
     // The Rival 650 on its cable (172b): the same request; a silent read isn't the mouse being off.
     name: 'SteelSeries Rival 650 Wireless (cable)', kind: 'mouse', wired: true, vendorId: STEELSERIES, productIds: [0x172b],
     channel: { interface: 0 },
-    steps: [{ request: [0x00, 0xaa, 0x01], parse: (f) => (f.length < 3 || f[0] === 0 || f[0] > 100 ? null : { capacity: f[0], charging: !!f[2] }) }],
+    steps: [{ request: [0x00, 0xaa, 0x01], parse: (f) => (f.length < 3 || f[0] === 0 || f[0] > 100 || (f[0] === 0x40 && f[1] === 0xff) ? null : { capacity: f[0], charging: !!f[2] }) }],
   },
   {
     // Rival Pro (rivalcfg PR #294, captured from GG and tested by its author): 92 00 <mouse %> ...
@@ -2512,9 +2642,17 @@ const DEVICES = [
     // HyperX Pulsefire Haste 2 Wireless and Haste 2 Core Wireless (NGENUITY's protocol; fuyue521's notes,
     // level = NGENUITY on 0ab5 and 0f98; HaloBattery hyperx_ngenuity.py): the Cloud Alpha 2's two steps
     // on 0xFF00/0x0001.
-    name: 'HyperX Pulsefire Haste 2 Wireless', kind: 'mouse', vendorId: HP, productIds: [0x0f98, 0x0d97, 0x0ab5],
+    name: 'HyperX Pulsefire Haste 2 Wireless', kind: 'mouse', vendorId: HP, productIds: [0x0f98, 0x0ab5],
     channel: { usagePage: 0xff00, usage: 0x01 },
     steps: hyperxAlpha2Steps(),
+    fallbackSteps: hyperxAlpha2Steps(), // a waking mouse can leave the first question unanswered (krisgfx9 #376)
+  },
+  {
+    // On its cable (0d97) 52 01 answers 0 although the mouse is there (OpenMouse hyperx-pulsefire-haste-2-s.md,
+    // krisgfx9 #376), so only the battery is asked.
+    name: 'HyperX Pulsefire Haste 2 Wireless (cable)', kind: 'mouse', wired: true, vendorId: HP, productIds: [0x0d97],
+    channel: { usagePage: 0xff00, usage: 0x01 },
+    steps: hyperxAlpha2Steps().slice(1),
   },
   {
     // HyperX Pulsefire Dart (santeri3700's reverse engineering, from captures): the heartbeat 00 51,
@@ -2523,7 +2661,9 @@ const DEVICES = [
     channel: [{ usagePage: 0xff00 }, { usagePage: 0xff13 }],
     steps: [{
       request: pad([0x00, 0x51], 65),
-      parse: (f) => (f.length < 6 || f[0] !== 0x51 || f[4] < 1 || f[4] > 100 ? null : { capacity: f[4], charging: f[5] === 1 }),
+      // 51 00 02 EC 05 comes while the dongle has no level: not 5 %
+      parse: (f) => (f.length < 6 || f[0] !== 0x51 || f[1] !== 0 || f[2] !== 0 || f[3] !== 0x03 || f[4] < 1 || f[4] > 100 ? null
+        : { capacity: f[4], charging: f[5] === 1 }),
     }],
   },
   {
@@ -2567,7 +2707,7 @@ const DEVICES = [
     // vaxee.py on an E1 Wireless): feature report 0E A5 0B 01 01 -> value at 5 in 5 % steps; 0x10 = charging.
     name: 'VAXEE wireless', kind: 'mouse', vendorId: 0x3057, productIds: [0x1001, 0x1002, 0x2001, 0x2002],
     channel: { usagePage: 0xff05 },
-    steps: [vaxeeStep(0x0b, (v) => (v >= 1 && v <= 20 ? { capacity: v * 5 } : null)), vaxeeStep(0x10, (v) => ({ charging: v !== 0 }))],
+    steps: [vaxeeStep(0x0b, (v) => (v >= 1 && v <= 20 ? { capacity: v * 5 } : null)), { ...vaxeeStep(0x10, (v) => ({ charging: v !== 0 })), optional: true }],
   },
   {
     // CROCIRIS X7 receiver (TaskbarVitals crociris.cpp, from the vendor's WebHID hub; 97 % on hardware):
@@ -2583,7 +2723,7 @@ const DEVICES = [
   {
     // DARKRIM SHADOW (TaskbarVitals docs/darkrim.md, from DARKRIM's app and hardware): a fixed request
     // with its CRC, reply FE 03 10 00 02 .. <b> at byte 11: low 7 bits percent, top bit charging.
-    name: 'DARKRIM SHADOW', kind: 'mouse', vendorId: 0x3654, productIds: [0x6901],
+    name: 'DARKRIM SHADOW', kind: 'headset', vendorId: 0x3654, productIds: [0x6901],
     channel: { usagePage: 0xff02, usage: 0x02, interface: 3 },
     steps: [{
       request: pad([0x00, 0xfe, 0x03, 0x10, 0x00, 0x01, 0x00, 0x01, 0x02, 0x00, 0x01, 0x00, 0x9b, 0x15], 65),
@@ -2651,7 +2791,7 @@ const DEVICES = [
     steps: [{
       via: 'feature', request: pad([0x00, 0x00, 0x00, 0x02, 0x02, 0x00, 0x83], 65), reportId: 0x00, length: 65, wait: 100, tries: 4,
       parse: (f) => {
-        const i = [0, 1].find((o) => f[o] === 0xa1 && f[o + 3] === 0x02 && f[o + 5] === 0x83);
+        const i = [0, 1].find((o) => (f[o] === 0xa1 || f[o] === 0xa2) && f[o + 3] === 0x02 && f[o + 5] === 0x83); // the driver takes both
         if (i === undefined || f.length < i + 8) return null;
         const level = f[i + 7];
         return level >= 1 && level <= 100 ? { capacity: level, charging: f[i + 6] === 1 } : null;
@@ -2669,10 +2809,8 @@ const DEVICES = [
     // state at 19 (1 charging, 2 full).
     name: 'Delux M800 Pro', kind: 'mouse', vendorId: 0x248a, productIds: [0x5b2f, 0x5b2e],
     channel: { usagePage: 0xff00, usage: 0x01 },
-    steps: [{
-      via: 'feature', request: deluxRequest, reportId: 0x0c, length: 33, wait: 50, tries: 4,
-      parse: (f) => (f.length < 20 || f[0] !== 0x0c || f[2] !== 0x20 || f[18] < 1 || f[18] > 100 ? null : { capacity: f[18], charging: f[19] === 1 }),
-    }],
+    steps: [deluxStep()],
+    fallbackSteps: [deluxStep()], // the first answer can be empty until it is asked again (OpenMouse, M800Control)
   },
   {
     // Redragon M690 PRO receiver (OpenMouse redragon, verified on firmware 2.95/2.97; BrimDeck): feature
@@ -2681,7 +2819,7 @@ const DEVICES = [
     name: 'Redragon M690 PRO', kind: 'mouse', vendorId: 0x258a, productIds: [0x002f], product: /M690/i,
     channel: { usagePage: 0xff00, usage: 0x01, interface: 1 },
     steps: [
-      { via: 'feature', request: pad([0x05, 0x80], 8), reportId: 0x05, length: 8, wait: 30, tries: 3, parse: (f) => (f[0] !== 0x05 || f[1] !== 0x80 ? null : f[2] === 1 ? {} : OFFLINE) },
+      { via: 'feature', request: pad([0x05, 0x80], 8), reportId: 0x05, length: 8, wait: 60, tries: 3, parse: (f) => (f[0] !== 0x05 || f[1] !== 0x80 ? null : f[2] === 1 ? {} : OFFLINE) },
       { via: 'feature', request: pad([0x05, 0x90], 8), reportId: 0x05, length: 8, wait: 30, tries: 3, parse: redragonPower },
     ],
   },
@@ -2689,7 +2827,8 @@ const DEVICES = [
     // Redragon M602-KS and other mice on the same SinoWealth receiver id (258a:002f, issue #271). Redragon's
     // own M602-KS software (Redragon_M602KS_Software.exe, Cfg.ini PID 002E / PID2 002F; read 2026-12-05)
     // asks only the status: SetFeature 05 90 00.. (8 bytes), 20 ms, GetFeature report 5. It never asks
-    // 05 80. Not confirmed on hardware.
+    // 05 80. The level is confirmed by the owner in #271; with the mouse off the receiver may go on giving
+    // the last one, but no scan shows that state yet.
     name: 'Redragon M602-KS', kind: 'mouse', vendorId: 0x258a, productIds: [0x002f],
     channel: { usagePage: 0xff00, usage: 0x01, interface: 1 },
     steps: [
@@ -2699,22 +2838,27 @@ const DEVICES = [
   {
     name: 'SteelSeries Rival 3 Wireless', kind: 'mouse', vendorId: STEELSERIES, productIds: [0x1830, 0x1872],
     channel: { interface: 3 },
-    steps: [{ request: [0x00, 0xaa, 0x01], parse: (f) => (f.length < 3 ? null : f[0] > 100 ? OFFLINE : { capacity: f[0], charging: !!f[2] }) }],
+    // The answer has no command in it: a 16-bit level and the charging byte (19 00 00 = 25 %). 40 FF is a
+    // SteelSeries dongle without its mouse; anything else out of shape belongs to another question.
+    steps: [{
+      request: [0x00, 0xaa, 0x01],
+      parse: (f, productId) => (f.length < 3 ? null : f[0] > 100 || f[1] === 0xff ? OFFLINE
+        : f[0] === 0 || f[1] !== 0 || (productId === 0x1830 && f[2] > 1) ? null : { capacity: f[0], charging: !!f[2] }),
+    }],
   },
   {
     name: 'SteelSeries Aerox and Prime Wireless', kind: 'mouse', vendorId: STEELSERIES,
     productIds: [0x1838, 0x1878, 0x1852, 0x185c, 0x1860, 0x1858, 0x1874, 0x1840, 0x1848],
     channel: { interface: 3 },
-    steps: [{
-      request: [0x00, 0xd2],
-      parse: aeroxBattery,
-    }],
+    steps: [{ request: [0x00, 0xd2], parse: aeroxMouse(0xd2) }],
+    fallbackSteps: [{ request: [0x00, 0xd2], parse: aeroxMouse(0xd2) }], // asked again: with GG open one question can get lost
   },
   {
     name: 'SteelSeries Aerox and Prime Wireless (cable)', kind: 'mouse', wired: true, vendorId: STEELSERIES,
     productIds: [0x183a, 0x187a, 0x1854, 0x185e, 0x1862, 0x185a, 0x1876, 0x1842, 0x184a],
     channel: { interface: 3 },
-    steps: [{ request: [0x00, 0x92], parse: aeroxBattery }],
+    steps: [{ request: [0x00, 0x92], parse: aeroxMouse(0x92) }],
+    fallbackSteps: [{ request: [0x00, 0x92], parse: aeroxMouse(0x92) }],
   },
   {
     // Finalmouse UltralightX dongle 361d:0100 (issue #571), from Finalmouse's own XPANEL web app (WebHID,
@@ -2733,13 +2877,20 @@ const DEVICES = [
     // Fractal Design Scape headset on its dongle 36bc:0001 (issue #566), from Fractal's own Adjust Pro web
     // app (WebHID, classes BTDongle and Headset, read 2026-12-20): output report 2 = <device> <command> on
     // the FF00/0001 collection, answered on input report 2 as <device> <command> <status 0> <data>.
-    // 11 21 = the dongle's state (data[3] 1 = headset connected); F1 21 = the headset's state through the
-    // dongle, battery % at data[14]. Adjust Pro has no charging flag. Not confirmed on hardware yet.
+    // F1 21 = the headset's state through the dongle: battery % at data[14], 1 at data[18] while the headset
+    // is linked, 1 at data[22] on its cable. The dongle's own 11 21 "connected" byte flaps with the radio
+    // (scapectl, on hardware), so it isn't asked. Not confirmed on hardware here yet.
     name: 'Fractal Design Scape', kind: 'headset', vendorId: 0x36bc, productIds: [0x0001],
     channel: { usagePage: 0xff00, usage: 0x01 },
     steps: [
-      { request: [0x02, 0x11, 0x21], parse: (f) => (f.length < 5 || f[0] !== 0x02 || f[1] !== 0x11 || f[2] !== 0x21 || f[3] !== 0 ? null : f[4] === 1 ? {} : OFFLINE) },
-      { request: [0x02, 0xf1, 0x21], parse: (f) => (f.length < 16 || f[0] !== 0x02 || f[1] !== 0xf1 || f[2] !== 0x21 || f[3] !== 0 || f[15] > 100 ? null : { capacity: f[15] }) },
+      {
+        request: [0x02, 0xf1, 0x21],
+        parse(f) {
+          if (f.length < 20 || f[0] !== 0x02 || f[1] !== 0xf1 || f[2] !== 0x21 || f[3] !== 0) return null;
+          if (f[19] !== 1) return OFFLINE; // off, out of range or on its stand
+          return f[15] < 1 || f[15] > 100 ? null : { capacity: f[15], charging: f.length > 23 ? f[23] === 1 : null };
+        },
+      },
     ],
   },
 ];
