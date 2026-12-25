@@ -1,4 +1,5 @@
-//! Audeze Maxwell and Maxwell 2, and Skullcandy's PLYR / Crusher PLYR 720. Port of
+//! Audeze Maxwell and Maxwell 2, Skullcandy's PLYR / Crusher PLYR 720, and the Turtle Beach
+//! Stealth 500P dongle. Port of
 //! src/main/hid/drivers/audeze.js (upgrade-electron). Protocol recovered by HeadsetControl from
 //! Audeze's own app.
 //!
@@ -25,11 +26,28 @@ use crate::{Channel, Hid, LogicalDevice, Profile, Reading, Res};
 /// ANC dongle (HeadsetControl PRs #642, #644, both checked on hardware).
 const AUDEZE: u16 = 0x3329;
 const AUDEZE_PRODUCTS: [u16; 6] = [0x4b19, 0x4b18, 0x4b29, 0x4b28, 0x4b1e, 0x4ba9];
+/// The Xbox Maxwell on its own USB-C cable, where it always charges.
+const XBOX_ON_ITS_CABLE: u16 = 0x4b1e;
 /// Skullcandy's PLYR (34f0:3210) and Crusher PLYR 720 (34f0:5310) speak the same Airoha RACE
 /// framing (HaloBattery skullcandy.py, capture of 70 % = Skull-HQ; patalbansishashank/Headroom on
 /// the author's PLYR 720).
 const SKULLCANDY: u16 = 0x34f0;
 const SKULLCANDY_PRODUCTS: [u16; 2] = [0x3210, 0x5310];
+/// The Turtle Beach Stealth 500P dongle (10f5:2280, issue #510) too: GhouI's tb-battery reader
+/// sends these bytes on its FF13 collection and reads 05 5D 05 00 D6 0C 00 00 <percent> back from
+/// input report 7; the reporter's scan has that collection and caught nothing, as a pulled reply
+/// would. Swarm II itself wasn't read; its owner confirmed the level on 2.1.1. (upgrade-electron
+/// cd2bc8a, ac4d166)
+/// The Stealth 600 Gen 3 transmitters (issue #542): Swarm II's own device list (Device_Json 0.0.0.37)
+/// puts 223c (600X Gen 3, white Xbox), 2232 (black Xbox), 2275 (purple Xbox), 224c and 225a (PC)
+/// and 2238, 2242 (PlayStation) on one plugin, STEALTH_600. Jcbeleno/tb-stealth600 (tb600.py, from
+/// Swarm II's STEALTH_600.dll) reads the 224c with exactly this request and takes the level only
+/// when the status byte is 0. They are the same kind of Airoha dongle (AB1565_ULL2_DONGLE in Turtle
+/// Beach's own firmware files, per AryanRogye/stealth600x-tx-recovery), RACE on output report 6,
+/// replies on input report 7, as here. Not confirmed on hardware yet. (upgrade-electron cd9b495,
+/// c414d8a)
+const TURTLE_BEACH: u16 = 0x10f5;
+const TURTLE_BEACH_PRODUCTS: [u16; 8] = [0x2280, 0x223c, 0x2232, 0x2275, 0x224c, 0x225a, 0x2238, 0x2242];
 
 const REPORT_OUT: u8 = 0x06;
 const REPORT_SIZE: usize = 62;
@@ -59,6 +77,7 @@ fn products(vendor_id: u16) -> &'static [u16] {
     match vendor_id {
         AUDEZE => &AUDEZE_PRODUCTS,
         SKULLCANDY => &SKULLCANDY_PRODUCTS,
+        TURTLE_BEACH => &TURTLE_BEACH_PRODUCTS,
         _ => &[],
     }
 }
@@ -95,7 +114,7 @@ pub fn build_request() -> Vec<u8> {
 pub enum Parsed {
     /// The battery result (charging unknown).
     Level(Reading),
-    /// The headset refused the request (JS `{ off: true }`).
+    /// The headset refused the request, or has no level to give yet (JS `{ off: true }`).
     Off,
 }
 
@@ -119,8 +138,11 @@ pub fn parse_reports(reports: &[Vec<u8>]) -> Option<Parsed> {
         let size = stream[i + 2] as usize | ((stream[i + 3] as usize) << 8);
         let body = &stream[i + 4..(i + 4 + size).min(stream.len())];
         if body.first() == Some(&CMD[0]) && body.get(1) == Some(&CMD[1]) {
-            if kind == TYPE_RESULT && body.len() >= 5 {
-                return Some(Parsed::Level(Reading::level(body[4].min(100))));
+            // The level only with status byte 0, as tb600.py takes it (upgrade-electron c414d8a).
+            if kind == TYPE_RESULT && body.len() >= 5 && body[2] == 0x00 {
+                // 0 % just after the headset comes on is "not measured yet" (HaloBattery, WDBM), and over
+                // 100 is no level (upgrade-electron 12ef53d).
+                return Some(if (1..=100).contains(&body[4]) { Parsed::Level(Reading::level(body[4])) } else { Parsed::Off });
             }
             // JS `body[2] !== 0x00` is also true when the body stops after the command.
             if kind == TYPE_RESPONSE && body.get(2) != Some(&0x00) {
@@ -185,6 +207,7 @@ fn read(x: &mut impl InputExchange, d: &LogicalDevice) -> Res<Reading> {
             }
         };
         return match parse_reports(&reports) {
+            Some(Parsed::Level(reading)) if d.product_id == XBOX_ON_ITS_CABLE => Ok(Reading { charging: Some(true), ..reading }),
             Some(Parsed::Level(reading)) => Ok(reading),
             // Only the command collection takes the request, and the headset does not answer there
             // while it is switched off (HeadsetControl reads the silence the same way).
@@ -247,9 +270,9 @@ mod tests {
 
     #[test]
     fn audeze_parse_edge_cases() {
-        // A level over 100 is clamped, as Math.min does.
+        // Over 100 is no level (upgrade-electron 12ef53d).
         let high = pad(&[0x07, 9, 0x80, 0x05, 0x5d, 5, 0, 0xd6, 0x0c, 0, 0, 120], 62);
-        assert_eq!(parse_reports(&[high]), Some(Parsed::Level(Reading::level(100))));
+        assert_eq!(parse_reports(&[high]), Some(Parsed::Off));
         // A result too short to hold the level is not one.
         let short = pad(&[0x07, 8, 0x80, 0x05, 0x5d, 4, 0, 0xd6, 0x0c, 0, 0], 62);
         assert_eq!(parse_reports(&[short]), None);
@@ -280,6 +303,38 @@ mod tests {
         }
         assert!(!Audeze.matches(&device(0x34f0, 0x4b19, &[])));
         assert!(!Audeze.matches(&device(0x3329, 0x3210, &[])));
+    }
+
+    // test/check-1212.test.js 'Turtle Beach Stealth 500P dongle 10f5:2280 is read like the Maxwell
+    // (Airoha D6 0C on FF13) (#510)'
+    #[test]
+    fn turtle_beach_stealth_500p_dongle_is_read_like_the_maxwell() {
+        let d = device(0x10f5, 0x2280, &[("c", 0x0c, 1), ("v", 0xff13, 1)]);
+        assert_eq!(drivers::detect(&d).map(|d| d.id()), Some("audeze"));
+        assert_ne!(drivers::detect(&device(0x10f5, 0x5004, &[("c", 0x0c, 1), ("v", 0xff13, 1)])).map(|d| d.id()), Some("audeze"));
+        assert!(!crate::unconfirmed::IDS.contains(&"10f5:2280"), "confirmed by its owner (#510)");
+    }
+
+    // test/check-1212.test.js 'Turtle Beach Stealth 600X Gen 3 transmitter 10f5:223c / 2232 is read
+    // like the 500P (Airoha D6 0C on FF13) (#542)'
+    #[test]
+    fn turtle_beach_stealth_600_gen_3_transmitters_are_read_like_the_500p() {
+        // The reporter's channels: 000c:0001, ff13:0001.
+        let d = device(0x10f5, 0x223c, &[("c", 0x0c, 1), ("v", 0xff13, 1)]);
+        assert_eq!(drivers::detect(&d).map(|d| d.id()), Some("audeze"));
+        for p in [0x2232, 0x2275, 0x224c, 0x225a, 0x2238, 0x2242] {
+            assert_eq!(drivers::detect(&device(0x10f5, p, &[("c", 0x0c, 1), ("v", 0xff13, 1)])).map(|d| d.id()), Some("audeze"), "{p:04x}");
+        }
+        // tb600.py takes the level only when the status byte is 0.
+        let reply = |status: u8| vec![0x07, 9, 0x80, 0x05, 0x5d, 0x05, 0x00, 0xd6, 0x0c, status, 0x00, 61];
+        assert_eq!(parse_reports(&[reply(0)]), Some(Parsed::Level(Reading::level(61))));
+        assert_eq!(parse_reports(&[reply(2)]), None);
+        assert_eq!(candidates(&d)[0].path.to_str().unwrap(), "v");
+        let report = build_request();
+        assert_eq!((report.len(), &report[..10]), (62, &[0x06, 0x07, 0x80, 0x05, 0x5a, 0x03, 0x00, 0xd6, 0x0c, 0x00][..]));
+        for id in ["10f5:223c", "10f5:2232", "10f5:2275", "10f5:224c", "10f5:225a", "10f5:2238", "10f5:2242"] {
+            assert!(crate::unconfirmed::IDS.contains(&id), "{id}");
+        }
     }
 
     #[test]

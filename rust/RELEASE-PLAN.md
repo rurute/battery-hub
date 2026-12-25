@@ -149,6 +149,79 @@ devices for 1-2 weeks; fixes go into further betas.
   `--notes-file rust/dist/notes.md` (notes.md is the text, not a file of the release, as with beta 1). The tag starts `rust-release.yml`, which stops for lack of the signing secret (cancel
   it, as with beta 1; never re-run it: its upload step would replace the published files).
 
+### Beta 3 (built and tested 2026-12-24, waits for the user's "publish")
+
+- Branch `claude/rust-beta-3`: 1e2d76e (level with Electron 2.1.3 plus the #601 state check) and the #466 fix. The new
+  devices for 3.0 are not in it (the user). Built and signed on this PC from f4e5d97, as beta 2 was, with the first key.
+- Has to be public by Sat 2026-12-26 06:00, four days before 3.0.0.
+- Tested in Windows Sandbox (Windows 11, build 26100), no devices: clean install, first start, quit and uninstall; the PUBLISHED
+  beta 2 (SHA-256 0c942664...) updating itself to the signed beta 3 through its own updater, both on quit and by "Restart
+  and install", with every setting, card and history entry the same before and after, start with Windows and the
+  shortcuts kept; "Check for updates" in beta 3; uninstall with "Delete the application data" (the Electron app's
+  settings stay). GitHub was a local https server there, under GitHub's names, with a certificate only the Sandbox trusts.
+  Scripts: `.claude/rust-targets/sandbox/beta3.wsb`, `b3in`, results in `b3out`.
+- Not covered: GitHub's real download (its redirect to another server), real devices, the installer's own pages (it was run
+  silently), beta 1 to beta 3, Windows 10, a PC without WebView2, SmartScreen's warning.
+- Publishing, only on the user's "publish": as beta 2 below its own heading, with `v3.0.0-beta.3`, title "Battery Hub
+  3.0.0-beta.3 (beta)", pre-release and not the latest, files from this branch's `rust/dist`; cancel the CI run the tag starts.
+
+### Before 3.0.0 (the user, 2026-12-22: yes to all three; review R6, R7, R36)
+
+- **A new updater key.** The second key
+  (`E:\battery-hub-secrets\battery-hub-updater-2.key`) was made 2026-12-22.
+  3.0.0 carries its public half (`tauri.final.conf.json`) and is itself signed with the FIRST key, the
+  one the betas check. Everything after 3.0.0 is signed with the second. `release.ps1` stops on the
+  wrong one. A beta that skipped 3.0.0 can't take a later update by itself: it has to be downloaded once.
+- **The Microsoft Store gets 3.0.0 together with the release and the new website** (the user, later on
+  2026-12-22, in the website session; it replaces "Store users stay on the Electron app for now"). The
+  GitHub installer still never closes or removes the Store's copy: the Store updates that one itself.
+  Nothing of this is built yet; see "The Store package" below.
+- **The switch from a real Electron install** is tested in Windows Sandbox, through the Electron app's
+  own updater, before 3.0.0 is published. A first round passed on 2026-12-23 (8e48b8a built with the final
+  identity as 3.0.0-beta.2, unsigned; Electron 2.1.3 built here, its update address pointed at a local server):
+  installed when 2.1.3 is quit, and by "Restart and install"; back to 2.1.3 and forward again; Electron and the
+  beta side by side (the installer started by hand as the beta's updater starts it). Each time the old app, its
+  shortcuts and its start-with-Windows entry were replaced and every setting, device and history entry kept.
+  To be run again on the signed 3.0.0 files. Not covered: GitHub's own download and the staged rollout, a PC
+  without WebView2 (the Sandbox has it), real devices, the intro (skipped there, animations are off), Windows 10.
+  Scripts: `.claude/rust-targets/sandbox` in the main checkout (`test2.wsb` to `test4.wsb`).
+- **Slowly.** 3.0.0 is offered to about 10 % of the Electron app's users first (`release.ps1 -Rollout 10`
+  writes `stagingPercentage: 10` in `latest.yml`), then to more, by uploading `latest.yml` again with a
+  higher number (without the line: everyone). It holds back only the Electron app's updater: the betas'
+  updater and a download by hand get 3.0.0 at once.
+
+### The Store package (the app is ready for it, 2026-12-23; no package built or tried yet)
+
+Same product and package identity as today (`packaging/store/identity.js` on upgrade-electron), so the
+Store updates the copies people have. Done in the app (`app/src/msix.rs`; Windows says whether it runs from a
+package, so the package holds the same .exe as the installer), each to be seen working in a real package:
+
+- Its own updater stays off, and the update button is hidden. The package carries `package-manifest.json`, as
+  the Electron one does, for Check for problems, which says "(Microsoft Store)" in its report.
+- Start with Windows is the package's startup task `BatteryHubStartup`, not the Run key. When Windows has it
+  switched off, the switch goes back and a notification leads to Windows' Startup settings. The task can't pass
+  `--hidden`, so with Start minimized on, every start is a hidden one (as in the Electron copy). The task keeps
+  its id, so what people chose should carry over.
+- Notifications use the package's own app id; their pictures are in the package's `LocalState`.
+
+Still open:
+
+- Settings: the Store's Electron app keeps `%APPDATA%\battery-hub` in the package's private folder. With the
+  same identity the Rust app should find it there and copy it as usual. To be proven by a real update from
+  the Electron package to the Rust one.
+- WebView2: a package can't run the installer's bootstrapper. A PC without it gets the app's own message with
+  a link to Microsoft's page (`page_missing`); see that it comes up from the package.
+- A PC with the beta and the Store's copy: the package can see the beta's `%APPDATA%\battery-hub-rust`, so the
+  Store's copy may start from the beta's settings instead of its own Electron ones.
+- The package itself: the manifest and the pictures in `packaging/store` can be used again; the build
+  (`scripts/build-store.js`) is electron-builder's and needs a counterpart (makeappx).
+
+**Sending it.** `store.yml` runs on every full release and builds the ELECTRON package from the tag. This
+branch has no `store.yml`, so a 3.0.0 tag from here would send nothing; with the Electron one merged in it
+would send the wrong app. It needs a Rust version before the 3.0.0 tag. Certification takes days, so the
+package goes in before release day and waits for it (a publishing hold or date for this one release; the
+usual rule is to publish by itself). Submitting needs the user's own OK.
+
 ## Stage 4: switch-over release 3.0.0
 
 Release with the final identity (the original logo again, no "Rust" badge): `latest.yml` points the Electron updater at the Rust installer,

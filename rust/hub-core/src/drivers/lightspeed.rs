@@ -10,19 +10,26 @@
 //! listing and a battery read on the same receiver never threw away each other's replies. Here
 //! everything runs one call at a time on the thread that owns the [`Hid`], so no lock is needed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, CString};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::{Channel, Hid, LogicalDevice, Receiver, Res};
 
 const LOGITECH: u16 = 0x046d;
-/// Lightspeed receivers this is known to work on (the G913 TKL / G502 X receiver, #210).
-pub const RECEIVER_PIDS: [u16; 1] = [0xc547];
+/// c548 is the Bolt receiver (issue #569: MX Keys S and MX Master 3S on one Bolt showed as one card).
+/// Bolt keeps its pairings at other 0xB5 sub-addresses (Solaar, BoltReceiver): 0x50+slot `<sub> <kind in
+/// the low nibble> <wpid lo> <wpid hi> <serial ..>`, and the name at 0x60+slot, asked with 01: `<sub> 01
+/// <length> <ASCII...>`. Bolt is not confirmed on hardware yet. (upgrade-electron 778b37d)
+pub const BOLT: u16 = 0xc548;
+/// Receivers split into one card per paired device (the G913 TKL / G502 X receiver, #210; Bolt).
+pub const RECEIVER_PIDS: [u16; 2] = [0xc547, BOLT];
 /// Lightspeed receivers that hold one device (Linux's hid-logitech-dj lists c539 and c53f as its
 /// gaming receivers). They aren't split: the receiver's card is that one device, so it can ask the
 /// device which unit it is (see hidpp identify), and its cable card joins it (issue #243, G903).
-pub const SINGLE_RECEIVER_PIDS: [u16; 2] = [0xc539, 0xc53f];
+/// c543: the G PRO 2 LIGHTSPEED's receiver (Linux hid-logitech-dj, #489; upgrade-electron 5b32f6e).
+pub const SINGLE_RECEIVER_PIDS: [u16; 3] = [0xc539, 0xc53f, 0xc543];
 
 /// lightspeed.js `isSingleReceiver`.
 pub fn is_single_receiver(device: &LogicalDevice) -> bool {
@@ -60,6 +67,48 @@ pub fn is_target(device: &LogicalDevice) -> bool {
         && channel_of(device, 0x02).is_some()
 }
 
+/// The c547 reports no USB serial number (Solaar shows HID_UNIQ empty), so the catalog puts two of
+/// them under one id (issue #487: a G515 on its own receiver next to a PRO X's) and only the first
+/// was asked. Windows names each collection ...&MI_02&Col01#8&<hash>&0&0000#{guid}; the collections
+/// of one receiver's HID++ interface share 8&<hash>&0. Only a device holding more than one HID++
+/// long channel is split this way, each part keeping only its own receiver's collections; one
+/// receiver stays as it was. (upgrade-electron eb883fd)
+static WINDOWS_COLLECTION: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?i)&col[0-9a-f]+#([^#]+)&[0-9a-f]{4}#").expect("valid pattern"));
+
+fn interface_of(path: &CStr) -> String {
+    let path = path.to_string_lossy();
+    WINDOWS_COLLECTION.captures(&path).map(|m| m[1].to_lowercase()).unwrap_or_default()
+}
+
+/// JS `receiversOf(device)`: each receiver behind this catalog device, with its cache key (the
+/// device id, or "<id>|<interface>" when split).
+fn receivers_of(device: &LogicalDevice) -> Vec<(LogicalDevice, String)> {
+    let whole = || vec![(device.clone(), device.id.clone())];
+    let longs = device.channels.iter().filter(|c| c.usage_page == 0xff00 && c.usage == 0x02).count();
+    if longs < 2 {
+        return whole();
+    }
+    let mut groups: Vec<(String, Vec<Channel>)> = Vec::new(); // in the order first seen, as a JS Map
+    for c in &device.channels {
+        let k = interface_of(&c.path);
+        match groups.iter_mut().find(|(g, _)| *g == k) {
+            Some((_, list)) => list.push(c.clone()),
+            None => groups.push((k, vec![c.clone()])),
+        }
+    }
+    let parts: Vec<(LogicalDevice, String)> = groups
+        .into_iter()
+        .map(|(k, channels)| (LogicalDevice { channels, ..device.clone() }, format!("{}|{k}", device.id)))
+        .filter(|(receiver, _)| is_target(receiver))
+        .collect();
+    if parts.is_empty() {
+        whole()
+    } else {
+        parts
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pairing {
     pub wpid: u16,
@@ -85,6 +134,53 @@ pub fn parse_name(params: &[u8]) -> Option<String> {
         return None;
     }
     Some(params[2..2 + length].iter().map(|&b| char::from(b)).collect())
+}
+
+/// Bolt pairing info (0xB5 0x50+n): `<sub> <kind in the low nibble> <wpid lo> <wpid hi> ..`.
+pub fn parse_bolt_pairing(params: &[u8]) -> Option<Pairing> {
+    if params.len() < 4 {
+        return None;
+    }
+    let wpid = u16::from_le_bytes([params[2], params[3]]);
+    (wpid != 0).then_some(Pairing { wpid, kind: params[1] & 0x0f })
+}
+
+/// Bolt device name (0xB5 0x60+n, asked with 01): `<sub> 01 <length> <ASCII...>`, at most 14
+/// characters, trailing NULs dropped.
+pub fn parse_bolt_name(params: &[u8]) -> Option<String> {
+    let length = usize::from(params.get(2).copied().unwrap_or(0)).min(14);
+    if length == 0 || params.len() < 3 + length {
+        return None;
+    }
+    let name: String = params[3..3 + length].iter().map(|&b| char::from(b)).collect();
+    let name = name.trim_end_matches('\0');
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// The registers of one kind of receiver: where its pairings and names sit (sub-address and first
+/// parameter) and how to read them (lightspeed.js `UNIFYING_LAYOUT` / `BOLT_LAYOUT`).
+struct Layout {
+    pairing: fn(u8) -> (u8, u8),
+    name: fn(u8) -> (u8, u8),
+    parse_pairing: fn(&[u8]) -> Option<Pairing>,
+    parse_name: fn(&[u8]) -> Option<String>,
+}
+
+const UNIFYING_LAYOUT: Layout =
+    Layout { pairing: |slot| (PAIRING + slot - 1, 0), name: |slot| (NAME + slot - 1, 0), parse_pairing, parse_name };
+const BOLT_LAYOUT: Layout = Layout {
+    pairing: |slot| (0x50 + slot, 0),
+    name: |slot| (0x60 + slot, 0x01),
+    parse_pairing: parse_bolt_pairing,
+    parse_name: parse_bolt_name,
+};
+
+fn layout_of(device: &LogicalDevice) -> &'static Layout {
+    if device.product_id == BOLT {
+        &BOLT_LAYOUT
+    } else {
+        &UNIFYING_LAYOUT
+    }
 }
 
 /// A device found paired in a receiver slot.
@@ -124,20 +220,21 @@ struct Scan {
     timed_out: Vec<u8>,
 }
 
-/// `ask(sub)` -> params of register 0xB5 at that sub-address. `answered` says the receiver replied
+/// `ask(sub, p1)` -> params of register 0xB5 at that sub-address. `answered` says the receiver replied
 /// for at least one slot. A slot that only timed out is listed in `timed_out`: it is most likely
 /// empty, but a reply can also be lost (G HUB talks to the same receiver), so what it held before is
 /// kept. Any other failure means the receiver could not be reached, and the whole scan counts as
 /// unanswered.
-fn scan_receiver(ask: &mut dyn FnMut(u8) -> Res<Vec<u8>>) -> Scan {
+fn scan_receiver(ask: &mut dyn FnMut(u8, u8) -> Res<Vec<u8>>, layout: &Layout) -> Scan {
     let mut answered = false;
     let mut devices = Vec::new();
     let mut timed_out = Vec::new();
     for slot in SLOTS {
-        let pairing = match ask(PAIRING + slot - 1) {
+        let (sub, p1) = (layout.pairing)(slot);
+        let pairing = match ask(sub, p1) {
             Ok(params) => {
                 answered = true;
-                parse_pairing(&params)
+                (layout.parse_pairing)(&params)
             }
             Err(e) => {
                 if e.starts_with("register error") {
@@ -151,14 +248,54 @@ fn scan_receiver(ask: &mut dyn FnMut(u8) -> Res<Vec<u8>>) -> Scan {
             }
         };
         let Some(pairing) = pairing else { continue };
-        let name = ask(NAME + slot - 1).ok().and_then(|params| parse_name(&params));
+        let (sub, p1) = (layout.name)(slot);
+        let name = ask(sub, p1).ok().and_then(|params| (layout.parse_name)(&params));
         devices.push(Found { slot, wpid: pairing.wpid, kind: pairing.kind, name });
     }
     Scan { answered, devices, timed_out }
 }
 
-/// JS `cache`: receiver id -> devices found on it, while it stays plugged in.
+/// JS `cache`: receiver id (| interface when split) -> devices found on it, while it stays plugged in.
 static CACHE: LazyLock<Mutex<HashMap<String, Vec<Found>>>> = LazyLock::new(Default::default);
+
+/// How long a receiver that answered none of the questions isn't asked again: each one takes 0.4 s to
+/// give up on, 2.4 s for its six places, at every new device list. A USB change or a manual Refresh
+/// asks at once.
+const SILENT_FOR: Duration = Duration::from_secs(10 * 60);
+
+static SILENT: LazyLock<Mutex<Silent>> = LazyLock::new(Default::default);
+
+/// Receivers (by their first collection's path) that said nothing the last time.
+#[derive(Default, Clone)]
+struct Silent {
+    until: HashMap<CString, Instant>,
+    /// Asked in this round, and whether anything came back.
+    asked: HashMap<CString, bool>,
+}
+
+impl Silent {
+    fn ask(&mut self, receiver: &LogicalDevice, fresh: bool, now: Instant, ask: impl FnOnce() -> Res<Vec<u8>>) -> Res<Vec<u8>> {
+        let key = receiver.channels.first().map(|c| c.path.clone()).unwrap_or_default();
+        if !fresh && self.until.get(&key).is_some_and(|until| now < *until) {
+            return Err("timeout waiting for register reply".into());
+        }
+        let answer = ask();
+        let heard = !matches!(&answer, Err(e) if e.starts_with("timeout"));
+        *self.asked.entry(key).or_default() |= heard;
+        answer
+    }
+
+    /// The round is over: who said nothing is left alone for a while.
+    fn settle(&mut self, now: Instant) {
+        for (key, heard) in self.asked.drain() {
+            if heard {
+                self.until.remove(&key);
+            } else {
+                self.until.insert(key, now + SILENT_FOR);
+            }
+        }
+    }
+}
 
 // HID++ 1.0 long register read of 0xB5: sent as a short report, answered as a long one. The
 // receiver's error answer is short, and Windows hands short and long reports to separate
@@ -172,9 +309,9 @@ const ERROR: u8 = 0x8f;
 const REPLY_MS: u64 = 400;
 const READ_SLICE_MS: i32 = 50;
 
-/// The short report asking for register 0xB5 at `sub`.
-pub fn request(sub: u8) -> [u8; 7] {
-    [SHORT, RECEIVER_INDEX, GET_LONG_REGISTER, PAIRING_REGISTER, sub, 0x00, 0x00]
+/// The short report asking for register 0xB5 at `sub`, with the first parameter `p1` (Bolt names: 01).
+pub fn request(sub: u8, p1: u8) -> [u8; 7] {
+    [SHORT, RECEIVER_INDEX, GET_LONG_REGISTER, PAIRING_REGISTER, sub, p1, 0x00]
 }
 
 /// The params of the receiver's answer to this sub-address (from the sub byte on), `Ok(None)` for
@@ -192,9 +329,9 @@ pub fn reply_to(frame: &[u8], sub: u8) -> Res<Option<Vec<u8>>> {
     Ok(Some(frame[4..].to_vec()))
 }
 
-/// JS `realAsk(parent)(sub)`: write the request on the short collection, then read both
+/// JS `realAsk(parent)(sub, p1)`: write the request on the short collection, then read both
 /// collections in turn, 50 ms each, until the answer comes or 400 ms pass.
-fn real_ask(hid: &mut Hid, parent: &LogicalDevice, sub: u8) -> Res<Vec<u8>> {
+fn real_ask(hid: &mut Hid, parent: &LogicalDevice, sub: u8, p1: u8) -> Res<Vec<u8>> {
     let (Some(short), Some(long)) = (channel_of(parent, 0x01), channel_of(parent, 0x02)) else {
         return Err("no command channel".into()); // is_target saw both
     };
@@ -205,7 +342,7 @@ fn real_ask(hid: &mut Hid, parent: &LogicalDevice, sub: u8) -> Res<Vec<u8>> {
     for path in ends {
         hid.read_queued(path)?; // a late reply to an old request is stale
     }
-    hid.write(ends[0], &request(sub))?;
+    hid.write(ends[0], &request(sub, p1))?;
     let deadline = Instant::now() + Duration::from_millis(REPLY_MS);
     while Instant::now() < deadline {
         for path in ends {
@@ -226,55 +363,80 @@ fn real_ask(hid: &mut Hid, parent: &LogicalDevice, sub: u8) -> Res<Vec<u8>> {
 /// Called by the poller after `Hid::list()`. A receiver is asked for its pairings when it is new;
 /// `fresh` asks every receiver again instead of using what it said last.
 pub fn expand_receivers(hid: &mut Hid, devices: Vec<LogicalDevice>, fresh: bool) -> Vec<LogicalDevice> {
-    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    expand(&mut cache, devices, fresh, &mut |parent, sub| real_ask(hid, parent, sub))
+    // Not locked while the receivers are asked: one that never answers would keep it (reader.rs).
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let mut silent = SILENT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let out = expand(&mut cache, devices, fresh, &mut |parent, sub, p1| silent.ask(parent, fresh, Instant::now(), || real_ask(hid, parent, sub, p1)));
+    silent.settle(Instant::now());
+    *CACHE.lock().unwrap_or_else(PoisonError::into_inner) = cache;
+    *SILENT.lock().unwrap_or_else(PoisonError::into_inner) = silent;
+    out
 }
+
+/// [`expand_receivers`] with what the receivers said last, asking none of them.
+pub fn expand_known_receivers(devices: Vec<LogicalDevice>) -> Vec<LogicalDevice> {
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    expand(&mut cache, devices, false, &mut |_, _, _| Err("not asked".into()))
+}
+
+/// The register read: (receiver, sub-address, first parameter) -> the answer's params.
+type AskFn<'a> = dyn FnMut(&LogicalDevice, u8, u8) -> Res<Vec<u8>> + 'a;
 
 /// `expand_receivers` with the cache and the register read passed in (the JS `ask` option).
 fn expand(
     cache: &mut HashMap<String, Vec<Found>>,
     devices: Vec<LogicalDevice>,
     fresh: bool,
-    ask: &mut dyn FnMut(&LogicalDevice, u8) -> Res<Vec<u8>>,
+    ask: &mut AskFn<'_>,
 ) -> Vec<LogicalDevice> {
-    cache.retain(|id, _| devices.iter().any(|d| &d.id == id)); // unplugged receivers are forgotten
+    // unplugged receivers are forgotten
+    let present: HashSet<String> =
+        devices.iter().filter(|d| is_target(d)).flat_map(|d| receivers_of(d).into_iter().map(|(_, key)| key)).collect();
+    cache.retain(|key, _| present.contains(key));
     let mut out = Vec::new();
     for device in devices {
         if !is_target(&device) {
             out.push(device);
             continue;
         }
-        if fresh || !cache.contains_key(&device.id) {
-            // The JS caught a failed scan as unanswered; scan_receiver itself never fails.
-            let scan = scan_receiver(&mut |sub| ask(&device, sub));
-            if scan.answered {
-                let kept: Vec<Found> = cache
-                    .get(&device.id)
-                    .map(|before| {
-                        before
-                            .iter()
-                            .filter(|d| scan.timed_out.contains(&d.slot) && !scan.devices.iter().any(|f| f.wpid == d.wpid))
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut found = scan.devices;
-                found.extend(kept);
-                found.sort_by_key(|f| f.slot);
-                if found.is_empty() {
-                    cache.remove(&device.id);
-                } else {
-                    cache.insert(device.id.clone(), found);
+        let mut children: Vec<LogicalDevice> = Vec::new();
+        for (receiver, key) in receivers_of(&device) {
+            if fresh || !cache.contains_key(&key) {
+                // The JS caught a failed scan as unanswered; scan_receiver itself never fails.
+                let scan = scan_receiver(&mut |sub, p1| ask(&receiver, sub, p1), layout_of(&receiver));
+                if scan.answered {
+                    let kept: Vec<Found> = cache
+                        .get(&key)
+                        .map(|before| {
+                            before
+                                .iter()
+                                .filter(|d| scan.timed_out.contains(&d.slot) && !scan.devices.iter().any(|f| f.wpid == d.wpid))
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut found = scan.devices;
+                    found.extend(kept);
+                    found.sort_by_key(|f| f.slot);
+                    if found.is_empty() {
+                        cache.remove(&key);
+                    } else {
+                        cache.insert(key.clone(), found);
+                    }
+                }
+            }
+            for f in cache.get(&key).into_iter().flatten() {
+                let child = child_of(&receiver, f); // receiver.id is the device's id: child ids don't change
+                if !children.iter().any(|c| c.id == child.id) {
+                    children.push(child); // the same model on two receivers: the first wins
                 }
             }
         }
-        match cache.get(&device.id) {
-            None => out.push(device),
-            Some(found) => {
-                let children: Vec<LogicalDevice> = found.iter().map(|f| child_of(&device, f)).collect();
-                out.push(LogicalDevice { expanded: true, ..device });
-                out.extend(children);
-            }
+        if children.is_empty() {
+            out.push(device);
+        } else {
+            out.push(LogicalDevice { expanded: true, ..device });
+            out.extend(children);
         }
     }
     out
@@ -364,10 +526,11 @@ mod tests {
     }
 
     #[test]
-    fn only_the_c547_receiver_with_both_hidpp_collections_is_a_target() {
+    fn only_the_c547_and_bolt_c548_receivers_with_both_hidpp_collections_are_targets() {
         let ch = [(0xff00, 1), (0xff00, 2)];
         assert!(is_target(&test_device(LOGITECH, 0xc547, "", &ch)));
-        assert!(!is_target(&test_device(LOGITECH, 0xc548, "", &ch)));
+        assert!(is_target(&test_device(LOGITECH, 0xc548, "", &ch)));
+        assert!(!is_target(&test_device(LOGITECH, 0xc52b, "", &ch)));
         assert!(!is_target(&test_device(LOGITECH, 0xc547, "", &ch[1..])));
         assert!(!is_target(&test_device(0x1234, 0xc547, "", &ch)));
     }
@@ -387,7 +550,7 @@ mod tests {
         Paired { pairing: hex("21 08 08 40 9f 11 00 02 b1"), name: named(0x41, "G502 X LS") }
     }
 
-    type Ask<'a> = Box<dyn FnMut(&LogicalDevice, u8) -> Res<Vec<u8>> + 'a>;
+    type Ask<'a> = Box<dyn FnMut(&LogicalDevice, u8, u8) -> Res<Vec<u8>> + 'a>;
 
     /// Answers per sub-address; anything not listed is an empty slot (the receiver's 0x8F error).
     fn answering<'a>(slots: &[Option<Paired>], calls: &'a RefCell<Vec<u8>>) -> Ask<'a> {
@@ -399,21 +562,21 @@ mod tests {
                 table.insert(0x40 + i, [&[0x40 + i][..], &dev.name[1..]].concat());
             }
         }
-        Box::new(move |_, sub| {
+        Box::new(move |_, sub, _| {
             calls.borrow_mut().push(sub);
             table.get(&sub).cloned().ok_or_else(|| "register error 9".to_string())
         })
     }
 
     fn failing<'a>(message: &'a str, calls: &'a RefCell<Vec<u8>>) -> Ask<'a> {
-        Box::new(move |_, sub| {
+        Box::new(move |_, sub, _| {
             calls.borrow_mut().push(sub);
             Err(message.to_string())
         })
     }
 
     fn failing_at<'a>(mut answers: Ask<'a>, bad_sub: u8, message: &'a str) -> Ask<'a> {
-        Box::new(move |d, sub| if sub == bad_sub { Err(message.to_string()) } else { answers(d, sub) })
+        Box::new(move |d, sub, p1| if sub == bad_sub { Err(message.to_string()) } else { answers(d, sub, p1) })
     }
 
     fn ids(list: &[LogicalDevice]) -> Vec<&str> {
@@ -421,6 +584,53 @@ mod tests {
     }
 
     const ALL: [&str; 3] = ["1133:50503:ABC", "1133:50503:ABC:408e", "1133:50503:ABC:409f"];
+
+    // test/lightspeed.test.js 'two c547 receivers without a serial (one id): each is asked for its
+    // own devices (#487)'
+    #[test]
+    fn two_c547_receivers_without_a_serial_are_each_asked_for_their_own_devices() {
+        let p = |hash: &str, col: u8, n: u8| {
+            format!(r"\\?\HID#VID_046D&PID_C547&MI_02&Col0{col}#8&{hash}&0&000{n}#{{4d1e55b2-f16f-11cf-88cb-001111000030}}")
+        };
+        let ch = |path: String, usage| Channel { path: std::ffi::CString::new(path).unwrap(), usage_page: 0xff00, usage, interface: -1 };
+        let both = LogicalDevice {
+            id: "1133:50503:".into(),
+            manufacturer: "Logitech".into(),
+            channels: vec![ch(p("aaaa", 1, 0), 1), ch(p("aaaa", 2, 1), 2), ch(p("bbbb", 1, 0), 1), ch(p("bbbb", 2, 1), 2)],
+            ..test_device(LOGITECH, 0xc547, "USB Receiver", &[])
+        };
+        let prox = Paired { pairing: hex("20 07 08 40 93 11 00 02 b1"), name: named(0x40, "PRO X") };
+        let g515 = Paired { pairing: hex("20 07 08 40 b4 11 00 01 b1"), name: named(0x40, "G515 LS TKL") };
+        let calls = RefCell::new(Vec::new());
+        let (mut on_a, mut on_b) = (answering(&[Some(prox)], &calls), answering(&[Some(g515)], &calls));
+        let asked = RefCell::new(0usize); // scans: each starts at slot 1's pairing
+        let mut ask = |r: &LogicalDevice, sub: u8, p1: u8| {
+            if sub == PAIRING {
+                *asked.borrow_mut() += 1;
+            }
+            if r.channels[0].path.to_string_lossy().contains("aaaa") {
+                on_a(r, sub, p1)
+            } else {
+                on_b(r, sub, p1)
+            }
+        };
+        let mut cache = HashMap::new();
+        let out = expand(&mut cache, vec![both.clone()], false, &mut ask);
+        assert_eq!(ids(&out), ["1133:50503:", "1133:50503::4093", "1133:50503::40b4"]);
+        assert_eq!(out[1..].iter().map(|d| d.product.as_str()).collect::<Vec<_>>(), ["PRO X", "G515 LS TKL"]);
+        assert!(out[1].channels.iter().all(|c| c.path.to_string_lossy().contains("aaaa")));
+        assert!(out[2].channels.iter().all(|c| c.path.to_string_lossy().contains("bbbb")));
+        assert_eq!(*asked.borrow(), 2);
+        // the G515's receiver unplugged: its card goes, the PRO X stays
+        let one = LogicalDevice { channels: both.channels[..2].to_vec(), ..both.clone() };
+        let again = expand(&mut cache, vec![one.clone()], false, &mut ask);
+        assert_eq!(ids(&again), ["1133:50503:", "1133:50503::4093"]);
+        assert_eq!(*asked.borrow(), 3); // one receiver alone is keyed by its id, as before: asked once more
+        let third = expand(&mut cache, vec![one], false, &mut ask);
+        assert_eq!(ids(&third), ["1133:50503:", "1133:50503::4093"]);
+        assert_eq!(*asked.borrow(), 3);
+        assert_eq!(interface_of(&std::ffi::CString::new(p("AbCd", 2, 1)).unwrap()), "8&abcd&0");
+    }
 
     #[test]
     fn a_receiver_lists_one_child_per_paired_device_after_the_receiver_itself() {
@@ -441,12 +651,46 @@ mod tests {
     #[test]
     fn non_target_devices_are_never_asked() {
         let calls = RefCell::new(Vec::new());
-        let bolt = LogicalDevice { id: "1133:50504:B".into(), product_id: 0xc548, ..receiver() };
+        let unifying = LogicalDevice { id: "1133:50475:B".into(), product_id: 0xc52b, ..receiver() };
         let other = LogicalDevice { id: "4660:1:C".into(), vendor_id: 0x1234, ..receiver() };
-        let devices = vec![bolt, other];
+        let devices = vec![unifying, other];
         let out = expand(&mut HashMap::new(), devices.clone(), false, &mut answering(&[Some(keyboard())], &calls));
         assert!(calls.borrow().is_empty());
         assert_eq!(out, devices);
+    }
+
+    // test/check-1219 'Bolt receiver c548 (#569): one card per paired device, Bolt pairing 0x50+slot and name
+    // 0x60+slot with 01'
+    #[test]
+    fn bolt_receiver_splits_into_one_card_per_paired_device() {
+        let bolt = LogicalDevice { id: "1133:50504:".into(), product_id: BOLT, ..receiver() };
+        assert!(is_target(&bolt));
+        let mut regs: HashMap<u8, Vec<u8>> = HashMap::new();
+        regs.insert(0x51, vec![0x51, 0x01, 0x6b, 0xb3, 0x11, 0x22, 0x33, 0x44]); // keyboard, wpid b36b
+        regs.insert(0x52, vec![0x52, 0x02, 0x82, 0xb0, 0x55, 0x66, 0x77, 0x88]); // mouse, wpid b082
+        regs.insert(0x61, [&[0x61, 0x01, 0x0a][..], b"MX Keys S\0\0"].concat());
+        regs.insert(0x62, [&[0x62, 0x01, 0x0e][..], b"MX Master 3S\0\0\0"].concat());
+        let asked = RefCell::new(Vec::new());
+        let mut ask = |_: &LogicalDevice, sub: u8, p1: u8| {
+            asked.borrow_mut().push((sub, p1));
+            regs.get(&sub).cloned().ok_or_else(|| "register error 2".to_string())
+        };
+        let out = expand(&mut HashMap::new(), vec![bolt], false, &mut ask);
+        let kids: Vec<(String, String, u8, Option<&str>)> = out
+            .iter()
+            .filter_map(|d| d.receiver.map(|r| (d.id.clone(), d.product.clone(), r.slot, d.device_type)))
+            .collect();
+        assert_eq!(
+            kids,
+            [
+                ("1133:50504::b36b".to_string(), "MX Keys S".to_string(), 1, Some("keyboard")),
+                ("1133:50504::b082".to_string(), "MX Master 3S".to_string(), 2, Some("mouse"))
+            ]
+        );
+        assert!(asked.borrow().contains(&(0x61, 0x01)));
+        assert!(!asked.borrow().iter().any(|&(s, _)| (0x20..0x30).contains(&s)), "no Unifying sub-addresses on Bolt");
+        assert_eq!(request(0x61, 0x01), [0x10, 0xff, 0x83, 0xb5, 0x61, 0x01, 0x00]);
+        assert_eq!(parse_bolt_name(&[0x61, 0x01, 0x03, 0, 0, 0]), None, "only NULs");
     }
 
     #[test]
@@ -549,7 +793,7 @@ mod tests {
     #[test]
     fn register_requests_and_replies_match_what_the_receiver_sent() {
         let pad20 = |b: &[u8]| crate::drivers::exchange::pad(b, 20);
-        assert_eq!(request(0x20), [0x10, 0xff, 0x83, 0xb5, 0x20, 0x00, 0x00]);
+        assert_eq!(request(0x20, 0), [0x10, 0xff, 0x83, 0xb5, 0x20, 0x00, 0x00]);
         let reply = pad20(&[0x11, 0xff, 0x83, 0xb5, 0x20, 0x07, 0x08, 0x40, 0x8e]);
         assert_eq!(reply_to(&reply, 0x20).unwrap().unwrap()[0], 0x20);
         assert_eq!(parse_pairing(&reply_to(&reply, 0x20).unwrap().unwrap()).unwrap().wpid, 0x408e);

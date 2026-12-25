@@ -6,7 +6,7 @@
 //!   preview, copies the Electron settings over (when the Rust app has none, or older ones), then
 //!   silently uninstalls both; the start-with-Windows entry moves to `<new exe>`; electron-updater's
 //!   download folder goes. The Electron settings folder (%APPDATA%\battery-hub) stays as it was:
-//!   the way back.
+//!   the way back. The Microsoft Store's copy is never closed or removed.
 //! - `--write-manifest`, after the files are in: package-manifest.json beside the .exe, the file
 //!   list Settings > Help checks the install against; it also marks an installed copy, the only
 //!   kind that looks for updates (updater.rs).
@@ -118,7 +118,8 @@ pub fn run_command(exe: &Path, old: &[&str]) -> String {
 /// Electron uninstaller keeping them). With `replacing` (an Electron app is being replaced) also
 /// when the Electron app's file is the newer one: a beta tried once, long ago, left its copy
 /// behind while the Electron app went on being used. The copy it replaces stays beside it, as
-/// battery-hub.json.before-<version>.
+/// battery-hub.json.before-<version>. Settings this app itself has used (3.0, then back to 2.x, then
+/// updated to 3.0 again) are never replaced: they only get the devices added meanwhile.
 fn copy_settings(data_root: &Path, replacing: bool, dry_run: bool) {
     let from = data_root.join(crate::ELECTRON_DIR).join("battery-hub.json");
     let to = data_root.join(crate::DATA_DIR).join("battery-hub.json");
@@ -132,18 +133,29 @@ fn copy_settings(data_root: &Path, replacing: bool, dry_run: bool) {
     }
     let keep = to.with_file_name(format!("battery-hub.json.before-{}", env!("CARGO_PKG_VERSION")));
     if dry_run {
+        if newer && hub_core::store::is_owned(&to) {
+            say("would keep this app's own settings and add the devices only the Electron app has");
+            return;
+        }
         say(&format!("would copy {} to {}{}", from.display(), to.display(), if newer { format!(" (newer; the old copy to {})", keep.display()) } else { String::new() }));
         return;
     }
     let _ = std::fs::create_dir_all(to.parent().unwrap());
+    if newer && hub_core::store::is_owned(&to) {
+        match hub_core::store::add_missing_devices(&from, &to) {
+            Ok(n) => say(&format!("kept this app's own settings; {n} devices added from the Electron app's")),
+            Err(e) => say(&format!("kept this app's own settings; the Electron app's devices weren't added: {e}")),
+        }
+        return;
+    }
     if newer {
         if let Err(e) = std::fs::copy(&to, &keep) {
             say(&format!("couldn't keep the Rust app's settings ({e}), so they stay as they are"));
             return;
         }
     }
-    match std::fs::copy(&from, &to) {
-        Ok(_) => say(&format!("copied the Electron app's settings{}", if newer { " (newer than the Rust app's, which are kept beside them)" } else { "" })),
+    match hub_core::store::import_file(&from, &to) {
+        Ok(()) => say(&format!("copied the Electron app's settings{}", if newer { " (newer than the Rust app's, which are kept beside them)" } else { "" })),
         Err(e) => say(&format!("couldn't copy the Electron app's settings: {e}")),
     }
 }
@@ -202,7 +214,16 @@ pub fn migrate(o: &Options) -> i32 {
     // A copy started from anywhere else (not installed by its installer) would keep polling.
     if o.electron_dirs.is_empty() {
         // (In a dry run the installs above are still running: not counted again.)
-        let stray: Vec<_> = electron::running().into_iter().filter(|p| !installs.iter().any(|i| electron::is_inside(&p.exe, &i.dir))).collect();
+        let (store, stray): (Vec<_>, Vec<_>) = electron::running()
+            .into_iter()
+            .filter(|p| !installs.iter().any(|i| electron::is_inside(&p.exe, &i.dir)))
+            .partition(|p| electron::from_the_store(&p.exe));
+        // The Microsoft Store's copy stays as it is, running too: the Store updates it to 3.0.0 itself
+        // (msix.rs). While it is still the Electron app and both run, the app offers to close the other
+        // one (electron.rs watch).
+        if !store.is_empty() {
+            say(&format!("the Microsoft Store's Battery Hub is running ({} processes): left alone", store.len()));
+        }
         if !stray.is_empty() {
             say(&format!("{} more Electron app processes running{}", stray.len(), if dry { ": would close them" } else { ": closing them" }));
             if !dry {
@@ -353,6 +374,31 @@ mod tests {
         assert_eq!(run_command(exe, &[r#""C:\x\Battery Hub.exe" --hidden"#]), r#""C:\Users\a\AppData\Local\Battery Hub\Battery Hub.exe" --hidden"#);
         assert_eq!(run_command(exe, &[r#""C:\x\Battery Hub.exe""#]), r#""C:\Users\a\AppData\Local\Battery Hub\Battery Hub.exe""#);
         assert_eq!(run_command(exe, &[r#""C:\x\Battery Hub.exe""#, r#""C:\y\b.exe" --hidden"#]), r#""C:\Users\a\AppData\Local\Battery Hub\Battery Hub.exe" --hidden"#);
+    }
+
+    #[test]
+    fn going_back_and_forth_never_loses_this_apps_settings() {
+        let root = std::env::temp_dir().join(format!("bh-copy-settings-{}", std::process::id()));
+        let (theirs, ours) = (root.join(crate::ELECTRON_DIR).join("battery-hub.json"), root.join(crate::DATA_DIR).join("battery-hub.json"));
+        for f in [&theirs, &ours] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        }
+        let write = |f: &Path, name: &str, extra: &str| std::fs::write(f, format!(r#"{{"devices":{{"{name}":{{"id":"{name}"}}}},"settings":{{}}{extra}}}"#)).unwrap();
+        let has = |name: &str| std::fs::read_to_string(&ours).unwrap().contains(name);
+        // Used by this app, then 2.x again: its file is the newer one.
+        write(&ours, "1:1:", r#","rustApp":"3.0.0""#);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        write(&theirs, "2:2:", "");
+        copy_settings(&root, true, false);
+        assert!(has("1:1:") && has("2:2:"));
+        // A beta's leftover is replaced, and kept beside it.
+        write(&ours, "3:3:", "");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        write(&theirs, "2:2:", "");
+        copy_settings(&root, true, false);
+        assert!(!has("3:3:") && has("2:2:"));
+        assert!(ours.with_file_name(format!("battery-hub.json.before-{}", env!("CARGO_PKG_VERSION"))).is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

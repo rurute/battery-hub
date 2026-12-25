@@ -80,8 +80,12 @@ const VGN_COMPX_PIDS: [u16; 16] = [
 ///   on 0xFF02/0x0002 (956zs/hecatectl, 90 % on hardware; evren-oct/vigil-watt, 50 % from HECATE
 ///   Connect's config). By exact id: HECATE's G5 Max headsets under 0x35bb have that collection too.
 ///   Not confirmed on hardware.
-const OTHER_BRANDS: [&str; 11] = [
-    "3710:5406", "3710:3414", "3710:3510", "3710:3527", "3710:5504", "3710:7507", "33e4:3854", "3367:1961", "14a5:c009",
+/// - CHERRY XTRFY 1K Mouse Receiver 046a:0330 (issue #594) and the M64 Wireless on its cable 046a:0332
+///   (commitblyat/compx-mouse-tool PROTOCOL.md, on the mouse with firmware 2.00; krisgfx9 caught
+///   08 04 00 00 00 02 5f 00 0f f4 .. e5 at 95 %, 4084 mV). Not confirmed on hardware here.
+///   (upgrade-electron ac4b0b5)
+const OTHER_BRANDS: [&str; 13] = [
+    "046a:0330", "046a:0332", "3710:5406", "3710:3414", "3710:3510", "3710:3527", "3710:5504", "3710:7507", "33e4:3854", "3367:1961", "14a5:c009",
     "14a5:c010", "35bb:d3fb",
 ];
 
@@ -91,8 +95,9 @@ const OTHER_BRANDS: [&str; 11] = [
 /// cable: Redragon's own software for it (OemDrv, read 2026-12-01) takes only levels 0-10 there and
 /// shows them x10. 0xfa4a: Ardor Gaming Renegade (issue #406); its owner on BatteryTray
 /// (qu1ncky/BatteryTray #18) captured 09 04 00 00 00 02 07 .. 3F while Ardor's own utility showed
-/// 70 %, the frame in #406's scan.
-const TENTHS_RECEIVERS: [u16; 4] = [0xfa3f, 0xfa07, 0xfa08, 0xfa4a];
+/// 70 %, the frame in #406's scan. fa55 / fa56: the first Fantech Helios XD3, receiver and cable;
+/// Fantech's own program counts 1-10 (GitterBois/fantech-helios-xd3-linux; upgrade-electron ba2d6f5).
+const TENTHS_RECEIVERS: [u16; 6] = [0xfa3f, 0xfa07, 0xfa08, 0xfa4a, 0xfa55, 0xfa56];
 
 /// Some receivers in this family, such as 25a7:fa07 (Redragon M901P-KS, issue #92) and 25a7:fa7c
 /// (AJAZZ AJ199, issue #196), have report 8 only as a 17-byte feature report, so the command
@@ -139,6 +144,8 @@ pub(crate) trait HidIo {
     fn read(&mut self, path: &CStr, timeout_ms: i32) -> Res<Vec<u8>>;
     fn read_queued(&mut self, path: &CStr) -> Res<Vec<Vec<u8>>>;
     fn write(&mut self, path: &CStr, bytes: &[u8]) -> Res<usize>;
+    /// node-hid's own `dev.write`: a failed one leaves the handle being listened on open.
+    fn write_keeping_handle(&mut self, path: &CStr, bytes: &[u8]) -> Res<usize>;
     fn get_feature_report(&mut self, path: &CStr, report_id: u8, length: usize) -> Res<Vec<u8>>;
     fn send_feature_report(&mut self, path: &CStr, bytes: &[u8]) -> Res<()>;
     /// HidD_SetOutputReport (the Electron app ran output-report.ps1 for it).
@@ -157,6 +164,9 @@ impl HidIo for Hid {
     }
     fn write(&mut self, path: &CStr, bytes: &[u8]) -> Res<usize> {
         Hid::write(self, path, bytes)
+    }
+    fn write_keeping_handle(&mut self, path: &CStr, bytes: &[u8]) -> Res<usize> {
+        Hid::write_keeping_handle(self, path, bytes)
     }
     fn get_feature_report(&mut self, path: &CStr, report_id: u8, length: usize) -> Res<Vec<u8>> {
         Hid::get_feature_report(self, path, report_id, length)
@@ -216,6 +226,17 @@ pub(crate) fn matches(d: &LogicalDevice) -> bool {
 /// (TENTHS_RECEIVERS). At 100 the mouse is full: it keeps saying "charging" while on its cable, so
 /// that is read as done.
 pub fn parse_frame(arr: &[u8], tenths: bool) -> Option<Reading> {
+    parse_frame_with(arr, tenths, false)
+}
+
+/// DAREU: Compx receivers of DAREU mice (vendor 260d), whose own ALL IN ONE app (1.5.8.26,
+/// PageDeviceInfoJm.BatteryCallback) draws a charging bolt for state 2 as well (#392).
+/// (upgrade-electron a89926b)
+const DAREU: u16 = 0x260d;
+
+/// JS `parseFrame(arr, tenths, twoCharges)`: `two_charges` counts state 2 of an 08 04 frame as
+/// charging too (DAREU).
+pub fn parse_frame_with(arr: &[u8], tenths: bool, two_charges: bool) -> Option<Reading> {
     if arr.get(1) != Some(&0x04) {
         return None;
     }
@@ -229,8 +250,8 @@ pub fn parse_frame(arr: &[u8], tenths: bool) -> Option<Reading> {
             capacity *= 10;
         }
         // charging only when byte 7 is 1, as ATK/VXE's own hub reads it (COMPX GetBatteryLevel,
-        // Jr.charging)
-        let charging = capacity < 100 && arr.get(7) == Some(&1);
+        // Jr.charging); DAREU's own app also when it is 2
+        let charging = capacity < 100 && (arr.get(7) == Some(&1) || (two_charges && arr.get(7) == Some(&2)));
         // JS `(arr[8] << 8) | arr[9]`: a missing byte counts as 0
         let byte = |i: usize| u32::from(arr.get(i).copied().unwrap_or(0));
         return Some(Reading::new(capacity, charging).with_voltage((byte(8) << 8) | byte(9)));
@@ -294,6 +315,62 @@ pub(crate) fn read_battery(io: &mut impl HidIo, d: &LogicalDevice) -> Res<Readin
     read_mouse(io, d)
 }
 
+/// Pulsar's own configurator (PULSAR BIBIMBAP 1.2.3, its cMouse page, read 2026-12-12; issue #467)
+/// shows a level worked out from the voltage the mouse sends (bytes 8-9), not the mouse's own level
+/// byte: 5 % per step of this table (mV), straight between steps, 100 above the last (99 while
+/// charging). The configurator also nudges 0 and 15 up by one. The mouse's own byte is kept when no
+/// voltage came. (upgrade-electron 0e59ab3)
+const PULSAR: u16 = 0x3710;
+/// Redragon's King Pro 4K (M916-PRO-4K) software (v1.0.0.4, its HIDUsb.dll and Cfg BatteryParam; read
+/// 2026-12-13, issue #432) works the level out from the voltage with this same table and the same
+/// steps, for its receivers 3554:f54c / f54f and the mouse on its cable f54d. Scyrox's S-center
+/// 3.1.0 web driver (www.scyrox.net, read 2026-12-14, issue #506) does the same for its receivers
+/// f517 / f5f4 / f5f7 and cables f515 / f5f6. Exact ids: 3554 is also VXE's (none of these is in
+/// ATK/VXE's hub). (upgrade-electron b3f42d5, b324dd2)
+const VOLTAGE_LEVEL: [(u16, u16); 8] = [
+    (0x3554, 0xf54c),
+    (0x3554, 0xf54f),
+    (0x3554, 0xf54d),
+    (0x3554, 0xf517),
+    (0x3554, 0xf5f4),
+    (0x3554, 0xf5f7),
+    (0x3554, 0xf515),
+    (0x3554, 0xf5f6),
+];
+
+/// kysona.js `usesVoltage`: the level comes from the voltage table.
+pub fn uses_voltage(d: &LogicalDevice) -> bool {
+    d.vendor_id == PULSAR || VOLTAGE_LEVEL.contains(&(d.vendor_id, d.product_id))
+}
+const PULSAR_MV: [u32; 21] =
+    [3050, 3420, 3480, 3540, 3600, 3660, 3720, 3760, 3800, 3840, 3880, 3920, 3940, 3960, 3980, 4000, 4020, 4040, 4060, 4080, 4110];
+
+/// kysona.js `pulsarLevel(mv, charging)`: None below the table or without a voltage.
+pub fn pulsar_level(mv: Option<u32>, charging: bool) -> Option<u8> {
+    let mv = mv.filter(|&mv| mv > 0)?;
+    let Some(step) = PULSAR_MV.iter().position(|&top| mv < top) else {
+        return Some(if charging { 99 } else { 100 });
+    };
+    if step == 0 {
+        return None; // below the table: the mouse's own byte says more
+    }
+    let low = PULSAR_MV[step - 1];
+    let mut level = f64::from(mv - low) / (f64::from(PULSAR_MV[step] - low) / 5.0) + 5.0 * (step - 1) as f64;
+    if level == 0.0 || level == 15.0 {
+        level += 1.0;
+    }
+    // JS Math.round: half up (the level is never negative here).
+    let level = (level + 0.5).floor() as u8;
+    (level != 0).then_some(level)
+}
+
+fn pulsar_reading(reading: Reading) -> Reading {
+    match pulsar_level(reading.voltage_mv, reading.charging == Some(true)) {
+        Some(capacity) => Reading { capacity, ..reading },
+        None => reading,
+    }
+}
+
 /// The mouse read itself, also used by compx.rs when the 3554:fa09 receiver turns out to carry a
 /// mouse.
 pub(crate) fn read_mouse(io: &mut impl HidIo, d: &LogicalDevice) -> Res<Reading> {
@@ -306,9 +383,11 @@ pub(crate) fn read_mouse(io: &mut impl HidIo, d: &LogicalDevice) -> Res<Reading>
     // so a device report shows where it failed.
     let answers = answer_channel(d);
     let tenths = reads_tenths(d);
+    let two_charges = d.vendor_id == DAREU;
     let mut failures: Vec<(&Channel, String)> = Vec::new();
     for (i, channel) in channels.iter().enumerate() {
-        match read_from(io, channel, if i == 0 { answers } else { None }, tenths) {
+        match read_from(io, channel, if i == 0 { answers } else { None }, tenths, two_charges) {
+            Ok(reading) if uses_voltage(d) => return Ok(pulsar_reading(reading)),
             Ok(reading) => return Ok(reading),
             Err(e) if refused(&e) => failures.push((channel, e)),
             Err(e) => return Err(e),
@@ -320,17 +399,17 @@ pub(crate) fn read_mouse(io: &mut impl HidIo, d: &LogicalDevice) -> Res<Reading>
     Err(failures.iter().map(|(c, e)| format!("{} {e}", channel_name(c))).collect::<Vec<_>>().join("; "))
 }
 
-fn read_from(io: &mut impl HidIo, channel: &Channel, answers: Option<&Channel>, tenths: bool) -> Res<Reading> {
+fn read_from(io: &mut impl HidIo, channel: &Channel, answers: Option<&Channel>, tenths: bool, two_charges: bool) -> Res<Reading> {
     let path = channel.path.as_c_str();
     if let Some(answers) = answers {
         if path_known(&SPLIT, path) {
-            return read_split(io, channel, answers, tenths);
+            return read_split(io, channel, answers, tenths, two_charges);
         }
     }
     if path_known(&FEATURE_ONLY, path) {
-        return read_by_feature(io, channel, tenths);
+        return read_by_feature(io, channel, tenths, two_charges);
     }
-    let e = match read_by_input(io, channel, tenths) {
+    let e = match read_by_input(io, channel, tenths, two_charges) {
         Ok(reading) => return Ok(reading),
         Err(e) => e,
     };
@@ -338,7 +417,7 @@ fn read_from(io: &mut impl HidIo, channel: &Channel, answers: Option<&Channel>, 
         return Err(e);
     }
     if let Some(answers) = answers {
-        match read_split(io, channel, answers, tenths) {
+        match read_split(io, channel, answers, tenths, two_charges) {
             Ok(reading) => {
                 remember_path(&SPLIT, path);
                 return Ok(reading);
@@ -348,7 +427,7 @@ fn read_from(io: &mut impl HidIo, channel: &Channel, answers: Option<&Channel>, 
         }
     }
     remember_path(&FEATURE_ONLY, path);
-    match read_by_feature(io, channel, tenths) {
+    match read_by_feature(io, channel, tenths, two_charges) {
         Ok(reading) => Ok(reading),
         Err(feature_error) if feature_error == ASLEEP => Err(feature_error),
         // Not a feature-only receiver either: report what went wrong both ways.
@@ -371,9 +450,9 @@ fn ask_by_feature(io: &mut impl HidIo, path: &CStr, request: &[u8; FRAME_LENGTH]
     Ok(Vec::new())
 }
 
-fn read_by_feature(io: &mut impl HidIo, channel: &Channel, tenths: bool) -> Res<Reading> {
+fn read_by_feature(io: &mut impl HidIo, channel: &Channel, tenths: bool, two_charges: bool) -> Res<Reading> {
     let path = channel.path.as_c_str();
-    let result = ask_by_feature_until_answered(io, path, tenths);
+    let result = ask_by_feature_until_answered(io, path, tenths, two_charges);
     if let Err(e) = &result {
         if e != ASLEEP {
             forget_path(&FEATURE_ONLY, path);
@@ -382,7 +461,7 @@ fn read_by_feature(io: &mut impl HidIo, channel: &Channel, tenths: bool) -> Res<
     result
 }
 
-fn ask_by_feature_until_answered(io: &mut impl HidIo, path: &CStr, tenths: bool) -> Res<Reading> {
+fn ask_by_feature_until_answered(io: &mut impl HidIo, path: &CStr, tenths: bool, two_charges: bool) -> Res<Reading> {
     io.acquire(path)?;
     let deadline = Instant::now() + RESPONSE_TIMEOUT;
     let mut off_in_a_row = 0;
@@ -395,7 +474,7 @@ fn ask_by_feature_until_answered(io: &mut impl HidIo, path: &CStr, tenths: bool)
             }
         } else {
             off_in_a_row = 0;
-            if let Some(reading) = parse_frame(&ask_by_feature(io, path, &BATTERY_REQUEST)?, tenths) {
+            if let Some(reading) = parse_frame_with(&ask_by_feature(io, path, &BATTERY_REQUEST)?, tenths, two_charges) {
                 return Ok(reading);
             }
         }
@@ -405,7 +484,7 @@ fn ask_by_feature_until_answered(io: &mut impl HidIo, path: &CStr, tenths: bool)
 }
 
 /// The Redragon split (see SPLIT): ask on the command collection, read the answer on `answers`.
-fn read_split(io: &mut impl HidIo, channel: &Channel, answers: &Channel, tenths: bool) -> Res<Reading> {
+fn read_split(io: &mut impl HidIo, channel: &Channel, answers: &Channel, tenths: bool, two_charges: bool) -> Res<Reading> {
     let out = channel.path.as_c_str();
     let input = answers.path.as_c_str();
     io.acquire(out)?;
@@ -425,7 +504,7 @@ fn read_split(io: &mut impl HidIo, channel: &Channel, answers: &Channel, tenths:
             next_poke = Instant::now() + REPOKE;
         }
         let frame = io.read(input, READ_SLICE_MS)?;
-        if let Some(reading) = parse_frame(&frame, tenths) {
+        if let Some(reading) = parse_frame_with(&frame, tenths, two_charges) {
             return Ok(reading);
         }
         match parse_status(&frame) {
@@ -463,7 +542,7 @@ fn split_send(io: &mut impl HidIo, out: &CStr, request: &[u8], by_write: &mut bo
 /// "connected" for a mouse that is asleep or off (seen on a VXE R1 Pro), so the status question
 /// goes on until the battery answers. A receiver that never answers it gets the battery request
 /// anyway.
-fn read_by_input(io: &mut impl HidIo, channel: &Channel, tenths: bool) -> Res<Reading> {
+fn read_by_input(io: &mut impl HidIo, channel: &Channel, tenths: bool, two_charges: bool) -> Res<Reading> {
     let path = channel.path.as_c_str();
     io.acquire(path)?;
     io.read_queued(path)?; // a late reply to an old request is stale
@@ -475,15 +554,15 @@ fn read_by_input(io: &mut impl HidIo, channel: &Channel, tenths: bool) -> Res<Re
     let mut off_in_a_row = 0;
     while Instant::now() < deadline {
         if Instant::now() >= next_poke {
-            io.write(path, &STATUS_REQUEST)?;
+            io.write_keeping_handle(path, &STATUS_REQUEST)?;
             if connected == Some(true) || (connected.is_none() && pokes > 0) {
-                io.write(path, &BATTERY_REQUEST)?;
+                io.write_keeping_handle(path, &BATTERY_REQUEST)?;
             }
             pokes += 1;
             next_poke = Instant::now() + REPOKE;
         }
         let frame = io.read(path, READ_SLICE_MS)?;
-        if let Some(reading) = parse_frame(&frame, tenths) {
+        if let Some(reading) = parse_frame_with(&frame, tenths, two_charges) {
             return Ok(reading);
         }
         match parse_status(&frame) {
@@ -661,6 +740,10 @@ pub(crate) mod fake {
             Ok(bytes.len())
         }
 
+        fn write_keeping_handle(&mut self, path: &CStr, bytes: &[u8]) -> Res<usize> {
+            self.write(path, bytes)
+        }
+
         fn get_feature_report(&mut self, path: &CStr, _report_id: u8, _length: usize) -> Res<Vec<u8>> {
             let dev = self.at(path)?;
             if let Some(e) = &dev.feature_error {
@@ -793,12 +876,104 @@ mod tests {
         assert!(!Kysona.matches(&test_device(0x35bb, 0xa228, "", &channels)), "other HECATE ids are not claimed");
     }
 
+    // test/check-1222.test.js 'CHERRY XTRFY 1K receiver 046a:0330 is read with the Compx mouse frame' (#594)
+    #[test]
+    fn cherry_xtrfy_1k_receiver_046a_0330_is_read_with_the_compx_mouse_frame() {
+        let channels = [(0xff05, 0), (0xff03, 0), (0x0c, 1), (1, 0x80), (0xff02, 2), (0xff04, 2), (1, 2), (1, 6)];
+        assert_eq!(detected(&test_device(0x046a, 0x0330, "Cherry XTRFY 1K Mouse Receiver", &channels)), Some("kysona"));
+        assert_eq!(detected(&test_device(0x046a, 0x0332, "CHERRY XTRFY M64", &channels)), Some("kysona"));
+        let frame = [0x08, 0x04, 0, 0, 0, 0x02, 0x5f, 0, 0x0f, 0xf4, 0, 0, 0, 0, 0, 0, 0xe5];
+        let reading = parse_frame(&frame, false).unwrap();
+        assert_eq!((reading.capacity, reading.charging, reading.voltage_mv), (95, Some(false), Some(4084)));
+        // CHERRY's other products keep their own drivers
+        assert_ne!(detected(&test_device(0x046a, 0xa087, "", &channels)), Some("kysona"));
+    }
+
     #[test]
     fn dareu_a950_air_and_its_receiver_are_claimed_by_the_compx_chip_reader() {
         // issue #392
         let channels = [(1, 2), (0xff05, 0), (0xff03, 0), (0x0c, 1), (1, 0x80), (0xff02, 2), (0xff04, 2), (1, 6)];
         assert_eq!(detected(&test_device(0x260d, 0x1174, "", &channels)), Some("kysona"));
         assert_eq!(detected(&test_device(0x260d, 0x1175, "", &channels)), Some("kysona"));
+    }
+
+    // test/check-1212.test.js 'Pulsar mice: the level comes from the voltage, as Pulsar's own
+    // configurator works it out (#467)'
+    #[test]
+    fn pulsar_level_comes_from_the_voltage_as_pulsars_configurator_works_it_out() {
+        assert_eq!(pulsar_level(Some(3800), false), Some(40));
+        assert_eq!(pulsar_level(Some(4000), false), Some(75));
+        assert_eq!(pulsar_level(Some(4110), false), Some(100));
+        assert_eq!(pulsar_level(Some(4200), true), Some(99));
+        assert_eq!(pulsar_level(Some(3050), false), Some(1), "0 is nudged to 1, as in Pulsar's code");
+        assert_eq!(pulsar_level(Some(2900), false), None, "below the table: the mouse's own byte stays");
+        assert_eq!(pulsar_level(Some(0), false), None);
+        assert_eq!(pulsar_level(None, false), None);
+        // inside a step, and 15 nudged to 16
+        assert_eq!(pulsar_level(Some(3450), false), Some(8));
+        assert_eq!(pulsar_level(Some(3540), false), Some(16));
+        assert_eq!(pulsar_level(Some(3600), false), Some(20));
+    }
+
+    // test/check-1212.test.js 'Redragon King Pro 4K receivers use the voltage table, other 3554 ids keep
+    // the mouse's byte (#432)'
+    // test/check-1212.test.js 'DAREU Compx receivers: charging state 2 is charging too, other makers only 1
+    // (#392)' (upgrade-electron a89926b)
+    #[test]
+    fn dareu_compx_receivers_charging_state_2_is_charging_too_other_makers_only_1() {
+        let f = [0x08, 0x04, 0, 0, 0, 0, 60, 2, 0x0f, 0xa0];
+        assert_eq!(parse_frame(&f, false).unwrap().charging, Some(false));
+        assert_eq!(parse_frame_with(&f, false, true).unwrap().charging, Some(true));
+        assert_eq!(parse_frame(&[0x08, 0x04, 0, 0, 0, 0, 60, 1, 0, 0], false).unwrap().charging, Some(true));
+        assert_eq!(parse_frame_with(&[0x08, 0x04, 0, 0, 0, 0, 100, 2, 0, 0], false, true).unwrap().charging, Some(false), "full");
+        // a whole read: DAREU's receiver gets state 2 as charging, another maker's doesn't
+        let mut fake = Fake::default();
+        let dareu = device(0x260d, 0x1175, &[(0xff02, 2, "dareu-2")]);
+        script(&mut fake, "dareu-2", vec![vec![], status_on(), reply(60, 2)]);
+        assert_eq!(read_mouse(&mut fake, &dareu).unwrap().charging, Some(true));
+        let vxe = device(0x3554, 0xf58c, &[(0xff02, 2, "vxe-2")]);
+        script(&mut fake, "vxe-2", vec![vec![], status_on(), reply(60, 2)]);
+        assert_eq!(read_mouse(&mut fake, &vxe).unwrap().charging, Some(false));
+    }
+
+    #[test]
+    fn king_pro_4k_receivers_use_the_voltage_table_other_3554_ids_keep_the_mouses_byte() {
+        let d = |v, p| device(v, p, &[(0xff02, 2, "kp-a"), (0xff04, 2, "kp-b")]);
+        assert!(uses_voltage(&d(0x3554, 0xf54f)));
+        assert!(uses_voltage(&d(0x3554, 0xf54c)));
+        assert!(uses_voltage(&d(0x3554, 0xf54d)));
+        assert!(uses_voltage(&d(0x3710, 0x5406)));
+        assert!(!uses_voltage(&d(0x3554, 0xf58c)));
+        assert_eq!(detected(&d(0x3554, 0xf54f)), Some("kysona"));
+        let mut fake = Fake::default();
+        let king = device(0x3554, 0xf54f, &[(0xff02, 2, "k-king")]);
+        script(&mut fake, "k-king", vec![vec![], status_on(), reply(88, 0)]);
+        assert_eq!(read_mouse(&mut fake, &king).unwrap().capacity, 75, "4000 mV");
+    }
+
+    // test/check-1212.test.js 'Scyrox S-center receivers: level from the voltage, the reporter's
+    // 3641 mV is 23 % (#506)'
+    #[test]
+    fn scyrox_s_center_receivers_level_from_the_voltage_3641_mv_is_23() {
+        let d = |p| device(0x3554, p, &[(0xff02, 2, "sc-a")]);
+        for p in [0xf517, 0xf5f4, 0xf5f7, 0xf515, 0xf5f6] {
+            assert!(uses_voltage(&d(p)), "{p:04x}");
+            assert!(crate::unconfirmed::IDS.contains(&format!("3554:{p:04x}").as_str()), "{p:04x}");
+        }
+        assert!(!uses_voltage(&d(0xf500)));
+        assert_eq!(pulsar_level(Some(3641), false), Some(23));
+    }
+
+    #[test]
+    fn only_a_pulsar_mouse_gets_the_level_from_its_voltage() {
+        // reply() carries 0x0FA0 = 4000 mV, which Pulsar's table puts at 75 %
+        for (vendor, path, want) in [(0x3710, "k-pulsar", 75), (0x3554, "k-not-pulsar", 88)] {
+            let mut fake = Fake::default();
+            let d = device(vendor, 0x5406, &[(0xff02, 2, path)]);
+            script(&mut fake, path, vec![vec![], status_on(), reply(88, 0)]);
+            let reading = read_mouse(&mut fake, &d).unwrap();
+            assert_eq!((reading.capacity, reading.voltage_mv), (want, Some(4000)), "{vendor:04x}");
+        }
     }
 
     #[test]

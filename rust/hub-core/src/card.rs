@@ -11,7 +11,8 @@ use serde_json::{Map, Value};
 
 use crate::{Profile, Reading};
 
-/// One point of a card's battery history: `{ t, c, ch }`.
+/// One point of a card's battery history: `{ t, c, ch }`, with `off: 1` when the device was off or gone
+/// since the point before (estimate.js doesn't count that time as used).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HistPoint {
     /// When, in ms since 1970.
@@ -23,6 +24,12 @@ pub struct HistPoint {
     /// 1 while charging, else 0.
     #[serde(default, deserialize_with = "de_flag")]
     pub ch: u8,
+    #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "is_zero")]
+    pub off: u8,
+}
+
+fn is_zero(flag: &u8) -> bool {
+    *flag == 0
 }
 
 /// Another connection of the same physical device (cable, receiver, Bluetooth, Windows).
@@ -182,7 +189,8 @@ pub fn reading_from_value(v: &Value) -> Option<Reading> {
     let charging = o.get("charging").and_then(Value::as_bool);
     let voltage_mv = o.get("voltageMv").and_then(Value::as_f64).map(|f| f.max(0.0) as u32);
     let parts = o.get("parts").and_then(|p| serde_json::from_value(p.clone()).ok());
-    Some(Reading { capacity: capacity.round().clamp(0.0, 100.0) as u8, charging, voltage_mv, parts })
+    let model = o.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()).map(crate::Model::new);
+    Some(Reading { capacity: capacity.round().clamp(0.0, 100.0) as u8, charging, voltage_mv, parts, model })
 }
 
 fn de_links<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Link>, D::Error> {
