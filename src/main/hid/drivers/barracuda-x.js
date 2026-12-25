@@ -186,7 +186,7 @@ async function readBlackShark(channel, dev) {
     const percent = customValue(await race(channel, dev, BLACKSHARK, customGet(PERCENT), customAnswer(PERCENT)));
     if (percent === null || percent > 100) throw new Error('headset is off');
     const cable = customValue(await race(channel, dev, BLACKSHARK, customGet(CABLE), customAnswer(CABLE)));
-    return { capacity: Math.max(1, percent), charging: cable === 1 };
+    return { capacity: percent, charging: cable === 1 };
   } finally {
     await send(LOCAL_MODE).catch(() => {});
   }
@@ -209,7 +209,7 @@ async function readBattery(logicalDevice) {
     const percent = customValue(await race(channel, dev, productId, customGet(PERCENT), customAnswer(PERCENT)));
     if (percent !== null && percent <= 100) {
       const cable = customValue(await race(channel, dev, productId, customGet(CABLE), customAnswer(CABLE)));
-      direct = { capacity: Math.max(1, percent), charging: cable === 1 };
+      direct = { capacity: percent, charging: cable === 1 };
     }
     for (let i = 0; !direct && i < SAMPLES; i++) {
       if (i) await sleep(SAMPLE_GAP_MS);

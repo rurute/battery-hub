@@ -6,6 +6,23 @@ All notable changes to this project are documented here. Versions follow
 
 ## [Unreleased]
 
+## [2.1.4] - 2026-12-24
+
+### Fixed
+- A mouse whose receiver has two identical channels could stay on "waiting" for good, although Set up saw its level (Rapoo VT9 PRO 4K, issue #466): both channels are heard now, also for devices added with Set up. Not confirmed on hardware yet.
+- A headset or mouse that is asleep or off could show 0 % and put a drop to zero in its history (HyperX Cloud III Wireless, issue #601): some receivers answer for a sleeping device with zeros. A 0 % straight after a clearly higher level now counts as asleep or off, for every device, and false zeros already saved leave the chart with the next reading.
+- HyperX Cloud III Wireless and Cloud II Core Wireless (issue #601): the zeros their dongle sends for a sleeping headset are no longer read as a level at all. The Cloud III, Cloud III S, Cloud II Core and Cloud Flight S are now also asked whether they are charging.
+- SteelSeries headsets that are switched off (Arctis 9, Arctis 7 2018, Arctis 7+, Nova 3P, Nova 5, Nova 7, Nova Pro Omni) could go on showing their last level, 0 % or 100 %, because the dongle repeats an old answer. Battery Hub now looks at the dongle's own link flag.
+- With SteelSeries GG or Corsair iCUE open, an answer meant for that program could be taken for the battery (0 %, or a mouse shown asleep while in use). Only the answer to Battery Hub's own question counts now.
+- Charging now shows on Razer BlackShark V3, V3 Pro, V2 HyperSpeed, Kraken V4 and Nari headsets, Corsair SABRE v3 PRO, NVIDIA SHIELD controllers, the Fractal Design Scape, Darmoshark and Rapoo mice, and AULA keyboards that report it as state 2. Headsets that go quiet on their cable (BlackShark V3 family, V2 HyperSpeed, Kraken V4, Audeze Maxwell for Xbox) and the HyperX Pulsefire Haste 2 no longer show as off while they charge.
+- Logitech mice and keyboards that stop giving a level while they charge now keep the last one and show as charging. Older Unifying devices: three in-between levels and fast charging are read.
+- Wrong levels: Attack Shark X6 and X3 and the first Fantech Helios XD3 (ten times too low), HyperX Pulsefire Dart (a false 5 %), copies of the DualShock 4 (a fixed 5 %), Delux M800 Pro (100 % as soon as the cable went in), Audeze Maxwell (0 % right after switching on), ASUS ROG Cetra SpeedNova (only the left earbud).
+- A Steam Controller (2026) in any of its puck's four slots is found, not only in the first. A ROG keyboard on ASUS's SPEEDNOVA receiver (0b05:1ad0) is read, not only a mouse. The Waizowl OGM 8K and Razer Lancehead Wireless answer where they showed as not answering.
+- These come from a check of every supported device in every state, against the makers' own software, other projects' recordings and owners' scans; most of them are not confirmed on hardware yet.
+
+### Changed
+- Confirmed by their owners: two Logitech devices on one Bolt receiver (046d:c548), an MX Keys S and an MX Master 3S, each on its own card.
+
 ## [2.1.3] - 2026-12-22
 
 ### Added

@@ -46,7 +46,7 @@ function parseFrame(f) {
   if (!f || f.length < 4 || f[0] !== 0xb5) return null;
   if (f[1] === 0x01) {
     const level = f[3] & 0x7f;
-    return level >= 1 && level <= 100 ? { capacity: level, charging: false } : null;
+    return level >= 1 && level <= 100 ? { capacity: level } : null; // no charging flag in this protocol
   }
   if (f.length >= 8 && f[1] === 0x67) return { link: f[7] };
   if (f.length >= 7 && f[1] === 0x05 && f[2] === 0x94) return { link: f[6] };

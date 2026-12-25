@@ -22,6 +22,7 @@ function matches(d) {
 
 function parseReply(f) {
   if (f.length < 7 || f[0] !== 0x03 || f[4] !== 0x02) return null;
+  if (f[2] === 0x50 && f[5] === 0x4f) return null; // our own request read back
   const level = f[6] & 0x7f;
   if (level < 1 || level > 100) return null;
   return { capacity: level, charging: (f[6] & 0x80) !== 0 && level < 100 };

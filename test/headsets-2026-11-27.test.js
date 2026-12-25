@@ -105,7 +105,7 @@ test('ASUS Strix Go and TUF H3, HyperX Cloud Core: Avnera millivolts to levels',
   const tufReply = (chg, mv) => frame([0xff, 0x12, 0x05, 0xfe, 0x0c, 0x04, 0x1f, 0x0b, 0x01, chg, 0, mv & 0xff, mv >> 8]);
   assert.equal(tuf.parse(tufReply(0x03, 3904)).capacity % 25, 0);
   assert.equal(tuf.parse(tufReply(0x0a, 3904)), null);
-  const core = entry(0x0951, 0x173f).steps[0];
+  const core = entry(0x0951, 0x173f).steps[1]; // step 0 asks if the headset is on
   assert.equal(core.parse(frame([0xff, 0x12, 0x05, 0xfe, 0, 0, 0, 0, 0, 0x05, 0, 0x2c, 0x0f])).charging, true);
   // A millivolt value no cell can have is a stray frame, not a low battery; 0 is off.
   assert.equal(core.parse(frame([0xff, 0x12, 0x05, 0xfe, 0, 0, 0, 0, 0, 0x03, 0, 0x10, 0x00])), null);

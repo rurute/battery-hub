@@ -99,7 +99,7 @@ test('Logitech G735 / A30: the F2 frames and the battery answer', () => {
   assert.deepEqual(lf.parseBattery(lf.replyTo(r, 2, 0).data), { capacity: 41, charging: true });
   assert.equal(lf.replyTo(r, 3, 0), null);
   r.splice(16, 3, 0xff, 0x02, 0x0b);
-  assert.deepEqual(lf.replyTo(r, 2, 0), { error: true });
+  assert.deepEqual(lf.replyTo(r, 2, 0), { error: true, code: 40 });
   // A frame from the G735 scan (#290) answers index 10 function 1 only, and our own request read back
   // (F2 01 ...) is never an answer.
   const seen = [0xf2, 0, 0, 0x0c, 0x1e, 0x82, 0x40, 0, 0, 0xf2, 0, 0x13, 0, 0, 0, 0, 0x10, 0x1b, 0xb0, 0x65].concat(new Array(251).fill(0));

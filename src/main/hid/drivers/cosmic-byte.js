@@ -33,7 +33,11 @@ async function readBattery(d) {
   const dev = await session.acquire(channel.path);
   const parse = (f) => parsePush(f, d.productId);
   const queued = (await session.readQueued(channel.path, dev)).map(parse).filter(Boolean);
-  if (queued.length) return queued[queued.length - 1];
+  const done = (r) => {
+    if (typeof r.capacity !== 'number') throw new Error('charging on its cable');
+    return r;
+  };
+  if (queued.length) return done(queued[queued.length - 1]);
   if (!greeted.has(channel.path)) {
     greeted.add(channel.path);
     try { await session.sendFeatureReport(channel.path, dev, HELLO); } catch { /* the push comes anyway */ }
@@ -41,7 +45,7 @@ async function readBattery(d) {
   const deadline = Date.now() + LISTEN_MS;
   while (Date.now() < deadline) {
     const reading = parse(await session.read(channel.path, dev, 100));
-    if (reading) return reading;
+    if (reading) return done(reading);
   }
   throw new Error('waiting for the mouse to send its level');
 }

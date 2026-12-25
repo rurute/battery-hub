@@ -35,7 +35,8 @@ const READ_SLICE_MS = 100;
 const QUEUED_MAX_AGE_MS = 2 * 60 * 1000;
 const lastReadAt = new Map();
 const G3_PRO_MODEL = 0x0e;
-const TENS_MODEL = 0x10;
+const X3_MAX_MODEL = 0x4e;
+const TENS_MODELS = new Set([0x10, 0x4d, 0x85]); // R1, X3 and X6 send tenths (shark-deck, from the maker's software)
 const FURY_MODEL = 0x00;
 const FURY_TIERS = new Set([0x13, 0x33, 0x73, 0xf3, 0x17, 0x37, 0x77, 0xf7]);
 const SCRIPT = path.join(__dirname, '..', 'listen-input.ps1');
@@ -53,10 +54,11 @@ function parseFrame(f, productId = RECEIVER) {
   }
   if ((f[2] !== 0x40 && f[2] !== 0x41) || f[4] > 100) return null;
   let level = f[4];
-  if ((productId === RECEIVER || productId === RECEIVER_R1) && f[1] === TENS_MODEL && level <= 10) level *= 10;
+  if ((productId === RECEIVER || productId === RECEIVER_R1) && TENS_MODELS.has(f[1]) && level <= 10) level *= 10;
   if (productId === RECEIVER_8K && f[3] === 0x02) return { capacity: 100, charging: false };
   if (level < 1) return null;
-  return { capacity: level, charging: f[3] === 0x03 };
+  // on the X3 Max 02 is its cable (HaloBattery #228); other models use that value for something else
+  return { capacity: level, charging: f[3] === 0x03 || (f[1] === X3_MAX_MODEL && f[3] === 0x02) };
 }
 
 // The reading from one listen's frames: the first one confirmed by an equal frame right after it, else
