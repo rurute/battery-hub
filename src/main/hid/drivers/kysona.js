@@ -264,7 +264,9 @@ const split = new Set();
 // read 2026-12-01) takes only levels 0-10 there and shows them x10.
 // 0xfa4a: Ardor Gaming Renegade (issue #406); its owner on BatteryTray (qu1ncky/BatteryTray #18) captured
 // 09 04 00 00 00 02 07 .. 3F while Ardor's own utility showed 70 %, the frame in #406's scan.
-const TENTHS_RECEIVERS = new Set([0xfa3f, 0xfa07, 0xfa08, 0xfa4a]);
+// fa55 / fa56: the first Fantech Helios XD3, receiver and cable; Fantech's own program counts 1-10
+// (GitterBois/fantech-helios-xd3-linux).
+const TENTHS_RECEIVERS = new Set([0xfa3f, 0xfa07, 0xfa08, 0xfa4a, 0xfa55, 0xfa56]);
 // On its cable the mouse shows up under its own wired id, which the poller reads for the receiver's
 // card and marks with savedAs (the card's id, "vendor:product:serial"). That read keeps the
 // receiver's scale: on 2.0.9 the VSG fell back to 0-10 on the cable (issue #224).

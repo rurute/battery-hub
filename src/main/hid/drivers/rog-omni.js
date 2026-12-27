@@ -11,13 +11,16 @@
 // (rog_omni.rs, its issue #428) reads both the same way and checked the levels against ASUS's own
 // software on a Harpe Ace Aim Lab Edition and an Azoth X. Armoury Crate itself is not read here.
 // The mouse is asked first (one card per receiver); the keyboard when no mouse answers with a level.
+// The SPEEDNOVA receiver (0b05:1ad0) takes the same two questions, the mouse's on ff01 and the keyboard's on
+// ff00: an Azoth 96 HE on it answered 02 12 01 .. 24 = 36 % and the mouse question FF AA (HaloBattery #238).
 // Only these two read-only questions are sent. Not confirmed on hardware in Battery Hub yet.
 const { exchange, pad } = require('./exchange');
 
 const ASUS = 0x0b05;
 const OMNI = 0x1ace;
-const MOUSE = { path: /mi_02&col03/i, request: pad([0x03, 0x12, 0x07], 64) };
-const KEYBOARD = { path: /mi_02&col02/i, request: pad([0x02, 0x12, 0x01], 64) };
+const SPEEDNOVA = 0x1ad0;
+const MOUSE = { path: /mi_02&col03/i, page: 0xff01, request: pad([0x03, 0x12, 0x07], 64) };
+const KEYBOARD = { path: /mi_02&col02/i, page: 0xff00, request: pad([0x02, 0x12, 0x01], 64) };
 const ASLEEP = 'asleep';
 
 // Replies keep their report id at byte 0.
@@ -26,7 +29,7 @@ function parseMouse(f) {
   if (f[1] === 0xff && f[2] === 0xaa) return ASLEEP;
   if (f.length < 11 || f[1] !== 0x12 || f[2] !== 0x07) return null;
   const charging = f[10] !== 0;
-  if (f[5] > 100 || (f[5] === 0 && !charging)) return ASLEEP;
+  if (f[5] > 100 || f[5] === 0) return ASLEEP;
   return { capacity: f[5], charging };
 }
 
@@ -41,13 +44,13 @@ function parseKeyboard(f) {
 const vendorChannels = (d) => d.channels.filter((c) => c.usagePage >= 0xff00);
 
 function matches(d) {
-  return d.vendorId === ASUS && d.productId === OMNI && vendorChannels(d).length > 0;
+  return d.vendorId === ASUS && (d.productId === OMNI || d.productId === SPEEDNOVA) && vendorChannels(d).length > 0;
 }
 
 // The collection for a slot: the one Windows names mi_02&colNN; failing that (a path without it),
 // every vendor collection, since Windows refuses a report id a collection doesn't have.
 function candidates(d, slot) {
-  const named = vendorChannels(d).filter((c) => slot.path.test(String(c.path || '')));
+  const named = vendorChannels(d).filter((c) => (d.productId === SPEEDNOVA ? c.usagePage === slot.page : slot.path.test(String(c.path || ''))));
   return named.length ? named : vendorChannels(d);
 }
 

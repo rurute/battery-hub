@@ -2,6 +2,8 @@ const test = require('node:test');
 const assert = require('node:assert');
 const {
   pushHistory,
+  isFalseZero,
+  withoutFalseZeros,
   HISTORY_MAX_POINTS,
   HISTORY_MAX_AGE_MS,
   HISTORY_MIN_GAP_MS,
@@ -73,4 +75,19 @@ test('caps the number of stored points, keeping the newest', () => {
 test('stores the charging flag as 0/1', () => {
   assert.equal(pushHistory([], 50, true, NOW)[0].ch, 1);
   assert.equal(pushHistory([], 50, false, NOW)[0].ch, 0);
+});
+
+test('#601: a 0 % right after a clearly higher level is not a level; steps and chargers keep theirs', () => {
+  assert.equal(isFalseZero({ c: 73 }, 0, false), true);
+  assert.equal(isFalseZero({ c: 33 }, 0, false), false, 'a device that counts in thirds');
+  assert.equal(isFalseZero({ c: 73 }, 0, true), false, 'on its charger');
+  assert.equal(isFalseZero({ c: 73 }, 1, false), false);
+  assert.equal(isFalseZero(undefined, 0, false), false, 'nothing to compare with');
+});
+
+test('#601: false zeros saved by older versions leave the history, real ones stay', () => {
+  const at = (c, ch = 0) => ({ t: NOW - 1000, c, ch });
+  assert.deepEqual(withoutFalseZeros([at(73), at(0), at(0), at(72)]), [at(73), { ...at(72), off: 1 }]);
+  assert.deepEqual(withoutFalseZeros([at(8), at(3), at(0), at(12, 1)]).map((p) => p.c), [8, 3, 0, 12]);
+  assert.deepEqual(pushHistory([at(73), at(0)], 71, false, NOW).map((p) => p.c), [73, 71]);
 });

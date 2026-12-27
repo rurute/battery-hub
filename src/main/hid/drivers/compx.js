@@ -108,7 +108,7 @@ async function readBattery(logicalDevice) {
     try {
       return await require('./kysona').readMouse(logicalDevice);
     } catch (e) {
-      if (!/ is off$/.test(e.message)) mouseReceivers.delete(channel.path); // ask the keyboard way again next time
+      if (!/ is (off|asleep)$/.test(e.message)) mouseReceivers.delete(channel.path); // ask the keyboard way again next time
       throw e;
     }
   }

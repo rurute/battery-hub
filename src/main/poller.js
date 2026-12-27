@@ -5,7 +5,7 @@ const system = require('./system-batteries');
 const hidClient = require('./hid/hid-client');
 const monitor = require('./monitor');
 const store = require('./store');
-const { pushHistory } = require('./history');
+const { pushHistory, isFalseZero, withoutFalseZeros } = require('./history');
 const { isExpectedFailure } = require('./diagnostics');
 
 // What drivers throw when a receiver or dongle reports the device itself is switched off.
@@ -142,6 +142,22 @@ function isTracked(id) {
 const UNKNOWN_GAP_MS = 30 * 60 * 1000;
 const readThisRun = new Set();
 
+// A 0 % straight after a clearly higher level is a receiver answering for a device that is asleep or off
+// (history.js): the read then counts as "is off". A card left on such a 0 % by an older version gets its
+// last real level back.
+function offInsteadOfZero(id, reading) {
+  const cfg = store.getDevices()[id];
+  if (!cfg || !reading || reading.capacity !== 0) return null;
+  const history = withoutFalseZeros(cfg.history);
+  const saved = cfg.lastReading && { c: cfg.lastReading.capacity, t: cfg.lastReadingAt };
+  const last = history[history.length - 1] || saved;
+  if (!isFalseZero(last, reading.capacity, reading.charging === true)) return null;
+  if (saved && saved.c === 0) {
+    store.upsertDevice(id, { history, lastReading: { ...cfg.lastReading, capacity: last.c, charging: false }, lastReadingAt: last.t });
+  }
+  return new Error(`${cfg.deviceType || 'device'} is off`);
+}
+
 // Persist a fresh reading and push it to the renderer. Shared by the poll path and
 // the event-driven monitor path.
 function commitReading(id, reading, onUpdate) {
@@ -247,6 +263,7 @@ function onHeadsetStatus(id, state, onUpdate) {
 // A level from a headset on its cable: charging unless full.
 function onHeadsetReading(id, reading, onUpdate) {
   const onCable = headsetOnCable.has(id);
+  if (!onCable && offInsteadOfZero(id, reading)) return; // its own off message says the rest
   commitReading(id, onCable ? { ...reading, charging: reading.capacity < 100 } : reading, onUpdate);
 }
 
@@ -562,6 +579,8 @@ async function pollAllDevices(onUpdate, only = null) {
       else commitPluggedIn(id, onUpdate);
       continue;
     }
+    const off = result.status === 'ok' && offInsteadOfZero(id, result.reading);
+    if (off) result = { status: 'error', error: off };
     if (result.status === 'ok') {
       commitReading(id, result.reading, onUpdate);
     } else if (!isTracked(id)) {

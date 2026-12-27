@@ -51,6 +51,11 @@ const EXPLICIT = new Map([
   ['248a:5b49', { key: 'family:Cosmic Byte Aether', cable: true }],
   // ASUS ROG OMNI receiver (rog-omni.js); the ASUS mice on their cable name it as their family in table.js
   ['0b05:1ace', { key: 'family:ASUS ROG OMNI receiver', cable: false }],
+  ['0b05:1ad0', { key: 'family:ASUS ROG Harpe II Ace', cable: false }], // the SPEEDNOVA receiver, rog-omni.js too
+  ['1532:057d', { key: 'family:Razer BlackShark V3 X HyperSpeed', cable: false }],
+  ['1532:057c', { key: 'family:Razer BlackShark V3 X HyperSpeed', cable: true }],
+  ['3329:4b18', { key: 'family:Audeze Maxwell Xbox', cable: false }],
+  ['3329:4b1e', { key: 'family:Audeze Maxwell Xbox', cable: true }],
 ]);
 
 // Drivers that read one maker's mice or keyboards both on the receiver and on the cable.

@@ -120,12 +120,31 @@ function parseSteam2026(f) {
   return { capacity: f[2], charging: f[1] === 2 };
 }
 
+// The puck (1304, 1305) has one FF00:0001 collection for each of its four controllers, on interfaces 2-5; a slot
+// without a controller is silent, so all are listened to at once.
+async function readPuck(slots) {
+  const readings = await Promise.all(slots.map((c) => listen(c, parseSteam2026, { ms: 3000 }).catch(() => null)));
+  return readings.find(Boolean) || null;
+}
+
 // ---- NVIDIA SHIELD: output report 4, command 7 (battery); the answer is report 3, level 0-5 at f[5].
 let shieldSeq = 0;
-const shieldRequest = () => [[0x04, 0x07, (shieldSeq = (shieldSeq + 1) & 0xff)]]; // a list of requests, as listen() writes them
-function parseShield(f) {
-  if (f.length < 6 || f[0] !== 0x03 || f[1] !== 0x07 || f[5] > 5) return null;
+const shieldRequest = (command = 0x07) => [[0x04, command, (shieldSeq = (shieldSeq + 1) & 0xff)]]; // a list of requests, as listen() writes them
+function parseShield(f, productId) {
+  if (f.length < 6 || f[0] !== 0x03 || f[1] !== 0x07) return null;
+  if (productId === 0x7214 && f.length > 14 && f[14] >= 1 && f[14] <= 100) return { capacity: f[14] };
+  if (f[5] > 5) return null;
   return { capacity: f[5] * 20 }; // SDL maps level 0 to 0 %
+}
+
+// Command 3A (charger): f[3] is 1 while the charger is connected (Linux hid-nvidia-shield.c, SDL).
+function parseShieldCharger(f) {
+  return f.length < 6 || f[0] !== 0x03 || f[1] !== 0x3a ? null : { charging: f[3] !== 0 };
+}
+async function readShield(channel, productId) {
+  const battery = await listen(channel, (f) => parseShield(f, productId), { ms: 1500, request: () => shieldRequest() });
+  if (!battery) return null;
+  return { ...battery, ...await listen(channel, parseShieldCharger, { ms: 700, request: () => shieldRequest(0x3a) }) };
 }
 
 // ---- Amazon Luna over Bluetooth: report 4, f[1] 0-255.
@@ -244,13 +263,17 @@ function plan(d) {
     const channel = has(d, 0xff00);
     return channel && { channel, read: (c) => listen(c, parseSteam2015, { ms: 3000 }) };
   }
+  if (d.vendorId === 0x28de && (d.productId === 0x1304 || d.productId === 0x1305)) {
+    const slots = d.channels.filter((c) => c.usagePage === 0xff00 && c.usage === 0x01).sort((a, b) => a.interface - b.interface);
+    if (slots.length) return { channel: slots[0], read: () => readPuck(slots) };
+  }
   if (d.vendorId === 0x28de && d.productId >= 0x1302 && d.productId <= 0x1305) {
     const channel = d.channels.find((c) => c.usagePage >= 0xff00) || pad;
     return channel && { channel, read: (c) => listen(c, parseSteam2026, { ms: 3000 }) };
   }
   if (d.vendorId === 0x0955 && (d.productId === 0x7210 || d.productId === 0x7214)) {
     const channel = pad || d.channels[0];
-    return channel && { channel, read: (c) => listen(c, parseShield, { ms: 1500, request: shieldRequest }) };
+    return channel && { channel, read: (c) => readShield(c, d.productId) };
   }
   if (d.vendorId === 0x0171 && d.productId === 0x0419) return pad && { channel: pad, read: (c) => listen(c, parseLuna, { ms: 2000 }) };
   if (d.vendorId === GAMESIR && isCyclone2(d)) {
@@ -278,4 +301,4 @@ async function readBattery(d) {
   return reading;
 }
 
-module.exports = { id: 'controllers', matches, readBattery, parseFlydigi, parseFlydigiDock, parse8BitDo, parseUltimate2, parseDeviceType, parseSteam2015, parseSteam2026, parseShield, parseLuna, parseSInput, parseGameSirC2, parseGameSirG7, flydigiRequest, shieldRequest, sleep };
+module.exports = { id: 'controllers', matches, readBattery, parseFlydigi, parseFlydigiDock, parse8BitDo, parseUltimate2, parseDeviceType, parseSteam2015, parseSteam2026, parseShield, parseShieldCharger, parseLuna, parseSInput, parseGameSirC2, parseGameSirG7, flydigiRequest, shieldRequest, sleep };

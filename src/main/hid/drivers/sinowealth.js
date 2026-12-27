@@ -79,7 +79,10 @@ function parseReply(raw, wired, vendorId) {
   // MCHOSE's driver takes the answer whatever its status byte says, so a level is enough there
   const mchose = vendorId === MCHOSE && raw[8] >= 1 && raw[8] <= 100;
   if (raw[1] !== 0xa1 && !(raw[1] === 0xa2 && vendorId === WLMOUSE) && !mchose) return null;
-  return { capacity: Math.min(100, Math.max(1, raw[8])), charging: raw[7] === 1 || (wired && raw[8] < 100) };
+  if (raw[8] > 100) return null;
+  // LAMZU's web driver reads 0 as the mouse being away; Glorious' own shows it as 1 %
+  if (raw[8] === 0 && !wired && vendorId && vendorId !== GLORIOUS) return { offline: true };
+  return { capacity: Math.max(1, raw[8]), charging: raw[7] === 1 || (wired && raw[8] < 100) };
 }
 
 async function readFrom(channel, wired, vendorId) {
@@ -104,6 +107,7 @@ async function readBattery(logicalDevice) {
       if (/is off$/.test(e.message)) break;
     }
   }
+  if (/^timeout/.test(lastError.message)) throw new Error('mouse is not answering');
   throw lastError;
 }
 

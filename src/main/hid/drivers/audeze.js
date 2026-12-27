@@ -71,7 +71,10 @@ function parseReports(reports) {
     const size = stream[i + 2] | (stream[i + 3] << 8);
     const body = stream.slice(i + 4, i + 4 + size);
     if (body[0] === CMD[0] && body[1] === CMD[1]) {
-      if (type === TYPE_RESULT && body.length >= 5 && body[2] === 0x00) return { capacity: Math.min(body[4], 100), charging: null };
+      if (type === TYPE_RESULT && body.length >= 5 && body[2] === 0x00) {
+        // 0 % just after the headset comes on is "not measured yet" (HaloBattery, WDBM), and over 100 is no level
+        return body[4] >= 1 && body[4] <= 100 ? { capacity: body[4], charging: null } : { off: true };
+      }
       if (type === TYPE_RESPONSE && body[2] !== 0x00) return { off: true };
     }
     i += 4 + size;
@@ -101,7 +104,8 @@ async function readBattery(logicalDevice) {
       continue;
     }
     const reading = parseReports(reports);
-    if (reading && !reading.off) return reading;
+    // The Xbox Maxwell on its own USB-C cable (4b1e) always charges there.
+    if (reading && !reading.off) return logicalDevice.productId === 0x4b1e ? { ...reading, charging: true } : reading;
     // Only the command collection takes the request, and the headset does not answer there
     // while it is switched off (HeadsetControl reads the silence the same way).
     throw new Error('headset is off');

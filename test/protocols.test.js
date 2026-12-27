@@ -49,17 +49,17 @@ test('every table entry has a request to send and a parser', () => {
 
 test('Arctis Nova 7 reads levels and percent by model, and knows when the headset is off', () => {
   const parse = entry(0x1038, 0x2202).steps[0].parse;
-  assert.deepEqual(parse(frame([0, 0, 3, 3]), 0x2202), { capacity: 75, charging: false });
-  assert.deepEqual(parse(frame([0, 0, 0x64, 1]), 0x227e), { capacity: 100, charging: true });
-  assert.deepEqual(parse(frame([0, 0, 41, 3]), 0x227e), { capacity: 41, charging: false });
-  assert.equal(parse(frame([0, 0, 0, 0]), 0x2202).offline, true);
+  assert.deepEqual(parse(frame([0xb0, 3, 3, 3]), 0x2202), { capacity: 75, charging: false });
+  assert.deepEqual(parse(frame([0xb0, 3, 0x64, 1]), 0x227e), { capacity: 100, charging: true });
+  assert.deepEqual(parse(frame([0xb0, 3, 41, 3]), 0x227e), { capacity: 41, charging: false });
+  assert.equal(parse(frame([0xb0, 0, 0, 0]), 0x2202).offline, true);
 });
 
 test('Arctis 9 maps its raw range onto a percentage', () => {
   const parse = entry(0x1038, 0x12c2).steps[0].parse;
-  assert.equal(parse(frame([0, 0, 0, 0x64, 0])).capacity, 0);
-  assert.equal(parse(frame([0, 0, 0, 0x9a, 1])).capacity, 100);
-  assert.equal(parse(frame([0, 0, 0, 0x7f, 1])).charging, true);
+  assert.equal(parse(frame([0xaa, 1, 0, 0x64, 0])).capacity, 0);
+  assert.equal(parse(frame([0xaa, 1, 0, 0x9a, 1])).capacity, 100);
+  assert.equal(parse(frame([0xaa, 1, 0, 0x7f, 1])).charging, true);
 });
 
 test('Corsair Void clears the microphone flag from the level', () => {
@@ -1027,8 +1027,8 @@ test('ASUS ROG mice, MSI VERSA 300, Waizowl OGM 8K and the Void v2 on its cable'
   const reply = new Array(64).fill(0); reply[0] = 0x01; reply[2] = 0x8c; reply[3] = 0x01; reply[6] = 72;
   reply[63] = (0xa1 - reply.slice(0, 63).reduce((a, b) => a + b, 0)) & 0xff;
   assert.deepEqual(ogm.parse(reply), { capacity: 72 });
-  reply[63] = (reply[63] + 1) & 0xff;
-  assert.equal(ogm.parse(reply), null);
+  reply[63] = (reply[63] + 1) & 0xff; // an answer's bytes needn't add up (HaloBattery PR #613)
+  assert.deepEqual(ogm.parse(reply), { capacity: 72 });
   assert.equal(entry(0x1b1c, 0x2a09).steps.length, 1);
 });
 

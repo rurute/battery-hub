@@ -866,3 +866,26 @@ test('a first read that fails after the device was gone keeps the mark for the n
     hidClient.enumerate = saved.enumerate;
   }
 });
+
+test('#601: a 0 % from the receiver of a sleeping headset reads as off and keeps the last level', async () => {
+  const t = Date.now() - 60000;
+  const point = { t, c: 73, ch: 0 };
+  devices.mouse = { id: 'mouse', driverId: 'generic', deviceType: 'headset', product: 'Headset', lastReading: { capacity: 73, charging: false }, lastReadingAt: t, history: [point] };
+  await pollWithChangeMidRead(() => {}, () => finishRead.resolve({ capacity: 0, charging: null }));
+  assert.equal(devices.mouse.online, false);
+  assert.equal(devices.mouse.lastError, 'headset is off');
+  assert.equal(devices.mouse.lastReading.capacity, 73);
+  assert.deepEqual(devices.mouse.history, [point]);
+  // a card an older version left on the false 0 %
+  Object.assign(devices.mouse, { online: true, lastReading: { capacity: 0, charging: false }, lastReadingAt: t + 5, history: [point, { t: t + 5, c: 0, ch: 0 }] });
+  await pollWithChangeMidRead(() => {}, () => finishRead.resolve({ capacity: 0, charging: null }));
+  assert.equal(devices.mouse.lastReading.capacity, 73);
+  assert.equal(devices.mouse.lastReadingAt, t);
+  assert.deepEqual(devices.mouse.history, [point]);
+  // a battery that really ran down keeps its 0 %
+  Object.assign(devices.mouse, { online: true, lastReading: { capacity: 4, charging: false }, history: [{ t, c: 4, ch: 0 }] });
+  await pollWithChangeMidRead(() => {}, () => finishRead.resolve({ capacity: 0, charging: null }));
+  assert.equal(devices.mouse.online, true);
+  assert.equal(devices.mouse.lastReading.capacity, 0);
+  delete devices.mouse;
+});

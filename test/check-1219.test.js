@@ -271,21 +271,22 @@ test('Finalmouse UltralightX dongle 361d:0100 (#571): ask all on report 4, batte
   assert.ok(require('../src/main/hid/unconfirmed').IDS.has('361d:0100'));
 });
 
-test('Fractal Design Scape dongle 36bc:0001 (#566): 02 11 21 connected, 02 F1 21 battery at data[14]', () => {
+test('Fractal Design Scape dongle 36bc:0001 (#566): 02 F1 21 battery at data[14], link at data[18], charging at data[22]', () => {
   const dev = { vendorId: 0x36bc, productId: 0x0001, channels: [
     { path: 'a', usagePage: 0x000c, usage: 1 }, { path: 'b', usagePage: 0xff13, usage: 1 }, { path: 'c', usagePage: 0x000b, usage: 5 }, { path: 'd', usagePage: 0xff00, usage: 1 }] };
   const e = find(dev);
   assert.equal(e.name, 'Fractal Design Scape');
   assert.equal(e.kind, 'headset');
   assert.equal(detectDriver(dev).id, 'tabled');
-  const [s1, s2] = e.steps;
-  assert.deepEqual(s1.request, [0x02, 0x11, 0x21]);
-  assert.deepEqual(s1.parse([0x02, 0x11, 0x21, 0x00, 0x01, 0, 0, 0]), {});
-  assert.ok(s1.parse([0x02, 0x11, 0x21, 0x00, 0x00, 0, 0, 0]).offline);
-  assert.equal(s1.parse([0x02, 0x11, 0x21, 0x01, 0x01]), null, 'status not OK');
-  assert.deepEqual(s2.request, [0x02, 0xf1, 0x21]);
-  const f = new Array(64).fill(0); f[0] = 0x02; f[1] = 0xf1; f[2] = 0x21; f[15] = 100;
-  assert.deepEqual(s2.parse(f), { capacity: 100 });
-  f[15] = 0xff; assert.equal(s2.parse(f), null);
+  assert.equal(e.steps.length, 1, 'the dongle\'s own 11 21 link byte flaps, so it is not asked');
+  const [s] = e.steps;
+  assert.deepEqual(s.request, [0x02, 0xf1, 0x21]);
+  const f = new Array(64).fill(0); f[0] = 0x02; f[1] = 0xf1; f[2] = 0x21;
+  assert.ok(s.parse(f).offline, 'not linked');
+  f[15] = 100; f[19] = 1;
+  assert.deepEqual(s.parse(f), { capacity: 100, charging: false });
+  f[23] = 1; assert.deepEqual(s.parse(f), { capacity: 100, charging: true });
+  f[15] = 0xff; assert.equal(s.parse(f), null);
+  f[3] = 1; assert.equal(s.parse(f), null, 'status not OK');
   assert.ok(require('../src/main/hid/unconfirmed').IDS.has('36bc:0001'));
 });
