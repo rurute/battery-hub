@@ -27,6 +27,7 @@ fn ok_json(url: &str, body: Value) -> Res<Response> {
 struct Env {
     root: TempDir,
     packaged: bool,
+    store: bool,
     version: String,
     user_data: Option<PathBuf>,
     log_file: Option<PathBuf>,
@@ -46,6 +47,7 @@ impl Env {
         Env {
             root,
             packaged: true,
+            store: false,
             version: "1.3.1".into(),
             user_data: None,
             log_file: None,
@@ -64,6 +66,7 @@ impl Env {
         Deps {
             root: self.root.path().to_path_buf(),
             packaged: self.packaged,
+            store: self.store,
             version: self.version.clone(),
             user_data: self.user_data.clone().unwrap_or_else(|| self.root.path().to_path_buf()),
             log_file: self.log_file.clone().unwrap_or_else(|| self.root.path().join("no-such.log")),
@@ -310,7 +313,7 @@ fn sanitizing_keeps_what_is_not_personal() {
 }
 
 fn facts(version: &str, runtime: &str) -> Facts {
-    Facts { version: version.into(), packaged: true, system: System { windows: "10.0".into(), arch: "x64".into(), runtime: runtime.into() } }
+    Facts { version: version.into(), packaged: true, store: false, system: System { windows: "10.0".into(), arch: "x64".into(), runtime: runtime.into() } }
 }
 
 #[test]
@@ -509,6 +512,21 @@ fn an_old_version_is_called_out() {
     assert_eq!(result.verdict.side, Some("pc"));
 }
 
+/// msix.test.js: a Store copy behind GitHub is told to update from the Store, as a warning.
+#[test]
+fn the_stores_copy_is_updated_from_the_store() {
+    let mut env = Env::healthy();
+    env.store = true;
+    let result = run(&env);
+    assert!(result.report.contains("Battery Hub 1.3.1 (Microsoft Store)\n"));
+    assert_eq!(result.checks.iter().find(|c| c.id == "version").unwrap().status, "ok");
+    env.fetcher = Box::new(|r: &Request| ok_json(r.url, json!({ "tag_name": "v1.3.2" })));
+    let result = run(&env);
+    let version = result.checks.iter().find(|c| c.id == "version").unwrap();
+    assert_eq!(version.status, "warn");
+    assert_eq!(version.fix.as_deref(), Some("Updates come from the Microsoft Store. Open it and check for updates."));
+}
+
 #[test]
 fn running_from_source_says_so_in_the_report() {
     let mut env = Env::healthy();
@@ -683,10 +701,10 @@ fn a_long_scan_is_cut_to_fit_the_link_and_the_full_report_keeps_the_rest() {
     assert_eq!(r.form("ids"), "VID_3554 / PID_F58A");
     assert!(r.form("scan").contains("Paste the full report here"));
     assert_eq!(r.result.report.matches(", seen ").count(), 12);
-    // The 64-byte frames show their first 32 bytes, then "...".
+    // A 64-byte frame shows up to its last non-zero byte (509dcb6): this one, whole.
     let first = r.result.report.lines().find(|l| l.contains(", seen 40x: ")).unwrap();
-    let shown = mask_ids(&(0..32).map(f64::from).collect::<Vec<_>>()).join("");
-    assert_eq!(first, format!("ff00:0001 report 0, seen 40x: {shown}..."));
+    let shown = mask_ids(&(0..64).map(f64::from).collect::<Vec<_>>()).join("");
+    assert_eq!(first, format!("ff00:0001 report 0, seen 40x: {shown}"));
     assert!(shown.starts_with("00xxxxxxxxxxxx"), "{shown}");
 }
 
@@ -826,7 +844,7 @@ fn the_issue_search_asks_github_the_right_question() {
         asked.lock().unwrap().push((r.url.to_string(), r.headers.to_vec().iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>(), r.timeout_ms));
         ok_json(r.url, json!({ "items": [] }))
     };
-    assert_eq!(find_existing_report(&fetcher, "3554", "F58A").unwrap(), None);
+    assert_eq!(find_existing_report(&fetcher, "3554", "F58A", "").unwrap(), None);
     let (url, headers, timeout) = asked.lock().unwrap()[0].clone();
     assert_eq!(
         url,
@@ -834,6 +852,24 @@ fn the_issue_search_asks_github_the_right_question() {
     );
     assert_eq!(headers, ["User-Agent: Battery-Hub", "Accept: application/vnd.github+json"]);
     assert_eq!(timeout, 5000);
+}
+
+// test/check-1212.test.js 'a report on a shared id (05ac:024f) only counts as the same hardware when
+// the name matches (#497)'
+#[test]
+fn a_report_on_a_shared_id_only_counts_as_the_same_hardware_when_the_name_matches() {
+    let asked = Mutex::new(Vec::new());
+    let fetcher = |r: &Request| {
+        asked.lock().unwrap().push(r.url.to_string());
+        ok_json(r.url, json!({ "items": [] }))
+    };
+    find_existing_report(&fetcher, "05AC", "024F", "GS3104T-PRO 2.4G").unwrap();
+    find_existing_report(&fetcher, "3554", "F517", "Scyrox Turbo 8k dongle").unwrap();
+    find_existing_report(&fetcher, "05AC", "024F", " \"\\ ").unwrap();
+    let asked = asked.lock().unwrap();
+    assert!(asked[0].contains("%22VID_05AC%22%20%22PID_024F%22%20%22GS3104T-PRO%202.4G%22&"), "{}", asked[0]);
+    assert!(asked[1].contains("%22PID_F517%22&"), "{}", asked[1]);
+    assert!(asked[2].contains("%22PID_024F%22&"), "nothing left of the name: {}", asked[2]);
 }
 
 // ---- It works ----
@@ -1025,6 +1061,7 @@ fn this_pc() {
     let deps = Deps {
         packaged: exe_dir.join(package::MANIFEST).is_file(),
         root: exe_dir,
+        store: false,
         version: env!("CARGO_PKG_VERSION").into(),
         user_data: probe_dir.path().to_path_buf(),
         log_file: data.join("battery-hub.log"),
@@ -1069,4 +1106,26 @@ fn a_device_list_that_timed_out_says_so_not_reinstall() {
     let other = check_device_reader(&|| Err("hid worker exited".into()));
     assert!(format!("{other:?}").contains("Reinstall Battery Hub"));
     assert!(format!("{:?}", check_device_reader(&|| Err("Timeout".into()))).contains("took too long"));
+}
+
+// test/check-1212.test.js 'scan lines show a long frame up to its last data byte within 64 (#495)'
+#[test]
+fn scan_lines_show_a_long_frame_up_to_its_last_data_byte_within_64() {
+    let mut bytes = vec![0u8; 64];
+    bytes[0] = 0x12;
+    bytes[35] = 0x01;
+    bytes[36] = 0x1e;
+    let line = frame_line(&json!({ "usagePage": 0xfff0, "usage": 0x40, "reportKind": "input", "reportId": 18, "count": 5, "bytes": bytes }));
+    assert_eq!(line, format!("fff0:0040 report 18, seen 5x: 12{}011e...", "00".repeat(34)));
+    let mut short = vec![0u8; 64];
+    short[0] = 0x04;
+    let line = frame_line(&json!({ "usagePage": 0xffa0, "usage": 1, "reportKind": "input", "reportId": 4, "count": 1, "bytes": short }));
+    assert!(line.ends_with(&format!(": 04{}...", "00".repeat(31))), "{line}");
+    // data past 64 bytes is cut at 64; a frame shown whole has no "..."
+    let mut long = vec![0u8; 80];
+    long[70] = 9;
+    let line = frame_line(&json!({ "usagePage": 0xff00, "usage": 1, "reportKind": "feature", "reportId": 0, "count": 1, "bytes": long }));
+    assert!(line.ends_with(&format!(": {}...", "00".repeat(64))), "{line}");
+    let line = frame_line(&json!({ "usagePage": 0xff00, "usage": 1, "reportKind": "input", "reportId": 1, "count": 1, "bytes": [1, 2, 3] }));
+    assert!(line.ends_with(": 010203"), "{line}");
 }

@@ -36,6 +36,13 @@ param(
   [string]$Tag,
   # Package an installer built before, without building again.
   [switch]$NoBuild,
+  # Build the installer unsigned and stop there: CI builds without the key in reach.
+  [switch]$BuildOnly,
+  # Sign the installer now (one built with -BuildOnly).
+  [switch]$Sign,
+  # -Channel final: how many of the Electron app's users are offered the update, in percent
+  # (electron-updater's stagingPercentage; each copy keeps its own place in the line).
+  [ValidateRange(1, 100)][int]$Rollout = 100,
   [string]$Repo = 'battery-hub/battery-hub'
 )
 $ErrorActionPreference = 'Stop'
@@ -51,21 +58,32 @@ if ($Tag -and $Tag -ne "v$version") { throw "The tag $Tag doesn't match the vers
 $tag = "v$version"
 
 if ($KeyFile) { $env:TAURI_SIGNING_PRIVATE_KEY = (Resolve-Path $KeyFile).Path }
-if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { throw 'Set TAURI_SIGNING_PRIVATE_KEY (or pass -KeyFile): the update has to be signed.' }
+if (-not $BuildOnly -and -not $env:TAURI_SIGNING_PRIVATE_KEY) { throw 'Set TAURI_SIGNING_PRIVATE_KEY (or pass -KeyFile): the update has to be signed.' }
 
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'rust\target' }
 $nsisDir = Join-Path $targetDir 'release\bundle\nsis'
+
+# The Tauri command line: the installed one, else the npm package.
+function Invoke-Tauri([string[]]$TauriArgs) {
+  if (Get-Command cargo-tauri -ErrorAction SilentlyContinue) { & cargo tauri @TauriArgs } else { & npx --yes '@tauri-apps/cli@2.13.0' @TauriArgs }
+  if ($LASTEXITCODE -ne 0) { throw "tauri $($TauriArgs[0]) failed ($LASTEXITCODE)" }
+}
 
 # ---- build ----
 if (-not $NoBuild) {
   $tauriArgs = @('build', '--ci')
   if ($Channel -eq 'final') { $tauriArgs += @('--config', 'tauri.final.conf.json') }
+  if ($BuildOnly) {
+    # In a file: quotes in an argument don't survive Windows PowerShell.
+    $unsigned = Join-Path ([IO.Path]::GetTempPath()) 'battery-hub-unsigned.json'
+    [IO.File]::WriteAllText($unsigned, '{"bundle":{"createUpdaterArtifacts":false}}')
+    $tauriArgs += @('--config', $unsigned)
+  }
+  $tauriArgs += @('--', '--locked')
   if (Test-Path $nsisDir) { Remove-Item -Recurse -Force $nsisDir }
   Push-Location $app
   try {
-    $cargoTauri = Get-Command cargo-tauri -ErrorAction SilentlyContinue
-    if ($cargoTauri) { & cargo tauri @tauriArgs } else { & npx --yes '@tauri-apps/cli@2.13.0' @tauriArgs }
-    if ($LASTEXITCODE -ne 0) { throw "tauri build failed ($LASTEXITCODE)" }
+    Invoke-Tauri $tauriArgs
   } finally { Pop-Location }
 }
 
@@ -75,8 +93,29 @@ $product = if ($Channel -eq 'beta') { 'Battery Hub (Rust)' } else { 'Battery Hub
 $setup = @(Get-ChildItem $nsisDir -File -ErrorAction SilentlyContinue | Where-Object Name -eq "${product}_${version}_x64-setup.exe")
 if ($setup.Count -ne 1) { throw "No $Channel installer for $version in $nsisDir (expected ${product}_${version}_x64-setup.exe)" }
 $setup = $setup[0]
+if ($BuildOnly) { "Built, not signed: $($setup.FullName)"; return }
 $sig = "$($setup.FullName).sig"
+if ($Sign) {
+  # The key is read from the environment (its text, or the path to its file).
+  if (Test-Path $env:TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue) {
+    $env:TAURI_SIGNING_PRIVATE_KEY = [IO.File]::ReadAllText((Resolve-Path $env:TAURI_SIGNING_PRIVATE_KEY).Path).Trim()
+  }
+  Invoke-Tauri @('signer', 'sign', $setup.FullName)
+}
 if (-not (Test-Path $sig)) { throw "No updater signature beside $($setup.Name): is TAURI_SIGNING_PRIVATE_KEY right?" }
+
+# The key must be the one the copies that will get this update check against. The betas and 3.0.0 are
+# signed with the first key (tauri.conf.json), as the betas check it; 3.0.0 carries the second key
+# (tauri.final.conf.json), so everything after it is signed with that one (RELEASE-PLAN.md, review R6).
+function Get-KeyId([string]$Minisign) {
+  $line = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Minisign.Trim())).Split("`n")[1].Trim()
+  [BitConverter]::ToString([Convert]::FromBase64String($line), 2, 8)
+}
+$keyConfig = if ($Channel -eq 'beta' -or $version -eq '3.0.0') { 'tauri.conf.json' } else { 'tauri.final.conf.json' }
+$pubkey = (Get-Content -Raw (Join-Path $app $keyConfig) | ConvertFrom-Json).plugins.updater.pubkey
+if ((Get-KeyId (Get-Content -Raw $sig)) -ne (Get-KeyId $pubkey)) {
+  throw "$($setup.Name) is signed with the wrong key: $version needs the one whose public key is in rust\app\$keyConfig."
+}
 
 # ---- the release's files ----
 if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
@@ -118,7 +157,9 @@ if ($Channel -eq 'final') {
     "path: $setupName",
     "sha512: $sha512",
     "releaseDate: '$($now.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"))'"
-  ) -join "`n"
+  )
+  if ($Rollout -lt 100) { $yml += "stagingPercentage: $Rollout" }
+  $yml = $yml -join "`n"
   [IO.File]::WriteAllText((Join-Path $dist 'latest.yml'), "$yml`n", $utf8)
 
   # The branded installer around it, as scripts/build-installer.js makes it for the Electron app.

@@ -1,10 +1,12 @@
 //! battery-hub.log next to the settings (main.js logLine): everything the app logs and any crash
 //! leaves a trail. Past 1 MB, the newest 256 KB are kept.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 static FILE: OnceLock<PathBuf> = OnceLock::new();
 static LOCK: Mutex<()> = Mutex::new(());
@@ -12,17 +14,43 @@ static LOCK: Mutex<()> = Mutex::new(());
 pub fn init(path: PathBuf) {
     if let Ok(meta) = fs::metadata(&path) {
         if meta.len() > 1024 * 1024 {
-            if let Ok(text) = fs::read_to_string(&path) {
-                let cut = text.len().saturating_sub(256 * 1024);
-                let start = text[cut..].find('\n').map(|i| cut + i + 1).unwrap_or(cut);
-                let _ = fs::write(&path, &text[start..]);
+            if let Ok(bytes) = fs::read(&path) {
+                let _ = fs::write(&path, newest(&bytes, 256 * 1024));
             }
         }
     }
     let _ = FILE.set(path);
 }
 
+/// The last `keep` bytes, from the start of a line. On bytes: a name in the log can put a character
+/// of several bytes right at the cut.
+fn newest(log: &[u8], keep: usize) -> &[u8] {
+    let tail = &log[log.len().saturating_sub(keep)..];
+    match tail.iter().position(|b| *b == b'\n') {
+        Some(i) if tail.len() < log.len() => &tail[i + 1..],
+        _ => tail,
+    }
+}
+
+/// A problem that comes back at every poll is written once in ten minutes, so it can't fill the file.
+const SAME_ERROR: Duration = Duration::from_secs(600);
+
+fn is_repeat(seen: &mut HashMap<String, Instant>, msg: &str, now: Instant) -> bool {
+    if seen.get(msg).is_some_and(|at| now.saturating_duration_since(*at) < SAME_ERROR) {
+        return true;
+    }
+    if seen.len() > 200 {
+        seen.clear();
+    }
+    seen.insert(msg.to_string(), now);
+    false
+}
+
 pub fn line(tag: &str, msg: &str) {
+    static SEEN: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+    if tag == "ERROR" && SEEN.try_lock().is_ok_and(|mut seen| is_repeat(&mut seen, msg, Instant::now())) {
+        return;
+    }
     let now = time_iso();
     let text = format!("[{now}] {tag} {msg}\n");
     if tag == "ERROR" || tag == "FATAL" {
@@ -61,4 +89,32 @@ fn time_iso() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", rem / 3600, rem % 3600 / 60, rem % 60, ms.rem_euclid(1000))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_same_error_is_written_once_in_ten_minutes() {
+        let (mut seen, now) = (HashMap::new(), Instant::now());
+        assert!(!is_repeat(&mut seen, "a", now));
+        assert!(is_repeat(&mut seen, "a", now + Duration::from_secs(599)));
+        assert!(!is_repeat(&mut seen, "b", now));
+        assert!(!is_repeat(&mut seen, "a", now + Duration::from_secs(601)));
+    }
+
+    #[test]
+    fn a_long_log_is_cut_between_lines_in_any_language() {
+        let line = "[2026-12-21] INFO מיקרופון 鼠标 déjà\n";
+        let log = line.repeat(50);
+        // every place the cut can fall, inside characters too
+        for keep in 1..line.len() * 3 {
+            let kept = std::str::from_utf8(newest(log.as_bytes(), keep)).unwrap_or_else(|e| panic!("{keep}: {e}"));
+            assert_eq!(kept, line.repeat((keep - 1) / line.len()), "{keep}");
+        }
+        assert_eq!(newest(log.as_bytes(), log.len()), log.as_bytes());
+        assert_eq!(newest(b"no line end", 100), b"no line end");
+        assert_eq!(newest(b"", 100), b"");
+    }
 }

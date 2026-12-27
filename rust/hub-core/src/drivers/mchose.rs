@@ -30,16 +30,16 @@
 //! device is there the headset is charging: "cable" is sent instead of "off", and "uncabled" when
 //! it is pulled out.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use hidapi::HidApi;
-
 use super::exchange::pad;
 use super::Driver;
+use crate::system::usb_watch;
 use crate::{Hid, LogicalDevice, Profile, Reading, Res};
 
 pub const VENDOR_ID: u16 = 0x3837;
@@ -65,6 +65,10 @@ const RETRY_S: f64 = 5.0;
 const ABSENT_SLEEP_S: f64 = 2.0;
 /// How often the reader checks the dongle is still there (and the cable).
 const ENUM_CHECK_S: f64 = 2.0;
+/// How long a list of the dongle's collections stands while Windows reports no USB change. Asking for
+/// it makes Windows look at every HID device: done every 2 s, it was three quarters of the CPU time
+/// the whole app used.
+const LIST_STANDS_S: f64 = 60.0;
 /// The pause between passes over the collections: longer after one gave a frame.
 const AFTER_READ_SLEEP_S: f64 = 0.4;
 const IDLE_SLEEP_S: f64 = 0.15;
@@ -387,9 +391,23 @@ impl Drop for RunningFlag {
     }
 }
 
-/// The reader thread's view of the real system: its own `Hid` for the handles, and a `HidApi` for
-/// the device list, since hid.enumerate(vendor, product) only looks at those ids (about 50 ms here
-/// against 120 ms for a full `Hid::list`, and the reader looks every 2 s).
+/// The last list of one product's collections.
+struct Listed {
+    /// [`usb_watch::changes`] before it was asked for.
+    changes: Option<u64>,
+    at: f64,
+    list: Vec<(CString, u16)>,
+}
+
+impl Listed {
+    /// Whether it still stands. Without Windows reporting changes it never does.
+    fn stands(&self, changes: Option<u64>, now: f64) -> bool {
+        changes.is_some() && self.changes == changes && now - self.at < LIST_STANDS_S
+    }
+}
+
+/// The reader thread's view of the real system: its own `Hid`, for the handles and for the list of
+/// the dongle's collections (about 50 ms here against 120 ms for a full `Hid::list`).
 ///
 /// The `Hid`'s reads don't wait (Python's set_nonblocking), so nearly every handle has a read
 /// pending. Dropping the `Hid` when the reader ends leaves those open until the process ends
@@ -400,14 +418,14 @@ struct Live<F> {
     epoch: Instant,
     on_event: F,
     hid: Hid,
-    api: HidApi,
+    listed: HashMap<u16, Listed>,
 }
 
 impl<F: Fn(HeadsetEvent)> Live<F> {
     fn new(control: Arc<Control>, on_event: F) -> Option<Self> {
-        match (Hid::new(), HidApi::new()) {
-            (Ok(hid), Ok(api)) => Some(Live { control, epoch: Instant::now(), on_event, hid, api }),
-            _ => {
+        match Hid::new() {
+            Ok(hid) => Some(Live { control, epoch: Instant::now(), on_event, hid, listed: HashMap::new() }),
+            Err(_) => {
                 on_event(HeadsetEvent::Status(UNAVAILABLE.into()));
                 None
             }
@@ -437,10 +455,13 @@ impl<F: Fn(HeadsetEvent)> ReaderIo for Live<F> {
 
     /// An enumeration error reads as "nothing there" (hidapi's C enumeration can't tell the two apart).
     fn enumerate(&mut self, product_id: u16) -> Vec<(CString, u16)> {
-        if self.api.reset_devices().is_err() || self.api.add_devices(VENDOR_ID, product_id).is_err() {
-            return Vec::new();
+        let (changes, at) = (usb_watch::changes(), self.now());
+        if let Some(last) = self.listed.get(&product_id).filter(|l| l.stands(changes, at)) {
+            return last.list.clone();
         }
-        self.api.device_list().map(|d| (d.path().to_owned(), d.usage_page())).collect()
+        let list = self.hid.paths_of(VENDOR_ID, product_id).unwrap_or_default();
+        self.listed.insert(product_id, Listed { changes, at, list: list.clone() });
+        list
     }
 
     fn open(&mut self, path: &CStr) -> Res<()> {
@@ -460,6 +481,9 @@ impl<F: Fn(HeadsetEvent)> ReaderIo for Live<F> {
     }
 }
 
+/// How long a stop waits for the reader's thread.
+const STOP_WAIT: Duration = Duration::from_secs(3);
+
 /// A running headset reader (monitor.js kept the Python process for it). Dropping the handle stops
 /// the reader too, so a reader can never be left running with nothing able to stop it.
 pub struct ReaderHandle {
@@ -470,13 +494,20 @@ pub struct ReaderHandle {
 impl ReaderHandle {
     /// Stop the reader and wait until its thread has ended. It notices at once while it
     /// pauses, which is most of the time, and otherwise right after the HID call it is in (a write
-    /// gives up after 1 s). Called from the reader's own callback, it only asks.
+    /// gives up after 1 s). One stuck in a call is left behind after [`STOP_WAIT`]; it ends when the
+    /// call returns. Called from the reader's own callback, it only asks.
     pub fn stop(&self) {
         self.control.request_stop();
         let thread = lock(&self.thread).take();
         if let Some(thread) = thread {
             if thread.thread().id() != std::thread::current().id() {
-                let _ = thread.join();
+                let since = Instant::now();
+                while !thread.is_finished() && since.elapsed() < STOP_WAIT {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if thread.is_finished() {
+                    let _ = thread.join();
+                }
             }
         }
     }
@@ -506,9 +537,12 @@ fn spawn_with<I: ReaderIo + 'static>(make: impl FnOnce(Arc<Control>) -> Option<I
     let shared = Arc::clone(&control);
     let spawned = std::thread::Builder::new().name("mchose-headset".into()).spawn(move || {
         let _running = RunningFlag(Arc::clone(&shared));
-        if let Some(mut io) = make(shared) {
-            run(&mut io);
-        }
+        // A panic ends this reader; the poller starts a new one on its next poll.
+        crate::reader::guard(|| {
+            if let Some(mut io) = make(shared) {
+                run(&mut io);
+            }
+        });
     });
     let thread = match spawned {
         Ok(thread) => Some(thread),
@@ -857,6 +891,16 @@ mod tests {
         run(&mut f);
         assert_eq!(events(&f), [HeadsetEvent::Ready]);
         assert!(f.writes.is_empty());
+    }
+
+    #[test]
+    fn the_list_stands_until_windows_reports_a_change() {
+        let listed = Listed { changes: Some(4), at: 10.0, list: Vec::new() };
+        assert!(listed.stands(Some(4), 12.0));
+        assert!(!listed.stands(Some(5), 12.0), "something came or went");
+        assert!(!listed.stands(Some(4), 10.0 + LIST_STANDS_S), "now and then anyway");
+        assert!(!listed.stands(None, 12.0), "nobody would tell");
+        assert!(!Listed { changes: None, ..listed }.stands(None, 12.0));
     }
 
     // ---------- the thread ----------

@@ -56,6 +56,7 @@ pub const URL_LIMIT: usize = 2000;
 const CUT_SHORT: &str = "(Cut short to fit a link. Paste the full report here.)";
 const FRAMES_IN_REPORT: usize = 12;
 const BYTES_PER_FRAME: usize = 32;
+const MAX_BYTES_PER_FRAME: usize = 64;
 const KEYBOARD_REPEATS: f64 = 3.0;
 /// The HID-over-Bluetooth services (Classic 0x1124, LE HID 0x1812) in a collection's path.
 static BLUETOOTH_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)0000(1124|1812)-0000-1000-8000-00805f9b34fb").unwrap());
@@ -246,9 +247,15 @@ pub fn check_package(root: &Path, packaged: bool) -> Check {
     c
 }
 
-/// This version against the latest release (`latest` is what [`fetch_latest_version`] found).
-pub fn check_version(current: &str, latest: Res<String>) -> Check {
+/// This version against the latest release (`latest` is what [`fetch_latest_version`] found). The
+/// Microsoft Store hands a new version out a few days after GitHub, once Microsoft has checked it.
+pub fn check_version(current: &str, latest: Res<String>, from_store: bool) -> Check {
     match latest {
+        Ok(latest) if from_store && is_newer(&latest, current) => {
+            check("version", "Version", "warn", format!("You have {current}. The latest is {latest}."))
+                .side(PC)
+                .fix("Updates come from the Microsoft Store. Open it and check for updates.")
+        }
         Ok(latest) if is_newer(&latest, current) => check("version", "Version", "fail", format!("You have {current}. The latest is {latest}."))
             .side(PC)
             .fix("Update first: this problem may already be fixed."),
@@ -589,6 +596,8 @@ pub fn windows_release() -> String {
 pub struct Facts {
     pub version: String,
     pub packaged: bool,
+    /// The Microsoft Store's copy.
+    pub store: bool,
     pub system: System,
 }
 
@@ -597,7 +606,12 @@ pub fn format_report(checks: &[Check], verdict_title: &str, facts: &Facts, error
     let mut lines = vec![
         format!("Verdict: {verdict_title}"),
         String::new(),
-        format!("Battery Hub {}{}", facts.version, if facts.packaged { "" } else { " (from source)" }),
+        format!(
+            "Battery Hub {}{}{}",
+            facts.version,
+            if facts.packaged { "" } else { " (from source)" },
+            if facts.store { " (Microsoft Store)" } else { "" }
+        ),
         format!("Windows {} {}, {}", facts.system.windows, facts.system.arch, facts.system.runtime),
     ];
     if let Some(fp) = checks.iter().find(|c| c.id == "package").and_then(|c| c.fingerprint.as_ref()).filter(|f| !f.is_empty()) {
@@ -800,6 +814,11 @@ pub fn mask_ids(bytes: &[f64]) -> Vec<String> {
     out
 }
 
+/// JS `frameLine(frame)`: one captured message as the device report shows it.
+pub fn frame_line(raw: &Value) -> String {
+    Frame::of(raw).line()
+}
+
 /// A captured message as the window keeps it (the calibration scan's frames).
 struct Frame<'a> {
     raw: &'a Value,
@@ -844,10 +863,18 @@ impl<'a> Frame<'a> {
         )
     }
 
+    /// JS `shownLength`: the first 32 bytes, or up to the last non-zero byte within 64: a long report
+    /// can carry the battery past byte 32 (the GameSir Cyclone 2's is byte 36, issue #495).
+    fn shown_length(&self) -> usize {
+        // JS `!bytes[last]`: 0 and NaN are both "nothing there".
+        let data = self.bytes.iter().rposition(|b| *b != 0.0 && !b.is_nan()).map_or(0, |last| last + 1);
+        self.bytes.len().min(BYTES_PER_FRAME.max(data.min(MAX_BYTES_PER_FRAME)))
+    }
+
     fn line(&self) -> String {
-        let shown = &self.bytes[..self.bytes.len().min(BYTES_PER_FRAME)];
-        let hex = mask_ids(shown).join("");
-        let more = if self.bytes.len() > BYTES_PER_FRAME { "..." } else { "" };
+        let shown = self.shown_length();
+        let hex = mask_ids(&self.bytes[..shown]).join("");
+        let more = if self.bytes.len() > shown { "..." } else { "" };
         let kind = if self.is_input() { "" } else { "feature " };
         format!(
             "{}:{} {kind}report {}, seen {}x: {hex}{more}",
@@ -911,11 +938,24 @@ pub fn scan_lines(request: &Value, facts: &DeviceFacts) -> Vec<String> {
     lines
 }
 
+/// An id several products share (a table entry tells them apart by name, as on 05ac:024f) is only
+/// the same hardware when the name matches too (issue #497: a GANSS board was sent to an AULA's
+/// report). (upgrade-electron ec53204)
+fn shared_id(vendor: &str, product: &str) -> bool {
+    let (Ok(v), Ok(p)) = (u16::from_str_radix(vendor, 16), u16::from_str_radix(product, 16)) else {
+        return false;
+    };
+    crate::drivers::table::devices().iter().any(|e| e.product.is_some() && e.vendor_id == v && e.product_ids.contains(&p))
+}
+
 /// An earlier report on the same hardware, so people add to it instead of opening another. Open
 /// issues come first. GitHub search is the only lookup; if it can't be reached, nothing is
-/// blocked (the caller treats an error as nothing found). `{ number, url, state }`.
-pub fn find_existing_report(fetcher: &Fetcher<'_>, vendor: &str, product: &str) -> Res<Option<Map<String, Value>>> {
-    let q = format!("repo:{REPO} is:issue in:body \"VID_{vendor}\" \"PID_{product}\"");
+/// blocked (the caller treats an error as nothing found). `{ number, url, state }`. On a shared id
+/// the device's `name` is searched for too.
+pub fn find_existing_report(fetcher: &Fetcher<'_>, vendor: &str, product: &str, name: &str) -> Res<Option<Map<String, Value>>> {
+    let named = if shared_id(vendor, product) { trim(&name.replace(['"', '\\'], "")).to_string() } else { String::new() };
+    let named = if named.is_empty() { String::new() } else { format!(" \"{named}\"") };
+    let q = format!("repo:{REPO} is:issue in:body \"VID_{vendor}\" \"PID_{product}\"{named}");
     let url = format!("{ISSUE_SEARCH}?q={}&per_page=20", encode_uri_component(&q));
     let response = fetcher(&Request::get(&url, &GITHUB_HEADERS, NETWORK_TIMEOUT_MS))?;
     if !response.ok() {
@@ -950,13 +990,13 @@ pub fn find_existing_report(fetcher: &Fetcher<'_>, vendor: &str, product: &str) 
 /// - outdated: an old version, where the problem may already be fixed
 /// - sent: this PC opened a report on this device before
 /// - known: someone already reported this hardware
-pub fn report_gate(deps: &Deps, checks: &[Check], vendor: &str, product: Option<&str>, not_sent: bool) -> Option<Value> {
+pub fn report_gate(deps: &Deps, checks: &[Check], vendor: &str, product: Option<&str>, not_sent: bool, name: &str) -> Option<Value> {
     if let Some(version) = checks.iter().find(|c| c.id == "version").filter(|c| c.status == "fail") {
         return Some(json!({ "kind": "outdated", "detail": version.detail }));
     }
     let product = product.filter(|p| !p.is_empty())?;
     let key = format!("{vendor}:{product}");
-    if let Ok(Some(existing)) = find_existing_report(deps.fetcher, vendor, product) {
+    if let Ok(Some(existing)) = find_existing_report(deps.fetcher, vendor, product, name) {
         let mut gate = Map::new();
         gate.insert("kind".into(), json!("known"));
         gate.extend(existing);
@@ -1001,6 +1041,8 @@ pub struct Deps<'a> {
     pub root: PathBuf,
     /// Installed with a file list (for the Rust app: a manifest beside the .exe).
     pub packaged: bool,
+    /// The Microsoft Store's copy.
+    pub store: bool,
     pub version: String,
     /// Where settings are saved.
     pub user_data: PathBuf,
@@ -1077,7 +1119,7 @@ pub fn run_checks(deps: &Deps) -> Health {
     let errors = read_log(&deps.log_file, deps.now);
     let mut checks = vec![
         check_package(&deps.root, deps.packaged),
-        check_version(&deps.version, fetch_latest_version(deps.fetcher)),
+        check_version(&deps.version, fetch_latest_version(deps.fetcher), deps.store),
         check_storage(&deps.user_data),
         check_device_reader(deps.enumerate),
         check_windows_access((deps.windows_self_test)()),
@@ -1086,7 +1128,7 @@ pub fn run_checks(deps: &Deps) -> Health {
     ];
     checks.extend(devices.iter().map(|d| check_device(d, deps.now)));
     let verdict = verdict_of(&checks);
-    let facts = Facts { version: deps.version.clone(), packaged: deps.packaged, system: deps.system.clone() };
+    let facts = Facts { version: deps.version.clone(), packaged: deps.packaged, store: deps.store, system: deps.system.clone() };
     let report = format_report(&checks, verdict.title, &facts, &split_forced_closes(&errors).crashes, &deps.home);
     let link = request_url(&report, URL_LIMIT);
     Health { checks, verdict, report, link }
@@ -1143,7 +1185,7 @@ pub fn device_report(deps: &Deps, request: &Value, live: Option<&[LiveChannel]>)
     lines.push(String::new());
     lines.push(health.report.clone());
     let report = sanitize(&lines.join("\n"), &deps.home);
-    let gate = report_gate(deps, &health.checks, &vendor, product.as_deref(), truthy(request.get("notSent")));
+    let gate = report_gate(deps, &health.checks, &vendor, product.as_deref(), truthy(request.get("notSent")), &facts.product);
     let mut fields = vec![
         ("title".to_string(), format!("[Device] {}", facts.product)),
         ("device".into(), device_field(&facts)),

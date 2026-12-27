@@ -23,7 +23,7 @@ mod ble;
 mod devnode;
 mod misiom;
 mod scan;
-mod usb_watch;
+pub(crate) mod usb_watch;
 mod xppen;
 
 use std::sync::{mpsc, Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
@@ -32,6 +32,16 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// The container id Windows gave the physical device with this HID path (32 hex digits).
+#[cfg(windows)]
+pub(crate) fn container_of_path(path: &str) -> Option<String> {
+    devnode::container_of(&crate::device::instance_of_path(path)?)
+}
+#[cfg(not(windows))]
+pub(crate) fn container_of_path(_path: &str) -> Option<String> {
+    None
+}
 
 pub use ble::read_ble;
 pub use scan::read_windows;
@@ -168,8 +178,9 @@ trait Source: Send + Sync + 'static {
     fn supported(&self) -> bool;
     /// One SystemBatteries.cs scan.
     fn scan(&self) -> Vec<Found>;
-    /// One BleBatteries.cs run on the calling thread (a thread of our own).
-    fn read_ble(&self, only: Option<&[String]>) -> Vec<Found>;
+    /// One BleBatteries.cs run on the calling thread (a thread of our own). `so_far` gets the
+    /// list read so far after each device found (each line the C# printed).
+    fn read_ble(&self, only: Option<&[String]>, so_far: &dyn Fn(&[Found])) -> Vec<Found>;
 }
 
 struct Windows;
@@ -183,10 +194,14 @@ impl Source for Windows {
         read_windows()
     }
 
-    fn read_ble(&self, only: Option<&[String]>) -> Vec<Found> {
-        ble::read_on_this_thread(only, false)
+    fn read_ble(&self, only: Option<&[String]>, so_far: &dyn Fn(&[Found])) -> Vec<Found> {
+        ble::read_on_this_thread(only, false, so_far)
     }
 }
+
+/// SCAN_STALE_MS: a scan older than this says nothing about now. Its levels aren't passed on, and
+/// the watcher that should have made a newer one is replaced. Well above a slow scan.
+const SCAN_STALE: Duration = Duration::from_secs(90);
 
 /// The module's timings; shorter in the tests.
 #[derive(Debug, Clone, Copy)]
@@ -196,6 +211,7 @@ struct Timing {
     ble_every: Duration,
     ble_timeout: Duration,
     ble_scan_wait: Duration,
+    scan_stale: Duration,
 }
 
 impl Default for Timing {
@@ -206,6 +222,7 @@ impl Default for Timing {
             ble_every: Duration::from_millis(BLE_EVERY_MS),
             ble_timeout: Duration::from_millis(BLE_TIMEOUT_MS),
             ble_scan_wait: Duration::from_millis(BLE_SCAN_WAIT_MS),
+            scan_stale: SCAN_STALE,
         }
     }
 }
@@ -241,6 +258,8 @@ struct State {
     ble: Vec<(Found, Instant)>,
     /// `watcher`: the thread scanning every 10 s.
     watcher: Option<Worker>,
+    /// `watchingSince`: when it was started.
+    watching_since: Option<Instant>,
     /// `bleTimer`: the thread starting an LE read every 5 minutes.
     ble_timer: Option<Worker>,
     /// `bleOnly`: the MACs the timer reads (`None`: every LE device without a Windows level).
@@ -375,15 +394,24 @@ impl Inner {
 
     fn get_at(&self, id: &str, now: Instant) -> Option<Found> {
         let st = self.lock();
-        if let Some(d) = st.latest.iter().find(|d| d.id == id) {
-            return Some(d.clone());
+        if self.recent(&st, now) {
+            if let Some(d) = st.latest.iter().find(|d| d.id == id) {
+                return Some(d.clone());
+            }
         }
         st.ble.iter().find(|(d, _)| d.id == id).map(|entry| self.ble_now(entry, now))
     }
 
     fn list_at(&self, now: Instant) -> Vec<Found> {
         let st = self.lock();
-        st.latest.iter().cloned().chain(st.ble.iter().map(|entry| self.ble_now(entry, now))).collect()
+        let latest: &[Found] = if self.recent(&st, now) { &st.latest } else { &[] };
+        latest.iter().cloned().chain(st.ble.iter().map(|entry| self.ble_now(entry, now))).collect()
+    }
+
+    /// `recent()`: Windows' own list, only while it is recent (after sleep, or when a scan hangs,
+    /// it isn't). The Bluetooth LE readings have their own age limit ([`ble_now`](Self::ble_now)).
+    fn recent(&self, st: &State, now: Instant) -> bool {
+        st.seen_at.is_some_and(|at| now.saturating_duration_since(at) <= self.timing.scan_stale)
     }
 
     /// `runScript()`: one Windows scan on a thread of its own, given up after 20 s (execFile's
@@ -394,7 +422,9 @@ impl Inner {
         thread::Builder::new()
             .name("system-batteries-scan".into())
             .spawn(move || {
-                let _ = tx.send(source.scan());
+                if let Some(list) = crate::reader::guard(|| source.scan()) {
+                    let _ = tx.send(list);
+                }
             })
             .ok()?;
         let list = rx.recv_timeout(self.timing.scan_timeout).ok()?;
@@ -429,8 +459,10 @@ impl Drop for Inner {
 
 /// `readBle(only)`: the LE read in progress, or a new one for `only` (`None`: every paired LE
 /// device Windows has no level for). The read runs on a thread of its own and is given up after
-/// BLE_TIMEOUT_MS (execFile's timeout): it counts as failed, and what it finds after that is
-/// dropped. (The JS killed the helper then; a WinRT read can't be killed, so the thread runs on
+/// BLE_TIMEOUT_MS (execFile's timeout): what it had read by then is kept, as system-batteries.js
+/// `lastList` keeps the last full line of a run stopped early (issue #329, upgrade-electron
+/// c6788cd); with nothing read it counts as failed, and what it finds after that is dropped. (The
+/// JS killed the helper then; a WinRT read can't be killed, so the thread runs on
 /// until its own 45 s stop and current call end, and a new read may start beside it.)
 fn start_ble_run(inner: &Arc<Inner>, st: &mut State, only: Option<Vec<String>>) -> Arc<Run> {
     if let Some(running) = &st.ble_run {
@@ -444,10 +476,18 @@ fn start_ble_run(inner: &Arc<Inner>, st: &mut State, only: Option<Vec<String>>) 
     let this = run.clone();
     let started = thread::Builder::new().name("ble-batteries-run".into()).spawn(move || {
         let (tx, rx) = mpsc::channel();
+        let so_far: Arc<Mutex<Option<Vec<Found>>>> = Arc::new(Mutex::new(None));
+        let found = so_far.clone();
         let reader = thread::Builder::new().name("ble-batteries".into()).spawn(move || {
-            let _ = tx.send(source.read_ble(only.as_deref()));
+            let keep = |list: &[Found]| *found.lock().unwrap_or_else(PoisonError::into_inner) = Some(list.to_vec());
+            if let Some(list) = crate::reader::guard(|| source.read_ble(only.as_deref(), &keep)) {
+                let _ = tx.send(list);
+            }
         });
-        let list = reader.ok().and_then(|_| rx.recv_timeout(timeout).ok());
+        let list = reader
+            .ok()
+            .and_then(|_| rx.recv_timeout(timeout).ok())
+            .or_else(|| so_far.lock().unwrap_or_else(PoisonError::into_inner).take());
         if let Some(inner) = weak.upgrade() {
             inner.ble_done(&this, list);
         }
@@ -542,10 +582,10 @@ impl SystemBatteries {
         self.inner.get_at(id, Instant::now())
     }
 
-    /// `hasScanned()`: a Windows scan has come in. Until then the poller shows cards read through
-    /// Windows as pending rather than off.
+    /// `hasScanned()`: a Windows scan has come in lately. Until then the poller leaves cards read
+    /// through Windows as they are, with their last level and its age, rather than off.
     pub fn has_scanned(&self) -> bool {
-        self.inner.lock().seen_at.is_some()
+        self.inner.recent(&self.inner.lock(), Instant::now())
     }
 
     /// `scan()`: one fresh look, for the Add device list. One Windows scan (given up after 20 s),
@@ -617,13 +657,16 @@ impl SystemBatteries {
                 }
             }
         }
-        if st.watcher.as_ref().is_some_and(Worker::alive) {
+        // One that is still there but gave nothing for too long hangs in Windows: replaced too.
+        let silent = st.seen_at.max(st.watching_since).is_some_and(|at| at.elapsed() > inner.timing.scan_stale);
+        if st.watcher.as_ref().is_some_and(Worker::alive) && !silent {
             return;
         }
         if let Some(ended) = st.watcher.take() {
             ended.stop();
         }
         st.watcher = spawn_watcher(inner);
+        st.watching_since = Some(Instant::now());
     }
 
     /// `stopWatching()`: no more Windows scans or LE timer. An LE read already running still
@@ -657,6 +700,20 @@ mod tests {
         list.iter().map(|m| m.to_string()).collect()
     }
 
+    // test/review-1221 'R18: an old Windows scan is not passed on as a reading'
+    #[test]
+    fn an_old_windows_scan_is_not_passed_on_as_a_reading() {
+        let sys = SystemBatteries::with_source(Arc::new(Windows), Timing::default());
+        let now = Instant::now();
+        sys.inner.lock().remember(vec![found("bt:x", 80)]);
+        assert_eq!(sys.inner.get_at("bt:x", now).unwrap().capacity, 80);
+        assert!(sys.has_scanned());
+        let later = now + SCAN_STALE + Duration::from_secs(1);
+        assert!(sys.inner.get_at("bt:x", later).is_none());
+        assert!(sys.inner.list_at(later).is_empty());
+        assert!(!sys.inner.recent(&sys.inner.lock(), later), "the card waits and keeps its last level");
+    }
+
     fn wait_until(what: impl Fn() -> bool) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -678,6 +735,8 @@ mod tests {
         /// "system-batteries-scan" (a one-off scan).
         scans: Mutex<Vec<String>>,
         ble: Mutex<Vec<Found>>,
+        /// What an LE read reports as read so far before it waits for `finish()`.
+        ble_so_far: Mutex<Option<Vec<Found>>>,
         ble_calls: Mutex<Vec<Option<Vec<String>>>>,
         open: Mutex<bool>,
         gate: Condvar,
@@ -691,6 +750,7 @@ mod tests {
                 scan_delay: Duration::ZERO,
                 scans: Mutex::new(Vec::new()),
                 ble: Mutex::new(vec![found("ble:AABBCCDDEEFF", 70)]),
+                ble_so_far: Mutex::new(None),
                 ble_calls: Mutex::new(Vec::new()),
                 open: Mutex::new(open),
                 gate: Condvar::new(),
@@ -722,8 +782,11 @@ mod tests {
             self.windows.lock().unwrap().clone()
         }
 
-        fn read_ble(&self, only: Option<&[String]>) -> Vec<Found> {
+        fn read_ble(&self, only: Option<&[String]>, so_far: &dyn Fn(&[Found])) -> Vec<Found> {
             self.ble_calls.lock().unwrap().push(only.map(<[String]>::to_vec));
+            if let Some(list) = self.ble_so_far.lock().unwrap().clone() {
+                so_far(&list);
+            }
             let mut open = self.open.lock().unwrap();
             while !*open {
                 open = self.gate.wait(open).unwrap();
@@ -891,6 +954,25 @@ mod tests {
         fake.finish(); // its answer comes too late
         thread::sleep(Duration::from_millis(100));
         assert_eq!(sys.get("ble:AABBCCDDEEFF"), None);
+        sys.stop_watching();
+    }
+
+    // more-drivers.test.js 'the Bluetooth LE reader keeps the last full list line, even from a run
+    // stopped early (issue #329)' (upgrade-electron c6788cd)
+    #[test]
+    fn an_le_read_that_takes_too_long_keeps_what_it_read_so_far() {
+        let fake = Fake::new(false);
+        *fake.ble_so_far.lock().unwrap() = Some(vec![found("ble:AABBCCDDEEFF", 55), found("ble:112233445566", 40)]);
+        let timing = Timing { ble_timeout: Duration::from_millis(100), ..Timing::default() };
+        let sys = system(&fake, timing);
+        sys.start_watching(macs(&[MOUSE_MAC]));
+        assert!(wait_until(|| fake.ble_calls().len() == 1));
+        assert!(wait_until(|| sys.inner.lock().ble_run.is_none())); // given up
+        assert_eq!(sys.get("ble:AABBCCDDEEFF").map(|d| d.capacity), Some(55));
+        assert_eq!(sys.get("ble:112233445566").map(|d| d.capacity), Some(40));
+        fake.finish(); // the full answer comes too late
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(sys.get("ble:AABBCCDDEEFF").map(|d| d.capacity), Some(55));
         sys.stop_watching();
     }
 

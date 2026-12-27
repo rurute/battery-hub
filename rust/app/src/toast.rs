@@ -4,7 +4,8 @@
 //!
 //! A toast needs an app id Windows knows. The installer's Start menu shortcut gives it one; a copy
 //! run straight from its folder registers the id under HKCU\Software\Classes\AppUserModelId (the
-//! documented way for unpackaged apps), with the name and picture Windows shows on the toast.
+//! documented way for unpackaged apps), with the name and picture Windows shows on the toast. The
+//! Microsoft Store's copy has its package's id, name and picture (msix.rs).
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -12,20 +13,21 @@ use std::sync::OnceLock;
 /// The app id is the Tauri identifier (identity.rs), which the installer also gives its shortcut;
 /// the name Windows shows is the product name.
 fn app_id() -> &'static str {
-    &crate::identity::get().id
+    crate::msix::app_id().unwrap_or(&crate::identity::get().id)
 }
 
 const PREVIEW_PNG: &[u8] = include_bytes!("../icons/icon-bronze.png");
 const FINAL_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
-const LOW_PNG: &[u8] = include_bytes!("../../../assets/brand/mood-low.png");
+const LOW_PNG: &[u8] = include_bytes!("../../../assets/brand/mood-sleep.png");
 const CHARGE_PNG: &[u8] = include_bytes!("../../../assets/brand/mood-charge.png");
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Writes the pictures into `<data dir>/toast` (toasts take files, the app is one .exe) and
-/// registers the app id.
+/// registers the app id. In the Store's copy they go into the package's own folder, which Windows
+/// finds under the same path.
 pub fn init(data_dir: &Path) -> Result<(), String> {
-    let dir = data_dir.join("toast");
+    let dir = crate::msix::local_state().unwrap_or_else(|| data_dir.to_path_buf()).join("toast");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let app_png = if crate::identity::get().preview { PREVIEW_PNG } else { FINAL_PNG };
     for (file, bytes) in [("app.png", app_png), ("low.png", LOW_PNG), ("charge.png", CHARGE_PNG)] {
@@ -35,6 +37,9 @@ pub fn init(data_dir: &Path) -> Result<(), String> {
         }
     }
     let _ = DIR.set(dir.clone());
+    if crate::msix::is_store() {
+        return Ok(());
+    }
     register(&dir.join("app.png"))
 }
 
@@ -48,18 +53,41 @@ pub fn picture(icon: &str) -> Option<PathBuf> {
     DIR.get().map(|d| d.join(file))
 }
 
+/// What a click on a toast does: `None` for the toast itself, else the button's action.
+pub type OnClick = Box<dyn Fn(Option<String>) + Send>;
+
 #[cfg(windows)]
 pub fn show(title: &str, body: &str, icon: &str) -> Result<(), String> {
+    show_with(title, body, icon, &[], None)
+}
+
+/// A toast with `buttons` (label, action). Never takes the focus, unlike a message box.
+#[cfg(windows)]
+pub fn show_with(title: &str, body: &str, icon: &str, buttons: &[(String, &str)], on_click: Option<OnClick>) -> Result<(), String> {
     use tauri_winrt_notification::{IconCrop, Toast};
     let mut toast = Toast::new(app_id()).title(title).text1(body);
     if let Some(path) = picture(icon) {
         toast = toast.icon(&path, IconCrop::Square, "");
+    }
+    for (label, action) in buttons {
+        toast = toast.add_button(label, action);
+    }
+    if let Some(on_click) = on_click {
+        toast = toast.on_activated(move |action| {
+            on_click(action);
+            Ok(())
+        });
     }
     toast.show().map_err(|e| format!("{e:?}"))
 }
 
 #[cfg(not(windows))]
 pub fn show(_title: &str, _body: &str, _icon: &str) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn show_with(_title: &str, _body: &str, _icon: &str, _buttons: &[(String, &str)], _on_click: Option<OnClick>) -> Result<(), String> {
     Ok(())
 }
 

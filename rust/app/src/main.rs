@@ -9,6 +9,7 @@ mod flyout;
 mod identity;
 mod install;
 mod lang;
+mod msix;
 mod support;
 mod taskbar;
 mod theme;
@@ -31,7 +32,7 @@ use hub_core::notifier::{now_ms, stale_days_of, Alert, Notifier};
 use hub_core::poller::{self, Command, WindowsSource};
 use hub_core::sources::{MchoseHeadsets, SystemWindows};
 use hub_core::system::UsbWatch;
-use hub_core::store::Store;
+use hub_core::store::{self, Recovered, Store};
 use hub_core::{drivers, LogicalDevice};
 use serde_json::{json, Map, Value};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
@@ -42,6 +43,11 @@ pub const BRIDGE: &str = include_str!("bridge.js");
 pub const THEME: &str = theme::SCRIPT;
 /// The new design's Bluetooth mark, level-colored history chart and card name tooltip (main window only).
 const DESIGN: &str = include_str!("design.js");
+/// The final app's one-time welcome with the Buy Me a Coffee link (welcome.js; nothing in the
+/// preview or the betas).
+const WELCOME: &str = include_str!("welcome.js");
+/// Its intro (the Watcher), which welcome.js plays before the pop-up.
+const INTRO: &str = include_str!("intro.js");
 const MAIN: &str = "main";
 /// A window closed to the tray is kept this long, so reopening it soon is instant, then freed.
 const FREE_WINDOW_AFTER: Duration = Duration::from_secs(30);
@@ -86,20 +92,16 @@ impl Shared {
     }
 }
 
-/// Run `job` on the poller thread with the HID devices to itself, and wait for it (blocking).
-fn with_hid<T: Send + 'static>(app: &AppHandle, fresh: bool, job: impl FnOnce(&mut hub_core::Hid, &[LogicalDevice]) -> T + Send + 'static) -> Option<T> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    app.state::<Shared>().send(Command::WithHid {
-        fresh,
-        started: None,
-        job: Box::new(move |hid, live| {
-            let _ = tx.send(job(hid, live));
-        }),
-    });
-    rx.recv().ok()
-}
+/// How long the window waits for the device reader to finish what it is doing (a poll of every card,
+/// or a calibration scan) before giving up on it.
+pub(crate) const READER_BUSY_LIMIT: Duration = Duration::from_secs(120);
+/// Then for the device list with its receivers asked, and for a calibration scan (30 s) with its setup.
+const LIST_WAIT: Duration = Duration::from_secs(45);
+const CAPTURE_WAIT: Duration = Duration::from_secs(75);
+/// How long Refresh waits for every card. The cards still being read then update when they are.
+const REFRESH_WAIT: Duration = Duration::from_secs(60);
 
-/// [`with_hid`], given up on as hid-client.js `call` gives up on its worker: `limit` after the HID
+/// Run `job` with the HID devices to itself and wait for it (blocking), given up on as hid-client.js `call` gives up on its worker: `limit` after the HID
 /// thread takes it up (its device list included). The wait before that, behind a poll of every
 /// card or a calibration scan, doesn't count against `limit`; it has `queue_limit` of its own, so
 /// a stuck thread still ends in a Timeout. A job given up on still runs later; its result is
@@ -128,13 +130,29 @@ fn devices_object(cards: &[Card]) -> Value {
     Value::Object(cards.iter().map(|c| (c.id.clone(), c.to_value())).collect())
 }
 
+/// A changed card for the page; null when it was removed meanwhile.
+fn card_value(card: Option<Card>) -> Value {
+    card.map_or(Value::Null, |c| c.to_value())
+}
+
 // ---- fanning a device update out (main.js broadcast) ----
 
 fn post(app: &AppHandle, alert: &Alert) {
     let lang = app.state::<Shared>().lang();
     let title = lang::translate(&alert.title, lang);
     let body = lang::translate(&alert.body, lang);
-    if let Err(e) = toast::show(&title, &body, alert.icon) {
+    let h = app.clone();
+    // A click on an alert opens the window.
+    if let Err(e) = toast::show_with(&title, &body, alert.icon, &[], Some(Box::new(move |_| show_window(&h)))) {
+        applog::error(&format!("notification failed: {e}"));
+    }
+}
+
+/// A notification of the app's own, translated, with buttons (text, action).
+pub(crate) fn tell(app: &AppHandle, title: &str, body: &str, icon: &str, buttons: &[(&str, &'static str)], on_click: toast::OnClick) {
+    let lang = app.state::<Shared>().lang();
+    let buttons: Vec<(String, &str)> = buttons.iter().map(|(text, action)| (lang::translate(text, lang), *action)).collect();
+    if let Err(e) = toast::show_with(&lang::translate(title, lang), &lang::translate(body, lang), icon, &buttons, Some(on_click)) {
         applog::error(&format!("notification failed: {e}"));
     }
 }
@@ -147,6 +165,12 @@ fn broadcast(app: &AppHandle, card: &Card) {
     for a in &alerts {
         post(app, a);
     }
+    push_tray(app, card);
+}
+
+/// main.js `pushTray`: what the tray shows for one card (its icon, tooltip and menu).
+fn push_tray(app: &AppHandle, card: &Card) {
+    let shared = app.state::<Shared>();
     if shared.setting_bool("trayEnabled") {
         let info = tray::Info::of(card);
         let h = app.clone();
@@ -191,7 +215,7 @@ fn check_stale_readings(app: &AppHandle) {
         let found = shared.notifier.lock().unwrap().check_stale(&card, &settings, now_ms());
         if let Some((alert, at)) = found {
             post(app, &alert);
-            shared.store.lock().unwrap().upsert(&card.id, |c| c.stale_alerted_for = Some(at));
+            shared.store.lock().unwrap().update(&card.id, |c| c.stale_alerted_for = Some(at));
         }
     }
 }
@@ -248,18 +272,29 @@ fn create_main_window(app: &AppHandle, show: bool) {
         .visible(false)
         .theme(theme)
         .background_color(window_color(theme == Some(Theme::Dark)))
+        // Tauri's own file-drop handler takes every drag over the window, so the page's (the cards'
+        // "My order") never drop.
+        .disable_drag_drop_handler()
+        .on_navigation(is_own_page)
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .initialization_script(BRIDGE)
         .initialization_script(theme::flags_script())
         .initialization_script(THEME)
         .initialization_script(DESIGN)
+        .initialization_script(INTRO)
+        .initialization_script(WELCOME)
         .build();
     let win = match built {
         Ok(w) => w,
         Err(e) => {
             applog::error(&format!("window failed: {e}"));
+            if show {
+                page_missing();
+            }
             return;
         }
     };
+    watch_page(&win, rebuild_window);
     apply_theme(app);
     window_snap::install(&win);
     // The opening size can land a fraction of a pixel off at some scales.
@@ -299,6 +334,101 @@ fn create_main_window(app: &AppHandle, show: bool) {
     if show {
         let _ = win.show();
         let _ = win.set_focus();
+    }
+}
+
+/// The window couldn't be made: without WebView2 (removed or damaged) nothing would say why.
+#[cfg(windows)]
+fn page_missing() {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONWARNING, MB_YESNO};
+    let text = "Battery Hub can't open its window. Microsoft Edge WebView2, a part of Windows it needs, is missing or damaged.\n\nOpen Microsoft's page to install it again?";
+    if unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(identity::get().name.as_str()), MB_YESNO | MB_ICONWARNING) } == IDYES {
+        let _ = tauri_plugin_opener::open_url("https://developer.microsoft.com/microsoft-edge/webview2/#download", None::<&str>);
+    }
+}
+
+#[cfg(not(windows))]
+fn page_missing() {}
+
+/// The windows only ever show the app's own pages; links go to the browser (app_open_external).
+pub(crate) fn is_own_page(url: &tauri::Url) -> bool {
+    url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost") || url.as_str() == "about:blank"
+}
+
+/// The page's process ended (a crash, or WebView2 updated itself): the window would stay blank, so
+/// `crashed` takes it away. Also switches off the browser's keys.
+#[cfg(windows)]
+pub(crate) fn watch_page(win: &tauri::WebviewWindow, crashed: fn(&AppHandle)) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+    };
+    use webview2_com::ProcessFailedEventHandler;
+    let app = win.app_handle().clone();
+    let watched = win.with_webview(move |page| unsafe {
+        let Ok(core) = page.controller().CoreWebView2() else { return };
+        no_browser_keys(&core);
+        let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+            if let Some(args) = args {
+                args.ProcessFailedKind(&mut kind)?;
+            }
+            // Its helper processes (graphics, sound) come back by themselves.
+            if [COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED].contains(&kind) {
+                let app = app.clone();
+                std::thread::spawn(move || crashed(&app));
+            }
+            Ok(())
+        }));
+        let mut token = 0;
+        if let Err(e) = core.add_ProcessFailed(&handler, &mut token) {
+            applog::error(&format!("page crashes won't be seen: {e}"));
+        }
+    });
+    if let Err(e) = watched {
+        applog::error(&format!("page crashes won't be seen: {e}"));
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn watch_page(_win: &tauri::WebviewWindow, _crashed: fn(&AppHandle)) {}
+
+/// A browser's own keys (F5, Ctrl+P, Ctrl+F, F12) do nothing in the app's windows.
+#[cfg(windows)]
+fn no_browser_keys(core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+    use windows::core::Interface;
+    let set = || unsafe { core.Settings()?.cast::<ICoreWebView2Settings3>()?.SetAreBrowserAcceleratorKeysEnabled(false) };
+    if let Err(e) = set() {
+        applog::info(&format!("the browser's keys stay on: {e}"));
+    }
+}
+
+/// Takes the blank window (and panel) away, and opens a new one if it was open; not on the main
+/// thread. One that keeps crashing isn't opened again and again: the tray still can.
+fn rebuild_window(app: &AppHandle) {
+    static CRASHES: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
+    let crashes = {
+        let mut list = CRASHES.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|at| at.elapsed() < Duration::from_secs(600));
+        list.push(Instant::now());
+        list.len()
+    };
+    applog::error(&format!("the window's page crashed ({crashes} in 10 min)"));
+    let shared = app.state::<Shared>();
+    if shared.quitting.load(Ordering::SeqCst) {
+        return;
+    }
+    shared.flyout.destroy(app);
+    let Some(win) = app.get_webview_window(MAIN) else { return };
+    let open = win.is_visible().unwrap_or(false);
+    let _ = win.destroy();
+    let until = Instant::now() + Duration::from_secs(5);
+    while app.get_webview_window(MAIN).is_some() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if open && crashes <= 3 {
+        open_window(app);
     }
 }
 
@@ -376,6 +506,7 @@ pub(crate) fn shutdown(app: &AppHandle) {
     if shared.quitting.swap(true, Ordering::SeqCst) {
         return;
     }
+    applog::info("quitting");
     shared.flyout.destroy(app);
     shared.windows.stop_watching();
     if let Some(watch) = shared.usb_watch.lock().unwrap().take() {
@@ -383,6 +514,7 @@ pub(crate) fn shutdown(app: &AppHandle) {
     }
     shared.tray.lock().unwrap().destroy_all(app);
     shared.send(Command::Stop);
+    shared.store.lock().unwrap().flush();
 }
 
 fn quit_app(app: &AppHandle) {
@@ -405,7 +537,7 @@ async fn devices_list_live(app: AppHandle) -> Result<Vec<Value>, String> {
     let hid: Vec<Value> = tauri::async_runtime::spawn_blocking({
         let app = app.clone();
         move || {
-            with_hid(&app, true, |_hid, live| {
+            with_hid_within(&app, true, READER_BUSY_LIMIT, LIST_WAIT, |_hid, live| {
                 // A receiver split into its devices is offered as those devices, not as itself.
                 live.iter()
                     .filter(|d| !d.expanded)
@@ -415,8 +547,8 @@ async fn devices_list_live(app: AppHandle) -> Result<Vec<Value>, String> {
                             "product": d.product, "manufacturer": d.manufacturer, "channelCount": d.channels.len(),
                             "suggestedDriver": drivers::detect(d).map(|x| x.id()),
                         });
-                        // a receiver's device: keyboard or mouse
-                        if let Some(t) = d.device_type {
+                        // a receiver's device, or what its table entry reads (issue #499)
+                        if let Some(t) = d.device_type.or_else(|| hub_core::drivers::table::table_kind_of(d)) {
                             v["deviceType"] = json!(t);
                         }
                         v
@@ -523,9 +655,9 @@ fn devices_reorder(app: AppHandle, ids: Vec<String>) -> Value {
 #[tauri::command]
 fn devices_rename(app: AppHandle, id: String, name: Option<String>) -> Value {
     let clean = name.unwrap_or_default().trim().to_string();
-    let saved = app.state::<Shared>().store.lock().unwrap().upsert(&id, |c| c.custom_name = (!clean.is_empty()).then_some(clean));
+    let saved = app.state::<Shared>().store.lock().unwrap().update(&id, |c| c.custom_name = (!clean.is_empty()).then_some(clean));
     restart_poller(&app);
-    saved.to_value()
+    card_value(saved)
 }
 
 /// Custom device icon (null = the automatic one); the tray picture follows at once.
@@ -533,23 +665,23 @@ fn devices_rename(app: AppHandle, id: String, name: Option<String>) -> Value {
 fn devices_set_icon(app: AppHandle, id: String, icon: Option<String>) -> Value {
     let shared = app.state::<Shared>();
     let icon = icon.filter(|s| !s.is_empty());
-    let saved = shared.store.lock().unwrap().upsert(&id, |c| c.custom_icon = icon.clone());
+    let saved = shared.store.lock().unwrap().update(&id, |c| c.custom_icon = icon.clone());
     let list = {
         let mut tray = shared.tray.lock().unwrap();
         tray.set_device_icon(&app, &id, icon);
         tray.list()
     };
     shared.flyout.update(&app, list);
-    saved.to_value()
+    card_value(saved)
 }
 
 /// Old reading alert for one device: days its last reading may age (null = Settings).
 #[tauri::command]
 fn devices_set_stale_alert(app: AppHandle, id: String, days: Value) -> Value {
     let value = stale_days_of(&days);
-    let saved = app.state::<Shared>().store.lock().unwrap().upsert(&id, |c| c.stale_alert_days = value);
+    let saved = app.state::<Shared>().store.lock().unwrap().update(&id, |c| c.stale_alert_days = value);
     check_stale_readings(&app);
-    saved.to_value()
+    card_value(saved)
 }
 
 /// Low battery level for one device (null = the level in Settings).
@@ -562,7 +694,7 @@ fn devices_set_alert(state: State<Shared>, id: String, threshold: Value) -> Valu
         _ => None,
     };
     let value = n.filter(|n| !n.is_nan()).map(|n| hub_core::drivers::exchange::js_round(n).clamp(5.0, 95.0));
-    state.store.lock().unwrap().upsert(&id, |c| c.alert_threshold = value).to_value()
+    card_value(state.store.lock().unwrap().update(&id, |c| c.alert_threshold = value))
 }
 
 /// Hide a device without forgetting it: the poller skips hidden devices, so this also drops its
@@ -570,13 +702,13 @@ fn devices_set_alert(state: State<Shared>, id: String, threshold: Value) -> Valu
 #[tauri::command]
 fn devices_set_hidden(app: AppHandle, id: String, hidden: bool) -> Value {
     let shared = app.state::<Shared>();
-    let saved = shared.store.lock().unwrap().upsert(&id, |c| c.hidden = hidden);
+    let saved = shared.store.lock().unwrap().update(&id, |c| c.hidden = hidden);
     if hidden {
         shared.notifier.lock().unwrap().reset(&id);
         shared.tray.lock().unwrap().remove_device(&app, &id);
     }
     restart_poller(&app);
-    saved.to_value()
+    card_value(saved)
 }
 
 #[tauri::command]
@@ -587,14 +719,14 @@ async fn devices_capture(app: AppHandle, id: String) -> Result<Value, String> {
         shared.capture_cancelled.clone()
     };
     tauri::async_runtime::spawn_blocking(move || {
-        with_hid(&app, false, move |hid, live| {
+        with_hid_within(&app, false, READER_BUSY_LIMIT, CAPTURE_WAIT, move |hid, live| {
             if cancel.load(Ordering::SeqCst) {
                 return Ok(json!([]));
             }
             let device = live.iter().find(|d| d.id == id).cloned().ok_or_else(|| "device not connected".to_string())?;
             capture(hid, &device, &cancel)
         })
-        .unwrap_or_else(|| Err("the device reader stopped".into()))
+        .unwrap_or_else(|_| Err("the device reader stopped".into()))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -617,7 +749,8 @@ async fn devices_poll_now(app: AppHandle) -> Result<Vec<Value>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let (tx, rx) = std::sync::mpsc::channel();
         app.state::<Shared>().send(Command::Poll { force: true, only: None, reply: Some(tx) });
-        rx.recv().unwrap_or_default().iter().map(Card::to_value).collect()
+        let updated = rx.recv_timeout(REFRESH_WAIT).unwrap_or_else(|_| app.state::<Shared>().store.lock().unwrap().devices());
+        updated.iter().map(Card::to_value).collect()
     })
     .await
     .map_err(|e| e.to_string())
@@ -630,20 +763,52 @@ fn settings_get(state: State<Shared>) -> Value {
     Value::Object(state.settings())
 }
 
+const STARTUP_OFF_TITLE: &str = "Windows has startup turned off for Battery Hub.";
+const STARTUP_OFF_BODY: &str = "Turn Battery Hub on in Windows Settings > Apps > Startup.";
+const STARTUP_OPEN: &str = "Open Startup settings";
+
+/// Start with Windows, as the settings now say. Returns the settings: when Windows keeps the Store's copy
+/// off (switched off in Task Manager), the switch goes back at once and a notification says where to turn
+/// it on (main.js applyStartupTask).
+fn apply_autostart(app: &AppHandle, settings: Map<String, Value>) -> Map<String, Value> {
+    let b = |k: &str| settings.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let wanted = b("launchAtLogin");
+    let on = match autostart::apply(wanted, b("startMinimized")) {
+        Ok(on) => on,
+        Err(e) => {
+            applog::error(&format!("start with Windows failed: {e}"));
+            return settings;
+        }
+    };
+    if on == wanted {
+        return settings;
+    }
+    applog::info(&format!("start with Windows: asked for {wanted}, Windows says {on}"));
+    if wanted {
+        let on_click = Box::new(|action: Option<String>| {
+            if action.as_deref() == Some("startup") {
+                let _ = tauri_plugin_opener::open_url("ms-settings:startupapps", None::<&str>);
+            }
+        });
+        tell(app, STARTUP_OFF_TITLE, STARTUP_OFF_BODY, "app", &[(STARTUP_OPEN, "startup")], on_click);
+    }
+    let patch = Map::from_iter([("launchAtLogin".to_string(), json!(on))]);
+    app.state::<Shared>().store.lock().unwrap().set_settings(&patch)
+}
+
 #[tauri::command]
 fn settings_set(app: AppHandle, patch: Map<String, Value>) -> Value {
     let shared = app.state::<Shared>();
-    let after = shared.store.lock().unwrap().set_settings(&patch);
+    let mut after = shared.store.lock().unwrap().set_settings(&patch);
     let has = |k: &str| patch.contains_key(k);
+    // The Store's startup task knows nothing of Start minimized (autostart::starts_hidden).
+    if has("launchAtLogin") || (has("startMinimized") && !msix::is_store()) {
+        after = apply_autostart(&app, after);
+    }
     let b = |k: &str| after.get(k).and_then(Value::as_bool).unwrap_or(false);
 
     if has("theme") {
         apply_theme(&app);
-    }
-    if has("launchAtLogin") || has("startMinimized") {
-        if let Err(e) = autostart::apply(b("launchAtLogin"), b("startMinimized")) {
-            applog::error(&format!("start with Windows failed: {e}"));
-        }
     }
     if has("pollIntervalSec") {
         restart_poller(&app);
@@ -693,7 +858,8 @@ fn app_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// updater.rs; a copy that isn't installed answers like an unpackaged Electron build ("dev").
+/// updater.rs; a copy that isn't installed answers like an unpackaged Electron build ("dev"), the
+/// Microsoft Store's "store" (the page then has no update button).
 #[tauri::command]
 fn app_check_updates(app: AppHandle) -> Value {
     updater::check_now(&app)
@@ -837,23 +1003,46 @@ fn window_toggle_maximize(window: tauri::WebviewWindow) {
 
 // ---- start ----
 
-fn data_dir(app: &AppHandle) -> PathBuf {
-    let roaming = app.path().data_dir().unwrap_or_else(|_| std::env::temp_dir());
-    let dir = roaming.join(DATA_DIR);
+fn roaming(app: &AppHandle) -> PathBuf {
+    app.path().data_dir().unwrap_or_else(|_| std::env::temp_dir())
+}
+
+/// battery-hub.log, in the settings folder (made here if it is new).
+fn log_file(app: &AppHandle) -> PathBuf {
+    let dir = roaming(app).join(DATA_DIR);
     let _ = std::fs::create_dir_all(&dir);
+    dir.join("battery-hub.log")
+}
+
+fn data_dir(app: &AppHandle) -> PathBuf {
+    let roaming = roaming(app);
+    let dir = roaming.join(DATA_DIR);
     // First start: take over the Electron app's devices, names, alert levels and history.
     let file = dir.join("battery-hub.json");
     let electron = roaming.join(ELECTRON_DIR).join("battery-hub.json");
     if !file.exists() && electron.exists() {
-        let _ = std::fs::copy(&electron, &file);
+        if let Err(e) = store::import_file(&electron, &file) {
+            applog::error(&format!("the Electron app's settings weren't taken over: {e}"));
+        }
     }
     dir
 }
 
+/// Says that the settings file couldn't be used, and what is used instead.
+fn tell_recovered(app: &AppHandle, what: Recovered) {
+    let (title, body) = match what {
+        Recovered::FromBackup => ("Settings restored", "The settings file was damaged, so Battery Hub went back to its last good copy."),
+        Recovered::Empty => ("Settings start over", "The settings file was damaged and there was no good copy. Your devices need to be added again."),
+    };
+    applog::error(&format!("settings file not used: {what:?}"));
+    post(app, &Alert { title: title.into(), body: body.into(), icon: "app" });
+}
+
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
+    hub_core::log::set_sink(applog::line);
+    applog::init(log_file(&handle));
     let dir = data_dir(&handle);
-    applog::init(dir.join("battery-hub.log"));
     if let Err(e) = toast::init(&dir) {
         applog::error(&format!("toast setup failed: {e}"));
     }
@@ -864,9 +1053,14 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             applog::error(&format!("test alert failed: {e}"));
         }
     }
-    applog::info(&format!("app ready (v{}, Rust)", env!("CARGO_PKG_VERSION")));
+    applog::info(&format!("app ready (v{}, Rust{})", env!("CARGO_PKG_VERSION"), if msix::is_store() { ", Microsoft Store" } else { "" }));
 
-    let store = Arc::new(Mutex::new(Store::open(&dir.join("battery-hub.json"))));
+    let mut store = Store::open(&dir.join("battery-hub.json"));
+    if !identity::get().preview {
+        store.own(env!("CARGO_PKG_VERSION")); // the installer never replaces it with the Electron app's again
+    }
+    let recovered = store.recovered();
+    let store = Arc::new(Mutex::new(store));
     let (tray_mode, show_type, sort_mode, language, tray_enabled, start_minimized, login) = {
         let s = store.lock().unwrap();
         (
@@ -894,23 +1088,40 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         free_window_at: Mutex::new(None),
         usb_watch: Mutex::new(None),
     });
+    if let Some(what) = recovered {
+        tell_recovered(&handle, what);
+    }
     // tray.js watchTaskbarTheme: dark-ink pictures on a light taskbar (#377).
     app.state::<Shared>().tray.lock().unwrap().set_light_taskbar(&handle, taskbar::light());
+    // main.js seedTray (upgrade-electron 4b74364): the tray starts on the readings the last run saved,
+    // instead of the app's own icon until this run's first reading (issue #468). Not through
+    // broadcast(): an old reading must not raise an alert again. Before start(), so nothing is drawn
+    // twice: the tray draws nothing until it starts.
+    if tray_enabled {
+        let cards = store.lock().unwrap().devices();
+        let shared = app.state::<Shared>();
+        let mut seeded = shared.tray.lock().unwrap();
+        for card in cards.iter().filter(|c| !c.hidden) {
+            seeded.update_device(&handle, tray::Info::of(card));
+        }
+    }
     // The icons show at once (list mode: the face; per-device: the app icon until a device reads),
     // painted for the taskbar above; with the tray off nothing shows until it is turned on.
     if tray_enabled {
         app.state::<Shared>().tray.lock().unwrap().start(&handle);
     }
-    if let Err(e) = autostart::apply(login, start_minimized) {
-        applog::error(&format!("start with Windows failed: {e}"));
+    match autostart::sync(login, start_minimized) {
+        Ok(on) if on != login => {
+            let patch = Map::from_iter([("launchAtLogin".to_string(), json!(on))]);
+            store.lock().unwrap().set_settings(&patch);
+        }
+        Ok(_) => {}
+        Err(e) => applog::error(&format!("start with Windows failed: {e}")),
     }
 
-    // The installer opens the window whatever the startup setting. Started hidden, there is no
-    // window until it is opened from the tray; without tray icons a hidden start would leave
-    // nothing to open it from.
+    // Started hidden, there is no window until it is opened from the tray.
     let args: Vec<String> = std::env::args().collect();
-    let start_hidden = !args.iter().any(|a| a == "--show") && tray_enabled && (start_minimized || args.iter().any(|a| a == "--hidden"));
-    if !start_hidden {
+    if !autostart::starts_hidden(&args, tray_enabled, start_minimized, msix::is_store()) {
         create_main_window(&handle, true);
     }
 
@@ -939,9 +1150,17 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         check_stale_readings(&h);
         let mut last_stale = Instant::now();
         let mut last_taskbar = Instant::now();
+        let mut woke = false;
         loop {
-            std::thread::sleep(Duration::from_secs(5));
+            let before = (Instant::now(), std::time::SystemTime::now());
+            std::thread::sleep(TICK);
             let shared = h.state::<Shared>();
+            // After sleep the readings are old and the devices take a moment to come back: they are
+            // read again one tick later, not at the next poll (up to an hour away).
+            if std::mem::replace(&mut woke, slept(before.0.elapsed(), before.1.elapsed().unwrap_or_default())) {
+                applog::info("the PC woke up: reading the devices again");
+                shared.send(Command::Poll { force: true, only: None, reply: None });
+            }
             if last_taskbar.elapsed() >= Duration::from_secs(60) {
                 last_taskbar = Instant::now();
                 check_taskbar(&h);
@@ -949,11 +1168,15 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             if shared.quitting.load(Ordering::SeqCst) {
                 return;
             }
+            shared.store.lock().unwrap().save_if_due();
             if last_stale.elapsed() >= STALE_CHECK_EVERY {
                 last_stale = Instant::now();
                 check_stale_readings(&h);
             }
             let free = shared.free_window_at.lock().unwrap().is_some_and(|t| Instant::now() >= t);
+            if !free && !shared.flyout.is_idle() {
+                continue; // nothing to free: the main thread isn't woken
+            }
             let h2 = h.clone();
             let _ = h.run_on_main_thread(move || {
                 let s = h2.state::<Shared>();
@@ -976,13 +1199,20 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     fork_taskbar::start(&handle); // fork: taskbar battery levels (fork Issue #34)
     // Beside the Electron app (the beta), offer to close it: two apps polling the same devices
     // can make them stop answering.
-    let me = identity::get();
-    electron::watch(me.name.clone(), me.preview);
+    electron::watch(handle.clone());
     Ok(())
 }
 
 fn main() {
-    std::panic::set_hook(Box::new(|info| applog::line("FATAL", &format!("panic: {info}"))));
+    // One while reading a device is caught there (reader.rs). Anywhere else the app can't go on: a
+    // lock or a thread it needs may be gone.
+    std::panic::set_hook(Box::new(|info| {
+        let caught = hub_core::reader::is_guarded();
+        applog::line(if caught { "ERROR" } else { "FATAL" }, &format!("panic: {info}"));
+        if !caught {
+            std::process::abort();
+        }
+    }));
     let mut context = tauri::generate_context!();
     let me = identity::init(context.config());
     // The installer's steps (install.rs) run and exit before anything else starts.
@@ -1039,6 +1269,7 @@ fn main() {
         .on_menu_event(|app, event| match event.id().as_ref() {
             tray::MENU_OPEN => tray_action(app, TrayAction::Open),
             tray::MENU_QUIT => quit_app(app),
+            tray::MENU_UPDATE => updater::install_now(app),
             _ => {}
         })
         .on_tray_icon_event(|app, event| {
@@ -1061,10 +1292,24 @@ fn main() {
     app.run(|app, event| match event {
         // With close-to-tray the window hides rather than closes: keep running in the tray.
         RunEvent::ExitRequested { api, code: None, .. } => api.prevent_exit(),
+        // Also when Windows shuts down: what isn't saved yet is.
+        RunEvent::Exit => {
+            applog::info("the app ended");
+            app.state::<Shared>().store.lock().unwrap().flush();
+        }
         // Windows says the theme changed: the taskbar may have too.
         RunEvent::WindowEvent { event: WindowEvent::ThemeChanged(_), .. } => check_taskbar(app),
         _ => {}
     });
+}
+
+/// The timers' step.
+const TICK: Duration = Duration::from_secs(5);
+
+/// Whether the PC slept during one step: it took far longer than asked, by either clock (one of them
+/// may stand still in sleep).
+fn slept(running: Duration, wall: Duration) -> bool {
+    running.max(wall) > TICK + Duration::from_secs(25)
 }
 
 /// tray.js checkTaskbarTheme: the registry read off the main thread, the repaint on it.
@@ -1077,4 +1322,86 @@ fn check_taskbar(app: &AppHandle) {
             h.state::<Shared>().tray.lock().unwrap().set_light_taskbar(&h, light);
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_that_took_far_too_long_was_sleep() {
+        let s = Duration::from_secs;
+        assert!(!slept(s(5), s(5)));
+        assert!(!slept(s(20), s(5)), "a busy PC");
+        assert!(slept(s(5), s(3600)) && slept(s(3600), s(3600)));
+    }
+
+    /// The real pages in hidden windows of an app of its own (no tray, devices or settings): they load
+    /// past the guard, a link to elsewhere doesn't, and the browser's keys are off.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts WebView2"]
+    fn the_real_pages_load_and_nothing_else_does() {
+        use std::sync::mpsc;
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+        use windows::core::Interface;
+        let data = std::env::temp_dir().join(format!("battery-hub-page-test-{}", std::process::id()));
+        let mut context = tauri::generate_context!();
+        context.config_mut().identifier = "hub.battery.page-test".into();
+        context.config_mut().app.windows.clear();
+        let (tx, rx) = mpsc::channel::<(String, String)>();
+        let app = tauri::Builder::default().any_thread().build(context).unwrap();
+        for page in ["index", "flyout"] {
+            let tx = tx.clone();
+            WebviewWindowBuilder::new(&app, page, WebviewUrl::App(format!("{page}.html").into()))
+                .visible(false)
+                .focused(false)
+                .data_directory(data.clone())
+                .on_navigation(is_own_page)
+                .on_page_load(move |win, load| {
+                    if load.event() == tauri::webview::PageLoadEvent::Finished {
+                        let _ = tx.send((win.label().to_string(), load.url().to_string()));
+                    }
+                })
+                .build()
+                .unwrap();
+        }
+        let handle = app.handle().clone();
+        let watcher = std::thread::spawn(move || {
+            let wait = Duration::from_secs(20);
+            let mut loaded: Vec<_> = (0..2).filter_map(|_| rx.recv_timeout(wait).ok()).collect();
+            loaded.sort();
+            let win = handle.get_webview_window("index").unwrap();
+            let (keys_tx, keys_rx) = mpsc::channel();
+            let _ = win.with_webview(move |page| unsafe {
+                let core = page.controller().CoreWebView2().unwrap();
+                no_browser_keys(&core);
+                let mut on = windows::core::BOOL(1);
+                core.Settings().unwrap().cast::<ICoreWebView2Settings3>().unwrap().AreBrowserAcceleratorKeysEnabled(&mut on).unwrap();
+                let _ = keys_tx.send(on.as_bool());
+            });
+            let keys = keys_rx.recv_timeout(wait);
+            let _ = win.eval("location.href = 'https://example.invalid/'");
+            let left = rx.recv_timeout(Duration::from_secs(3)).ok();
+            let url = win.url().map(|u| u.to_string());
+            handle.exit(0);
+            (loaded, keys, left, url)
+        });
+        app.run_return(|_, _| {});
+        let (loaded, keys, left, url) = watcher.join().unwrap();
+        let _ = std::fs::remove_dir_all(&data);
+        println!("{loaded:?} {keys:?} {left:?} {url:?}");
+        assert_eq!(loaded.len(), 2, "{loaded:?}");
+        assert_eq!(keys, Ok(false));
+        // WebView2 reports a refused navigation as finished too, at the page that stays.
+        assert!(left.is_none_or(|(_, url)| url.contains("tauri.localhost")));
+        assert!(url.unwrap().contains("tauri.localhost"));
+    }
+
+    #[test]
+    fn the_windows_only_show_the_apps_own_pages() {
+        let own = |u: &str| is_own_page(&tauri::Url::parse(u).unwrap());
+        assert!(own("http://tauri.localhost/index.html") && own("https://tauri.localhost/flyout.html") && own("tauri://localhost/index.html"));
+        assert!(!own("https://github.com/") && !own("file:///C:/x.html") && !own("https://tauri.localhost.example.com/"));
+    }
 }

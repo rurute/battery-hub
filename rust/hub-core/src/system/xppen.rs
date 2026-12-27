@@ -3,7 +3,7 @@
 //! it writes `02 B8 04` to characteristic ..0001 of service FFE0 and takes the F2 frame from its
 //! notify characteristics ..0002 / ..0003 (..0003 sends two frames in one value):
 //! `<x> F2 <x> <percent> <1 = charging>`. Linux reads the same F2 frame from XP-Pen's USB
-//! dongles. Not confirmed on hardware.
+//! dongles. Confirmed by its owner on a Deco mini7W V2 (issue #329, upgrade-electron 4b74364).
 //!
 //! Port of the XP-Pen part of batteries/BleBatteries.cs (upgrade-electron 7ec2315): `XpPenMacs`,
 //! `XpPenFrame`, `ShortUuid` and `XpPenLevel`. [`read_ble`](super::read_ble) asks only the paired
@@ -248,13 +248,19 @@ mod winrt {
             });
             handlers.0.push((characteristic.clone(), characteristic.ValueChanged(&handler)?));
             // Shared: XP-Pen's driver keeps its own subscription. Left on afterwards for the same
-            // reason (the C#'s comment). Whether Windows took it isn't checked, as there.
-            let _ = wait!(
-                characteristic.WriteClientCharacteristicConfigurationDescriptorAsync(
-                    GattClientCharacteristicConfigurationDescriptorValue::Notify
-                ),
-                SUBSCRIBE_TIMEOUT_MS
-            );
+            // reason (the C#'s comment). Whether Windows took it isn't checked, as there. One that
+            // fails (XP-Pen's driver reconnecting, say) doesn't stop the others (issue #329,
+            // upgrade-electron c6788cd).
+            let subscribe = || -> Result<(), Failed> {
+                let _ = wait!(
+                    characteristic.WriteClientCharacteristicConfigurationDescriptorAsync(
+                        GattClientCharacteristicConfigurationDescriptorValue::Notify
+                    ),
+                    SUBSCRIBE_TIMEOUT_MS
+                );
+                Ok(())
+            };
+            let _ = subscribe();
         }
         let writer = DataWriter::new()?;
         writer.WriteBytes(&REQUEST)?;

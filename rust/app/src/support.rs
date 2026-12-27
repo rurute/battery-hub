@@ -37,7 +37,8 @@ const REPLY_CHECK_EVERY: Duration = Duration::from_secs(3 * 60 * 60);
 /// The install folder (the .exe's) and whether it is an installed copy with a file list.
 pub(crate) fn install_folder() -> (PathBuf, bool) {
     let root = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)).unwrap_or_default();
-    let packaged = root.join(MANIFEST).is_file();
+    // The Store's copy carries the file list too; without it the check has to say so, not "from source".
+    let packaged = root.join(MANIFEST).is_file() || crate::msix::is_store();
     (root, packaged)
 }
 
@@ -51,9 +52,6 @@ fn runtime() -> String {
 
 /// hid-client.js `enumerate`'s timeout, from when the HID thread starts on the list.
 const ENUMERATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
-/// How long a support request waits for the HID thread to finish what it is doing (a poll of every
-/// card, with asleep devices taking seconds each, or a calibration scan) before giving up on it.
-const READER_BUSY_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The device count, or the error hid-client.js gives: "enumerate timed out" when the HID thread
 /// took longer than [`ENUMERATE_TIMEOUT`], else the reader is gone.
@@ -78,12 +76,13 @@ fn with_deps<T>(app: &AppHandle, job: impl FnOnce(&Deps) -> T) -> T {
     // up on 20 s after the HID thread starts on it, with "enumerate timed out", as hid-client.js
     // `call('enumerate', .., 20000)` does, so a USB list Windows is slow to give shows as that
     // (issue #355) instead of a hang.
-    let enumerate = || enumerate_result(crate::with_hid_within(app, true, READER_BUSY_LIMIT, ENUMERATE_TIMEOUT, |_hid, live| live.len()));
+    let enumerate = || enumerate_result(crate::with_hid_within(app, true, crate::READER_BUSY_LIMIT, ENUMERATE_TIMEOUT, |_hid, live| live.len()));
     let self_test = || SystemBatteries::global().self_test();
     let fetcher = http::fetch;
     let deps = Deps {
         root,
         packaged,
+        store: crate::msix::is_store(),
         version: env!("CARGO_PKG_VERSION").into(),
         user_data: data.clone(),
         log_file: data.join("battery-hub.log"),
@@ -104,7 +103,7 @@ fn with_deps<T>(app: &AppHandle, job: impl FnOnce(&Deps) -> T) -> T {
 fn live_channels(app: &AppHandle, id: &str) -> Option<Vec<LiveChannel>> {
     let id = id.to_string();
     let find = move |_hid: &mut hub_core::Hid, live: &[hub_core::LogicalDevice]| live.iter().find(|d| d.id == id).map(LiveChannel::of);
-    crate::with_hid_within(app, false, READER_BUSY_LIMIT, ENUMERATE_TIMEOUT, find).ok().flatten()
+    crate::with_hid_within(app, false, crate::READER_BUSY_LIMIT, ENUMERATE_TIMEOUT, find).ok().flatten()
 }
 
 /// support:run: the whole check.
@@ -237,6 +236,6 @@ mod tests {
         let gone = diagnostics::check_device_reader(&|| enumerate_result(Err(RecvTimeoutError::Disconnected)));
         assert_eq!(gone.detail, "The part that talks to your devices didn't start.");
         assert_eq!(ENUMERATE_TIMEOUT, std::time::Duration::from_millis(20_000));
-        assert!(READER_BUSY_LIMIT > ENUMERATE_TIMEOUT);
+        assert!(crate::READER_BUSY_LIMIT > ENUMERATE_TIMEOUT);
     }
 }

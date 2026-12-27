@@ -38,23 +38,36 @@ fn explicit(id: &str) -> Option<Family> {
         // CHERRY MX 3.0S Wireless (akko.js): dongle 00ea, cable 00e3
         "046a:00ea" => fam("family:CHERRY MX 3.0S Wireless", Some(false), false),
         "046a:00e3" => fam("family:CHERRY MX 3.0S Wireless", Some(true), false),
+        // CHERRY XTRFY 1K mouse receiver and the M64 Wireless on its cable (kysona.js)
+        "046a:0330" => fam("family:CHERRY XTRFY mice", Some(false), false),
+        "046a:0332" => fam("family:CHERRY XTRFY mice", Some(true), false),
         // ATK N9 PRO and N9 Ultra (atk-serial.js): dongle, cable
         "373b:11cb" => fam("family:ATK N9 PRO", Some(false), false),
         "373b:11ca" => fam("family:ATK N9 PRO", Some(true), false),
         "373b:1204" => fam("family:ATK N9 Ultra", Some(false), false),
         "373b:1203" => fam("family:ATK N9 Ultra", Some(true), false),
-        // IO Nova SE on its cable (beken.js); its receiver is one of the Xenta ones
-        "1d57:2015" => fam("beken:1d57", Some(true), false),
+        // Xenta/Beken 2.4G receivers, and the IO Nova SE and Attack Shark G3 Pro on their cables (beken.rs)
+        "1d57:fa60" | "1d57:fa61" | "1d57:fa65" => fam("beken:1d57", Some(false), false),
+        "1d57:2015" | "1d57:212c" => fam("beken:1d57", Some(true), false),
+        // Cosmic Byte Aether: dongle and cable (cosmic_byte.rs) (upgrade-electron a06eff3)
+        "248a:5b4a" => fam("family:Cosmic Byte Aether", Some(false), false),
+        "248a:5b49" => fam("family:Cosmic Byte Aether", Some(true), false),
         // ASUS ROG OMNI receiver (rog_omni.rs); the ASUS mice on their cable name it as their family in the table
         "0b05:1ace" => fam("family:ASUS ROG OMNI receiver", Some(false), false),
+        // the SPEEDNOVA receiver, rog_omni.rs too
+        "0b05:1ad0" => fam("family:ASUS ROG Harpe II Ace", Some(false), false),
+        "1532:057d" => fam("family:Razer BlackShark V3 X HyperSpeed", Some(false), false),
+        "1532:057c" => fam("family:Razer BlackShark V3 X HyperSpeed", Some(true), false),
+        "3329:4b18" => fam("family:Audeze Maxwell Xbox", Some(false), false),
+        "3329:4b1e" => fam("family:Audeze Maxwell Xbox", Some(true), false),
         _ => return None,
     })
 }
 
 /// Drivers that read one maker's mice or keyboards both on the receiver and on the cable.
-const SAME_DRIVER_ON_CABLE: [&str; 15] = [
-    "kysona", "compx", "mchose-mouse", "sinowealth", "beken", "bitmouse", "yjx", "akko", "cherry", "rapoo", "gearhub", "bytech",
-    "bloody", "atkHoltek", "controllers",
+const SAME_DRIVER_ON_CABLE: [&str; 16] = [
+    "kysona", "compx", "mchose-mouse", "sinowealth", "beken", "bitmouse", "yjx", "akko", "cherry", "rapoo", "glorious-v2", "gearhub",
+    "bytech", "bloody", "atkHoltek", "controllers",
 ];
 
 /// "viper ultimate wired" and "viper ultimate wireless" are one mouse.
@@ -93,7 +106,10 @@ pub fn family_of(vendor_id: u16, product_id: u16, product: &str, driver_id: Opti
         Some("darmoshark") => Some(fam("family:Darmoshark", Some(false), false)),
         // the EC-DW on its cable (04a5:800d) and the DW mice's receiver
         Some("zowie") => Some(fam("family:ZOWIE DW", Some(product_id == crate::drivers::zowie::CABLE), false)),
-        Some("turtle-beach") => Some(fam("family:Turtle Beach Burst II Air", Some(product_id == crate::drivers::turtle_beach::CABLE), false)),
+        Some("turtle-beach") => {
+            let name = crate::drivers::turtle_beach::name_of(product_id).unwrap_or("Turtle Beach");
+            Some(Family { key: format!("family:{name}"), cable: Some(crate::drivers::turtle_beach::CABLES.contains(&product_id)), companion: false })
+        }
         Some("razer") => razer_family(product_id),
         Some(d) if SAME_DRIVER_ON_CABLE.contains(&d) => Some(Family { key: format!("{d}:{vendor_id:04x}"), cable: None, companion: false }),
         _ => None,
@@ -126,9 +142,10 @@ pub struct CableMember<'a> {
 
 /// cable.js `cableMembers(card, cards, live)`: the connected ids that are this card's device on its
 /// cable: same family, not a route of any card, and this card the only one of its family, so two
-/// devices of one kind are never mixed up. Known cable ids come first.
+/// devices of one kind are never mixed up. Known cable ids come first. A card made from the cable id
+/// itself has none.
 pub fn cable_members<'a>(card: &Card, cards: &[Card], live: &'a [(LogicalDevice, Option<&'static str>)]) -> Vec<CableMember<'a>> {
-    let Some(family) = family_of_card(card) else { return Vec::new() };
+    let Some(family) = family_of_card(card).filter(|f| f.cable != Some(true)) else { return Vec::new() };
     let same_family = cards.iter().filter(|c| !c.hidden && family_of_card(c).is_some_and(|f| f.key == family.key)).count();
     if same_family != 1 {
         return Vec::new();
@@ -174,6 +191,19 @@ mod tests {
         assert_eq!(family_of(0x0b05, 0x1b63, "", Some("tabled")).map(|f| f.key).as_deref(), Some("family:ASUS ROG OMNI receiver"));
     }
 
+    // test/check-1222.test.js (#593, #594): the cables belong with their receivers
+    #[test]
+    fn cherry_xtrfy_and_yxt_cables_belong_with_their_receivers() {
+        let receiver = family_of(0x046a, 0x0330, "", Some("kysona")).unwrap();
+        let cable = family_of(0x046a, 0x0332, "", Some("kysona")).unwrap();
+        assert_eq!((receiver.cable, cable.cable), (Some(false), Some(true)));
+        assert_eq!(receiver.key, cable.key);
+        let receiver = family_of(0xb6a4, 0x40a1, "", Some("tabled")).unwrap();
+        let cable = family_of(0xb6a4, 0x40a0, "", Some("tabled")).unwrap();
+        assert_eq!(cable.cable, Some(true));
+        assert_eq!(receiver.key, cable.key);
+    }
+
     // test/cable.test.js 'every "(cable)" entry in the table has a wireless partner in its family'
     #[test]
     fn every_cable_entry_in_the_table_has_a_wireless_partner_in_its_family() {
@@ -204,5 +234,40 @@ mod tests {
         assert!(belongs_to_card(0x3837, 0x6008, "V9 Turbo", None, std::slice::from_ref(&card)));
         let two = vec![card.clone(), { let mut c = card.clone(); c.id = "14391:24586:x".into(); c }];
         assert!(cable_members(&card, &two, &live).is_empty());
+    }
+
+    // test/cable.test.js 'Attack Shark G3 Pro cable 1d57:212c pairs with the Xenta receiver 1d57:fa60'
+    #[test]
+    fn attack_shark_g3_pro_cable_pairs_with_the_xenta_receiver() {
+        let card = |pid: u16| {
+            let mut c = Card::new(&format!("{}:{pid}:", 0x1d57));
+            c.driver_id = Some("beken".into());
+            c
+        };
+        let live_of = |pids: &[u16]| -> Vec<(LogicalDevice, Option<&'static str>)> {
+            pids.iter().map(|&pid| (crate::device::test_device(0x1d57, pid, "", &[]), Some("beken"))).collect()
+        };
+        let members = |of: &Card, cards: &[Card], live: &[(LogicalDevice, Option<&'static str>)]| {
+            cable_members(of, cards, live).iter().map(|m| m.device.product_id).collect::<Vec<_>>()
+        };
+        let belongs = |cards: &[Card]| belongs_to_card(0x1d57, 0x212c, "", Some("beken"), cards);
+        let (receiver, other, wired) = (card(0xfa60), card(0xfa61), card(0x212c));
+        assert_eq!(family_of_card(&receiver), Some(fam("beken:1d57", Some(false), false)));
+        assert_eq!(family_of_card(&wired), Some(fam("beken:1d57", Some(true), false)));
+        let live = live_of(&[0xfa60, 0x212c]);
+        assert_eq!(members(&receiver, &[receiver.clone()], &live), [0x212c]);
+        assert!(belongs(&[receiver.clone()]));
+        assert!(!belongs(&[]));
+        // two receivers: which one's mouse is on the cable can't be told; a hidden one doesn't count
+        assert!(members(&receiver, &[receiver.clone(), other.clone()], &live).is_empty());
+        assert!(!belongs(&[receiver.clone(), other.clone()]));
+        let mut hidden = other;
+        hidden.hidden = true;
+        assert_eq!(members(&receiver, &[receiver.clone(), hidden], &live), [0x212c]);
+        // a card of the cable itself keeps it, and never reads the receiver as its cable
+        assert!(members(&receiver, &[receiver.clone(), wired.clone()], &live).is_empty());
+        assert!(members(&wired, &[wired.clone()], &live).is_empty());
+        // a second receiver is no cable
+        assert!(members(&receiver, &[receiver.clone()], &live_of(&[0xfa60, 0xfa65])).is_empty());
     }
 }

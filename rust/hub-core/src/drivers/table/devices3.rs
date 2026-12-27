@@ -2,7 +2,217 @@
 //! (upgrade-electron lines 1092-1397), in table.js order.
 
 use super::helpers::*;
-use super::{Entry, Fields, Part, Partial, Rule, Step, Via};
+use super::devices4::{m690_step, redragon_power};
+use super::{re, Entry, Fields, Part, Partial, Rule, Step, Via};
+
+/// Asks a HyperX Cloud Core dongle if the headset is on: byte 11 of the answer is 1 on, 3 off (FF 0C 05
+/// .. 03 0E on 0951:170B). Optional, as some dongles only hand back FF 01 00 here.
+fn hyperx_core_link() -> Step {
+    avnera_step(
+        &[0xff, 0x07, 0x00, 0xfd, 0x04, 0x00, 0x00, 0x02, 0x82, 0x03, 0x05, 0x29, 0x0f, 0x00, 0x00, 0x03, 0x68, 0x10],
+        |f, _, _| {
+            if f.len() < 13 || f[0] != 0xff || f[1] != 0x0c || f[2] != 0x05 {
+                return None;
+            }
+            match f[11] {
+                1 => Some(Part::empty()),
+                3 => Some(OFFLINE),
+                _ => None,
+            }
+        },
+        20,
+        10,
+    )
+    .optional()
+}
+
+/// The HyperX Cloud Core (Avnera) battery request: millivolts at 11-12, 05 at 9 while charging.
+fn hyperx_core_step() -> Step {
+    avnera_step(
+        &[0xff, 0x07, 0x00, 0xfd, 0x04, 0x0c, 0xf1, 0x02, 0x01, 0x04, 0xf0, 0x0c],
+        |f, _, _| {
+            if f.len() < 13 || f[0] != 0xff || f[1] != 0x12 || f[3] != 0xfe {
+                return None;
+            }
+            let mv = u32::from(f[11]) | (u32::from(f[12]) << 8);
+            if !(MV_MIN..=MV_MAX).contains(&mv) {
+                return (mv == 0).then_some(OFFLINE);
+            }
+            Some(Fields::new(from_voltage(f64::from(mv), &CLOUD_FLIGHT_CURVE), f[9] == 0x05).with_voltage(mv).into())
+        },
+        20,
+        8,
+    )
+}
+
+/// Razer's AudioValkyrie headsets (BlackShark V3 family): class 0x21 forwarded by the dongle (byte
+/// 9 = 0x80; 0x00 asks the headset on its own cable), reply 02 02 60 00 00 00 05 00 00 80 21 <01 reply |
+/// 02 push> 01 <level>; 0xff = the radio link isn't up.
+fn blackshark_v3_battery(domain: u8) -> Step {
+    Step::new(razer_headset_request(0x21, domain), move |f, _, _| {
+        if f.len() < 14
+            || f[0] != 0x02
+            || f[1] != 0x02
+            || f[2] != 0x60
+            || (f[9] != domain && f[9] != 0x80)
+            || f[10] != 0x21
+            || (f[11] != 0x01 && f[11] != 0x02)
+            || f[12] != 0x01
+        {
+            return None;
+        }
+        Some(if f[13] == 0 || f[13] > 100 { OFFLINE } else { Part::level(f[13]) })
+    })
+}
+
+/// The charging step of ASUS's CC 12 headsets: CC 12 08 has the state at byte 5 (`charging` reads it).
+/// FF AA or FF there is the headset not saying, which leaves charging unknown.
+fn rog_headset_charging(charging: fn(u8) -> bool) -> Step {
+    Step::new(pad(&[0xcc, 0x12, 0x08], 64), move |f, _, _| {
+        if f.len() < 6 || f[0] != 0xcc {
+            None
+        } else if f[1] == 0xff && f[2] == 0xaa {
+            Some(Part::empty())
+        } else if f[1] != 0x12 || f[2] != 0x08 {
+            None
+        } else if f[5] == 0xff {
+            Some(Part::empty())
+        } else {
+            Some(Part::charging(charging(f[5])))
+        }
+    })
+    .optional()
+}
+
+/// table.js `gskyBattery`: GSKY wireless keyboard modules (Red Square Alumix TKL, Dark Project ONIONITE
+/// 87): the answer to 05 01 01 0a 07 8b is 05 a1 01 0a <..> 8b <..> <..> <level>, after report id 7
+/// when asked that way.
+fn gsky_battery(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
+    let o = if f.first() == Some(&0x05) {
+        0
+    } else if f.get(1) == Some(&0x05) {
+        1
+    } else {
+        return None;
+    };
+    if f.len() < o + 9 || f[o + 1] != 0xa1 || f[o + 2] != 0x01 || f[o + 3] != 0x0a || f[o + 5] != 0x8b {
+        return None;
+    }
+    let level = f[o + 8];
+    (1..=100).contains(&level).then(|| Part::level(level))
+}
+
+/// table.js `maonoBattery`: Maono Link's C4 answers, C4 <length lo hi> 00 <03|04> then 4-byte
+/// entries <id lo hi> <value lo hi>; id 0x0042 the level (anything outside 1-100 is off), 0x0049
+/// charging (1) once there is a level. Merged as the JS spreads them: once off, it stays off.
+fn maono_battery(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
+    let i = if f.first() == Some(&0xc4) {
+        0
+    } else if matches!(f.first(), Some(&0x4b) | Some(&0x00)) && f.get(1) == Some(&0xc4) {
+        1
+    } else {
+        return None;
+    };
+    if f.len() < i + 9 {
+        return None;
+    }
+    let length = usize::from(f[i + 1]) | (usize::from(f[i + 2]) << 8);
+    if length < 11 || f[i + 3] != 0x00 || (f[i + 4] != 0x03 && f[i + 4] != 0x04) {
+        return None;
+    }
+    let end = f.len().min(i + length);
+    let mut reading: Option<Part> = None;
+    let mut k = i + 5;
+    while k + 3 < end {
+        let id = u16::from(f[k]) | (u16::from(f[k + 1]) << 8);
+        if id == 0x0042 {
+            reading = Some(match reading {
+                Some(Part::Offline) => Part::Offline,
+                _ if !(1..=100).contains(&f[k + 2]) => Part::Offline,
+                Some(Part::Fields(mut fields)) => {
+                    fields.capacity = Some(f[k + 2]);
+                    Part::Fields(fields)
+                }
+                _ => Part::level(f[k + 2]),
+            });
+        }
+        if id == 0x0049 {
+            if let Some(Part::Fields(fields)) = &mut reading {
+                fields.charging = Some(f[k + 2] == 1);
+            }
+        }
+        k += 4;
+    }
+    reading
+}
+
+/// The Yealink BT51's notification 0x000A on channel 7 (see its entry).
+/// table.js `GENESIS_STEPS` / `genesisZircon`: Genesis' own Zircon 660 Pro software (v1.0, its
+/// WillGetBatteryThread): answer 05 24 FA 48, bytes 4-5 the battery raw (little-endian, x990/240 =
+/// mV), byte 6 charging; 4-6 all zero is "MOUSE OFF". The level is its 10 % table, the steps the app
+/// shows. (upgrade-electron 00483c3)
+const GENESIS_STEPS: [(u32, u8); 9] = [(4200, 100), (4100, 90), (4000, 80), (3900, 70), (3800, 60), (3700, 50), (3500, 40), (3400, 30), (3200, 20)];
+
+/// table.js `smxBonobo`: SMX (Silver Monkey X) Bonobo V2 RGB, as its web driver
+/// (bonoborgb.silvermonkey.com, DeviceControlService, read 2026-12-18) reads the answer to
+/// 05 24 FA 48: <id> <sum> FA 48 <raw lo> <raw hi>, level 100 x (raw - 750) / 235 (about 3.09 to
+/// 4.06 V). The frame has no charging flag.
+fn smx_bonobo(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
+    if f.len() < 6 || f[2] != 0xfa || f[3] != 0x48 {
+        return None;
+    }
+    let raw = (i32::from(f[5]) << 8) | i32::from(f[4]);
+    if raw == 0 {
+        return None;
+    }
+    Some(Part::level((f64::from(100 * (raw - 750)) / 235.0).round().clamp(0.0, 100.0) as u8))
+}
+
+fn genesis_zircon(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
+    if f.len() < 7 || f[3] != 0x48 {
+        return None;
+    }
+    if f[4] == 0 && f[5] == 0 && f[6] == 0 {
+        return Some(OFFLINE);
+    }
+    let mv = (u32::from(f[5]) << 8 | u32::from(f[4])) * 990 / 240;
+    let capacity = GENESIS_STEPS.iter().find(|(v, _)| mv >= *v).map_or(10, |(_, c)| *c);
+    Some(Part::new(capacity, f[6] != 0))
+}
+
+/// table.js `melgeekBattery`: MelGeek Hive's 256 protocol: 10 60 answers and F0 B0 pushes, after
+/// the report id when there is one. Byte 9 the link (8 USB), byte 10 the level (1-100); in the long
+/// form (length byte over 19) bytes 15-16 the current, above 0 while charging. (upgrade-electron 519c66b)
+fn melgeek_battery(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
+    let o = [1, 0].into_iter().find(|&i| f.len() > i + 1 && ((f[i] == 0x10 && f[i + 1] == 0x60) || (f[i] == 0xf0 && f[i + 1] == 0xb0)))?;
+    if f.len() < o + 11 {
+        return None;
+    }
+    let level = f[o + 10];
+    if !(1..=100).contains(&level) {
+        return None;
+    }
+    let long = f[o + 2] > 19 && f.len() >= o + 17;
+    let current = if long { u16::from(f[o + 15]) | u16::from(f[o + 16]) << 8 } else { 0 };
+    Some(Part::new(level, f[o + 9] == 8 || (current > 0 && current < 0x8000)))
+}
+
+fn yealink_battery(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
+    if f.len() < 15
+        || f[0] != 0xc8
+        || f[1] >> 3 != 7
+        || f[1] & 1 == 0
+        || f[1] & 4 != 0
+        || (u16::from(f[2]) | (u16::from(f[3]) << 8)) & 0x3ff < 16
+        || f[4] != 0x0a
+        || f[5] != 0x00
+        || f[8] != 0x02
+        || !(1..=100).contains(&f[13])
+    {
+        return None;
+    }
+    Some(Part::new(f[13], f[14] == 1))
+}
 
 /// Keychron's 8K receiver and the mice on its platform (`...[...].map(...)` in table.js): Keychron
 /// Ultra-Link 8K, also sold under Keychron's SKN brand (issue #164), and VGN's "vgn-kc2" mice, which
@@ -10,6 +220,10 @@ use super::{Entry, Fields, Part, Partial, Rule, Step, Via};
 const ULTRA_LINK: &[(u16, &str, &[u16])] = &[
     (0x3434, "Keychron Ultra-Link 8K", &[0xd028]),
     (0x362d, "SKN Ultra-Link 8K", &[0xd028]),
+    // Keychron's Wireless Link-KM 362d:d107 (Type A, issue #342) / d108 (Type C): the Launcher always uses
+    // this 8K mouse protocol when 0xFFC1/0x0001 is there (read 2026-12-13). Not confirmed on hardware.
+    // (upgrade-electron b3f42d5)
+    (0x362d, "Keychron Link-KM", &[0xd107, 0xd108]),
     (
         0x391d,
         "VGN (Keychron platform)",
@@ -208,37 +422,56 @@ pub(super) fn entries() -> Vec<Entry> {
         // poll is a minute by default and never under 10 s.
         Entry {
             channel: Some(vec![Rule::page(0xff14).usage(0x01)]),
-            steps: vec![Step::new(razer_headset_request(0x21, 0x80), |f, _, _| {
-                if f.len() < 14
-                    || f[0] != 0x02
-                    || f[1] != 0x02
-                    || f[2] != 0x60
-                    || f[9] != 0x80
-                    || f[10] != 0x21
-                    || (f[11] != 0x01 && f[11] != 0x02)
-                    || f[12] != 0x01
-                {
-                    return None;
-                }
-                Some(if f[13] == 0 || f[13] > 100 { OFFLINE } else { Part::level(f[13]) })
-            })],
-            ..Entry::new("Razer BlackShark V3", "headset", 0x1532, &[0x0576, 0x0577, 0x0579, 0x057a])
+            steps: vec![blackshark_v3_battery(0x80), razer_charging(0x80)],
+            ..Entry::new("Razer BlackShark V3", "headset", 0x1532, &[0x0577, 0x057a])
+        },
+        Entry {
+            wired: true,
+            channel: Some(vec![Rule::page(0xff14).usage(0x01)]),
+            steps: vec![blackshark_v3_battery(0x80), razer_charging(0x80)],
+            fallback_steps: Some(vec![blackshark_v3_battery(0x00), razer_charging(0x00)]),
+            ..Entry::new("Razer BlackShark V3 (cable)", "headset", 0x1532, &[0x0576, 0x0579])
+        },
+        // Razer BlackShark V3 for PlayStation, "BlackShark V3 PS HID" 1532:101E (issue #516). Synapse 4's
+        // own module for 101E registers rzDeviceType AudioValkyrie, the BlackShark V3's class, with 101E
+        // as its own dongle (OpenSynapse's audit of the Synapse bundles; RazerValkyrieHeadsetProtocol:
+        // 21 00 00 with byte 9 = 0x80, reply 21 01 01 <level>). The owner's scan caught Synapse's own EQ
+        // read in the same framing on FF14 report 2 (02 02 60 .. 0f 00 00 80 15 01 0b .., XOR in byte
+        // 62). 101F (its cable) is left out: there byte 9 is 0x00. Not confirmed on hardware.
+        // (upgrade-electron 1089422)
+        Entry {
+            channel: Some(vec![Rule::page(0xff14).usage(0x01)]),
+            steps: vec![blackshark_v3_battery(0x80), razer_charging(0x80)],
+            ..Entry::new("Razer BlackShark V3 for PlayStation", "headset", 0x1532, &[0x101e])
         },
         // The X9's protocol behind a C-Media dongle (HeadsetControl mchose_v9_pro, issue #43).
+        // 291d:385d is C-Media's generic dongle id, also on the GamePro Skadi (#318) and the Secret Gear
+        // SX2 Ultra (#488), which don't answer this; MCHOSE's M HUB itself takes only the "V9 PRO", "G9 PRO"
+        // and "S9 PRO" names (upgrade-electron 509dcb6; the S9 PRO, issue #583: M HUB main-CFtD5eBZ.js,
+        // read 2026-12-21, same BLK profile, upgrade-electron e9dba95).
+        // Headset firmware 0024 / dongle 0012 answers 55 65 <level> 00 on battery: an owner's probe on real
+        // hardware (#43) got 55 65 28 00 at 40 %, as M HUB showed. So state 0 counts as on battery here.
+        // (upgrade-electron 778b37d)
         Entry {
+            product: Some(re(r"(?i)\b[VGS]9\s*PRO\b")),
             channel: Some(vec![Rule::page(0xff90)]),
-            steps: vec![Step::new(pad(&[0x55, 0x65, 0x01], 64), mchose_status)],
+            steps: vec![Step::new(pad(&[0x55, 0x65, 0x01], 64), |f, p, r| {
+                mchose_status(f, p, r).or_else(|| {
+                    (f.len() >= 4 && f[0] == 0x55 && f[1] == 0x65 && f[3] == 0 && (1..=100).contains(&f[2])).then(|| Part::new(f[2], false))
+                })
+            })],
             ..Entry::new("MCHOSE V9 PRO", "headset", 0x291d, &[0x385d])
         },
         // ENDORFY Viro Wireless on its 2.4G receiver 3738:00ee (issue #401), as ENDORFY's own Viro
         // Studio 1.0.0.4 reads it (C-Media's CmHidra SDK; read 2026-12-10): it writes 55 65 01 (64 bytes)
         // to the collection with report 0x55 ("Set Battery HID") and takes 55 65 <level> <state> back,
-        // state 3 = charging, 0x1A = no level yet. The same C-Media message as the MCHOSE V9 PRO. Not
-        // confirmed on hardware.
+        // state 3 = charging, 0x1A = no level yet. The same C-Media message as the MCHOSE V9 PRO. Viro
+        // Studio's own driver files name 0072 (the black Viro Wireless, issue #474) and 00F0 as the same
+        // device (read 2026-12-12; upgrade-electron a35445b). Not confirmed on hardware.
         Entry {
             channel: Some(vec![Rule::page(0xff13).usage(0x01)]),
             steps: vec![Step::new(pad(&[0x55, 0x65, 0x01], 64), mchose_status)],
-            ..Entry::new("ENDORFY Viro Wireless", "headset", 0x3738, &[0x00ee])
+            ..Entry::new("ENDORFY Viro Wireless", "headset", 0x3738, &[0x00ee, 0x0072, 0x00f0])
         },
         Entry {
             channel: Some(vec![LOGITECH_CHANNEL]),
@@ -268,7 +501,13 @@ pub(super) fn entries() -> Vec<Entry> {
         Entry {
             channel: Some(vec![LOGITECH_CHANNEL]),
             steps: vec![hidpp_voltage_step([0x06, 0x0d], &GPRO_CURVE)],
-            ..Entry::new("Logitech G PRO", "headset", LOGITECH, &[0x0aa7, 0x0aaa, 0x0aba, 0x0afb, 0x0afc])
+            ..Entry::new("Logitech G PRO", "headset", LOGITECH, &[0x0aa7, 0x0aaa, 0x0afb, 0x0afc])
+        },
+        // The PRO X Wireless (0aba) with its own G HUB curve (#550), out of the G PRO entry.
+        Entry {
+            channel: Some(vec![LOGITECH_CHANNEL]),
+            steps: vec![hidpp_voltage_step([0x06, 0x0d], &PRO_X_WIRELESS_CURVE)],
+            ..Entry::new("Logitech PRO X Wireless", "headset", LOGITECH, &[0x0aba])
         },
         // FIFINE HT6 (HeadsetControl fifine_ht6.hpp, PR #628 on hardware): the MCHOSE X9 protocol.
         Entry {
@@ -291,26 +530,35 @@ pub(super) fn entries() -> Vec<Entry> {
         // <lo> <hi>, tenths. HaloBattery corsair.py sabre_v3 (#543: 01 00 01 02 00 ac 03 = 94 %).
         Entry {
             channel: Some(vec![Rule::page(0xff42).usage(0x01)]),
-            steps: vec![Step::new(pad(&[0x00, 0x01, 0x01, 0x01, 0x02, 0x0f], 513), slipstream_v2(0x01))],
+            steps: vec![
+                Step::new(pad(&[0x00, 0x01, 0x01, 0x01, 0x02, 0x0f], 513), slipstream_v2(0x01, bragi_battery)),
+                Step::new(pad(&[0x00, 0x01, 0x01, 0x01, 0x02, 0x10], 513), slipstream_v2(0x01, bragi_charge)).with_timeout(600).optional(),
+            ],
             ..Entry::new("Corsair SABRE v3 PRO", "mouse", 0x1b1c, &[0x2b42])
         },
         Entry {
             wired: true,
             channel: Some(vec![Rule::page(0xff42).usage(0x01)]),
-            steps: vec![Step::new(pad(&[0x00, 0x00, 0x01, 0x01, 0x02, 0x0f], 65), slipstream_v2(0x00))],
+            steps: vec![
+                Step::new(pad(&[0x00, 0x00, 0x01, 0x01, 0x02, 0x0f], 65), slipstream_v2(0x00, bragi_battery)),
+                Step::new(pad(&[0x00, 0x00, 0x01, 0x01, 0x02, 0x10], 65), slipstream_v2(0x00, bragi_charge)).with_timeout(600).optional(),
+            ],
             ..Entry::new("Corsair SABRE v3 PRO (cable)", "mouse", 0x1b1c, &[0x2b43])
         },
         Entry {
+            family: Some("Razer BlackShark V2 HyperSpeed, Kraken V4".into()),
             channel: Some(vec![Rule::page(0xff14).usage(0x01)]),
-            steps: vec![razer_media_tek(0x80)],
+            steps: vec![razer_media_tek(0x80), razer_charging(0x80)],
             ..Entry::new("Razer BlackShark V2 HyperSpeed, Kraken V4 (dongle)", "headset", 0x1532, &[0x0565, 0x056c])
         },
         // On the cable; the V2 HyperSpeed's dongle goes quiet while it is plugged in. 0567 is the
         // Kraken V4 Pro headset on its cable (Sebax95's detector, the same frame Synapse sends); its
         // dock is left out.
         Entry {
+            family: Some("Razer BlackShark V2 HyperSpeed, Kraken V4".into()),
+            wired: true,
             channel: Some(vec![Rule::page(0xff14).usage(0x01)]),
-            steps: vec![razer_media_tek(0x00)],
+            steps: vec![razer_media_tek(0x00), razer_charging(0x00)],
             ..Entry::new("Razer BlackShark V2 HyperSpeed, Kraken V4, Kraken V4 Pro (cable)", "headset", 0x1532, &[0x056e, 0x056b, 0x0567])
         },
         // EPOS BTD 800 Bluetooth dongle (1395:0382, issue #324) with an EPOS headset behind it: the
@@ -347,7 +595,7 @@ pub(super) fn entries() -> Vec<Entry> {
             channel: Some(vec![Rule::page(0xff00).usage(0x01)]),
             steps: vec![avnera_step(
                 &[0xff, 0x0a, 0x00, 0xfd, 0x04, 0x12, 0xf1, 0x02, 0x05],
-                |f, _, _| {
+                |f, product_id, _| {
                     if f.len() < 14 || f[0] != 0xff || f[1] != 0x0f || f[3] != 0xfe {
                         return None;
                     }
@@ -355,10 +603,12 @@ pub(super) fn entries() -> Vec<Entry> {
                     if mv == 0 {
                         return Some(OFFLINE);
                     }
-                    if f[11] == 0x06 {
+                    let nari = product_id == 0x051c; // it says so in byte 9: 05 charging, 06 full
+                    if f[11] == 0x06 || (nari && f[9] == 0x06) {
                         return Some(Fields::new(100, false).with_voltage(mv).into());
                     }
-                    Some(Fields::new(from_voltage(f64::from(mv), &LI_ION), f[11] == 0x09).with_voltage(mv).into())
+                    let charging = f[11] == 0x09 || (nari && f[9] == 0x05);
+                    Some(Fields::new(from_voltage(f64::from(mv), &LI_ION), charging).with_voltage(mv).into())
                 },
                 100,
                 5,
@@ -383,11 +633,11 @@ pub(super) fn entries() -> Vec<Entry> {
                     if mv == 0 {
                         return Some(OFFLINE);
                     }
-                    if f[11] == 0x06 {
+                    if f[11] == 0x06 || f[9] == 0x06 {
                         return Some(Fields::new(100, false).with_voltage(mv).into());
                     }
                     let level = if (1..=100).contains(&f[14]) { f[14] } else { from_voltage(f64::from(mv), &LI_ION) };
-                    Some(Fields::new(level, f[11] == 0x09).with_voltage(mv).into())
+                    Some(Fields::new(level, f[11] == 0x09 || f[9] == 0x05).with_voltage(mv).into())
                 },
                 100,
                 5,
@@ -412,14 +662,12 @@ pub(super) fn entries() -> Vec<Entry> {
             steps: vec![avnera_step(&STRIX_GO_REQUEST, strix_go, 35, 3)],
             ..Entry::new("ASUS ROG Strix Go 2.4", "headset", 0x0b05, &[0x18d6])
         },
-        // ASUS ROG Delta II (issue #325), Delta II KJP, Pelta and Cetra SpeedNova, as G-Helper reads
-        // them (seerge/g-helper, AsusHeadset.ReadBattery, Models/DeltaII.cs, Pelta.cs,
-        // CetraSpeedNova.cs): report CC on the FF00 collection (64 bytes). CC 12 07 answers CC 12 07
+        // ASUS ROG Delta II (issue #325), Delta II KJP and Pelta, as G-Helper reads
+        // them (seerge/g-helper, AsusHeadset.ReadBattery, Models/DeltaII.cs, Pelta.cs): report CC on the FF00 collection (64 bytes). CC 12 07 answers CC 12 07
         // .. .. <sleep timer> <percent>; CC 12 08 answers <charging 0/1> in byte 5. An answer FF AA
         // (in bytes 1-2 or 5-6) means the headset is off; the receiver also sends events of its own,
         // which are skipped. Measured the same on a Delta II by two projects
-        // (erictsai168168/delta2-battery, measureer/ROGDeltaTray, both MIT). Pelta and Cetra
-        // SpeedNova only from G-Helper.
+        // (erictsai168168/delta2-battery, measureer/ROGDeltaTray, both MIT). Pelta only from G-Helper.
         Entry {
             channel: Some(vec![Rule::page(0xff00).usage(0x01)]),
             steps: vec![
@@ -435,14 +683,55 @@ pub(super) fn entries() -> Vec<Entry> {
                     }
                     Some(Part::level(f[6]))
                 }),
-                Step::new(pad(&[0xcc, 0x12, 0x08], 64), |f, _, _| {
-                    if f.len() < 6 || f[0] != 0xcc || f[1] != 0x12 || f[2] != 0x08 {
+                rog_headset_charging(|state| state == 1),
+            ],
+            ..Entry::new("ASUS ROG Delta II, Pelta", "headset", 0x0b05, &[0x1afa, 0x1d41, 0x1b84])
+        },
+        // ASUS ROG Cetra SpeedNova earbuds 0b05:1ad3 (G-Helper Models/CetraSpeedNova.cs): CC 12 07 has
+        // left, right, case at bytes 6-8; CC 12 08 the charging bits, 1 left, 2 right. The card shows the
+        // lower earbud.
+        Entry {
+            channel: Some(vec![Rule::page(0xff00).usage(0x01)]),
+            steps: vec![
+                Step::new(pad(&[0xcc, 0x12, 0x07], 64), |f, _, _| {
+                    if f.len() < 9 || f[0] != 0xcc {
                         return None;
                     }
-                    Some(Part::charging(f[5] == 1))
+                    if f[1] == 0xff && f[2] == 0xaa {
+                        return Some(OFFLINE);
+                    }
+                    if f[1] != 0x12 || f[2] != 0x07 {
+                        return None;
+                    }
+                    if f[5] == 0xff && f[6] == 0xaa {
+                        return Some(OFFLINE);
+                    }
+                    let lower = f[6..8].iter().copied().filter(|v| (1..=100).contains(v)).min();
+                    Some(lower.map_or(OFFLINE, Part::level))
+                }),
+                rog_headset_charging(|bits| bits & 0x03 != 0),
+            ],
+            ..Entry::new("ASUS ROG Cetra SpeedNova", "headset", 0x0b05, &[0x1ad3])
+        },
+        // ASUS ROG CETRA OPEN WIRELESS 0b05:1cac (issue #479; upgrade-electron a35445b), as ASUS's own Gear
+        // Link web driver reads it (gearlink.asus.com/view/7340, page 1.00.23, read 2026-12-12): report CC
+        // on the FF00 collection, <get 12> <key> 00 00, answered with the same four bytes and the values
+        // from byte 5. Key 0x12 is the battery: left, right, case (above 100 = not there); key 0x11 the
+        // charging state: 1 left, 2 right, 3 both. FF AA is the firmware's error. The same framing Gear
+        // Link uses for the Delta II above (key 7). The card shows the lower earbud. Not confirmed on
+        // hardware.
+        Entry {
+            channel: Some(vec![Rule::page(0xff00).usage(0x01)]),
+            steps: vec![
+                Step::new(pad(&[0xcc, 0x12, 0x12, 0x00, 0x00], 64), |f, _, _| cetra_open_level(f)),
+                Step::new(pad(&[0xcc, 0x12, 0x11, 0x00, 0x00], 64), |f, _, _| {
+                    if f.len() < 6 || f[0] != 0xcc || f[1] != 0x12 || f[2] != 0x11 {
+                        return None;
+                    }
+                    Some(Part::charging(f[5] & 0x03 != 0))
                 }),
             ],
-            ..Entry::new("ASUS ROG Delta II, Pelta, Cetra SpeedNova", "headset", 0x0b05, &[0x1afa, 0x1d41, 0x1b84, 0x1ad3])
+            ..Entry::new("ASUS ROG Cetra Open Wireless", "headset", 0x0b05, &[0x1cac])
         },
         // On its cable the Strix Go is charging whatever byte 9 says.
         Entry {
@@ -489,22 +778,23 @@ pub(super) fn entries() -> Vec<Entry> {
         // answer lives about 30 ms, so it is read often.
         Entry {
             channel: Some(vec![Rule::page(0xff00).usage(0x01)]),
-            steps: vec![avnera_step(
-                &[0xff, 0x07, 0x00, 0xfd, 0x04, 0x0c, 0xf1, 0x02, 0x01, 0x04, 0xf0, 0x0c],
-                |f, _, _| {
-                    if f.len() < 13 || f[0] != 0xff || f[1] != 0x12 || f[3] != 0xfe {
-                        return None;
-                    }
-                    let mv = u32::from(f[11]) | (u32::from(f[12]) << 8);
-                    if !(MV_MIN..=MV_MAX).contains(&mv) {
-                        return (mv == 0).then_some(OFFLINE);
-                    }
-                    Some(Fields::new(from_voltage(f64::from(mv), &CLOUD_FLIGHT_CURVE), f[9] == 0x05).with_voltage(mv).into())
-                },
-                20,
-                8,
-            )],
+            steps: vec![hyperx_core_link(), hyperx_core_step()],
             ..Entry::new("HyperX Cloud Core Wireless", "headset", KINGSTON, &[0x173f, 0x1740])
+        },
+        // HyperX Cloud Stinger Core Wireless (issue #526): the Cloud Core's request and answer, as
+        // HyperBatteryMonitor reads it on the PC dongle 0951:170b, the PlayStation dongle 03f0:0a93 (its
+        // PR #6, checked by an owner) and the DTS one 03f0:0a8e (PR #16). The newer dongles can hand back
+        // an old answer first, so it is asked a few times. Not confirmed on hardware here.
+        Entry {
+            channel: Some(vec![Rule::page(0xff00).usage(0x01)]),
+            steps: vec![hyperx_core_link(), hyperx_core_step()],
+            ..Entry::new("HyperX Cloud Stinger Core Wireless", "headset", KINGSTON, &[0x170b])
+        },
+        Entry {
+            family: Some("HyperX Cloud Stinger Core Wireless".into()),
+            channel: Some(vec![Rule::page(0xff00).usage(0x01)]),
+            steps: vec![hyperx_core_link(), hyperx_core_step()],
+            ..Entry::new("HyperX Cloud Stinger Core Wireless (HP)", "headset", HP, &[0x0a93, 0x0a8e])
         },
         // HyperX Cloud Alpha 2 Wireless (HeadsetControl hyperx_cloud_alpha_2_wireless.hpp, PR #590
         // on Windows 11; HaloBattery): 52 01 asks if the headset is on (53 01 <on>), 50 02 for the
@@ -516,11 +806,18 @@ pub(super) fn entries() -> Vec<Entry> {
         },
         // SteelSeries Arctis Nova Pro Omni (HeadsetControl PR #584, Windows) and Nova Elite
         // (HaloBattery #138: 31 % = GG): 01 B0 as report 1; level at 6, status at 15 (01 off, 02
-        // charging, 08 on). The Elite reports 0 % when the headset is off.
+        // charging, 08 on). The Elite reports 0 % when the headset is off. Byte 14 is the link: 1 off on
+        // both; on the Omni 2 is searching and 4 paired but off (8 = connected).
         Entry {
             channel: Some(vec![Rule::page(0xffc0).usage(0x01).interface(3)]),
-            steps: vec![Step::new(pad(&[0x01, 0xb0], 64), |f, _, _| {
-                if f.len() < 16 || f[0] != 0x01 || f[1] != 0xb0 || f[6] > 100 {
+            steps: vec![Step::new(pad(&[0x01, 0xb0], 64), |f, product_id, _| {
+                if f.len() < 16 || f[0] != 0x01 || f[1] != 0xb0 {
+                    return None;
+                }
+                if f[14] == 0x01 || (product_id == 0x2290 && (f[14] == 0x02 || f[14] == 0x04)) {
+                    return Some(OFFLINE);
+                }
+                if f[6] > 100 {
                     return None;
                 }
                 if f[15] == 0x01 || f[6] == 0 {
@@ -565,12 +862,79 @@ pub(super) fn entries() -> Vec<Entry> {
             })],
             ..Entry::new("Logitech G325", "headset", LOGITECH, &[0x0b21])
         },
-        // Logitech G PRO X 2 LIGHTSPEED, HeadsetControl's fixed-index request
-        // (buildLegacyBatteryRequest, parseLegacyBatteryResponse, isLegacyPowerOffPacket). 51 03 is
-        // the acknowledgement.
+        // Logitech G522 LIGHTSPEED 046d:0b18 (issue #436; upgrade-electron a35445b), HeadsetControl's G522
+        // and Centurion code (PR #501, tested on a G522 against G HUB captures; G HUB's own device files
+        // come from its update service and couldn't be read): 50 23 <length> 00 <payload>, the headset
+        // reached through the receiver's bridge at index 3 (as in the owner's scans). First the headset
+        // is asked where its battery feature 0x0104 is (Root.getFeature, the answer's byte 11), then for
+        // the battery: <level> <next> <state>, state 1 or 2 charging. Software id 0x0a, so G HUB's own
+        // answers (0x0b, 0x0f) are skipped. Not confirmed on hardware.
         Entry {
             channel: Some(vec![LOGITECH_CENTURION]),
-            steps: vec![Step::new(pad(&[0x51, 0x08, 0x00, 0x03, 0x1a, 0x00, 0x03, 0x00, 0x04, 0x0a], 64), |f, _, _| {
+            steps: vec![
+                Step::new(pad(&[0x50, 0x23, 0x0a, 0x00, 0x03, 0x1a, 0x00, 0x05, 0x00, 0x00, 0x0a, 0x01, 0x04], 64), |f, _, _| {
+                    if f.len() < 12 || f[0] != 0x50 || f[1] != 0x23 || f[4] != 0x03 || f[5] != 0x10 || f[9] != 0x00 || f[10] != 0x0a || f[11] == 0 {
+                        return None;
+                    }
+                    Some(Fields::default().with_scratch("_battery", i64::from(f[11])).into())
+                }),
+                Step::skippable(
+                    |r| {
+                        let index = r.scratch_value("_battery").filter(|&i| i != 0)?;
+                        Some(pad(&[0x50, 0x23, 0x08, 0x00, 0x03, 0x1a, 0x00, 0x03, 0x00, index as u8, 0x0a], 64))
+                    },
+                    |f, _, r| {
+                        let index = r.scratch_value("_battery")?;
+                        if f.len() < 14 || f[0] != 0x50 || f[1] != 0x23 || f[4] != 0x03 || f[5] != 0x10 || i64::from(f[9]) != index || f[10] != 0x0a {
+                            return None;
+                        }
+                        (1..=100).contains(&f[11]).then(|| Part::new(f[11], f[13] == 1 || f[13] == 2))
+                    },
+                ),
+            ],
+            ..Entry::new("Logitech G522", "headset", LOGITECH, &[0x0b18])
+        },
+        // Logitech G PRO X 2 LIGHTSPEED (issue #256). HeadsetControl (PRs #512, #538, #593) first asks the
+        // headset through the receiver's bridge (index 3) where its battery feature 0x0104 is, then reads
+        // the battery at that index, as for the G522 but with the one-byte 51 framing; the fixed index 4
+        // it used before (buildLegacyBatteryRequest) is the fallback. 51 05 .. 00 is the bridge's
+        // "headset off" event, 51 03 an acknowledgement. (upgrade-electron 5b32f6e)
+        Entry {
+            channel: Some(vec![LOGITECH_CENTURION]),
+            steps: vec![
+                Step::new(pad(&[0x51, 0x0a, 0x00, 0x03, 0x1a, 0x00, 0x05, 0x00, 0x00, 0x0a, 0x01, 0x04], 64), |f, _, _| {
+                    if f.len() < 11 || f[0] != 0x51 {
+                        return None;
+                    }
+                    if f[1] == 0x05 && f[4] == 0x00 && f[6] == 0x00 {
+                        return Some(OFFLINE);
+                    }
+                    if f[3] != 0x03 || f[4] != 0x10 || f[8] != 0x00 || f[9] != 0x0a || f[10] == 0 {
+                        return None;
+                    }
+                    Some(Fields::default().with_scratch("_battery", i64::from(f[10])).into())
+                }),
+                Step::skippable(
+                    |r| {
+                        let index = r.scratch_value("_battery").filter(|&i| i != 0)?;
+                        Some(pad(&[0x51, 0x08, 0x00, 0x03, 0x1a, 0x00, 0x03, 0x00, index as u8, 0x0a], 64))
+                    },
+                    |f, _, r| {
+                        if f.len() < 13 || f[0] != 0x51 {
+                            return None;
+                        }
+                        if f[1] == 0x05 && f[4] == 0x00 && f[6] == 0x00 {
+                            return Some(OFFLINE);
+                        }
+                        let index = r.scratch_value("_battery")?;
+                        if f[3] != 0x03 || f[4] != 0x10 || i64::from(f[8]) != index || f[9] != 0x0a || !(1..=100).contains(&f[10]) {
+                            return None;
+                        }
+                        Some(Part::new(f[10], f[12] == 1 || f[12] == 2))
+                    },
+                ),
+            ],
+            fallback_steps: Some(vec![Step::new(pad(&[0x51, 0x08, 0x00, 0x03, 0x1a, 0x00, 0x03, 0x00, 0x04, 0x0a], 64), |f, _, _| {
                 if f.len() < 13 || f[0] != 0x51 {
                     return None;
                 }
@@ -581,8 +945,115 @@ pub(super) fn entries() -> Vec<Entry> {
                     return None;
                 }
                 (1..=100).contains(&f[10]).then(|| Part::new(f[10], f[12] == 0x02))
-            })],
+            })]),
             ..Entry::new("Logitech G PRO X 2", "headset", LOGITECH, &[0x0af7])
+        },
+        // Dark Project ONIONITE 87 on its 2.4G receiver 342d:e411 (issues #484, #486): Dark Project's own
+        // WEB LAB (software.darkproject.eu, read 2026-12-13; dongle "GskyWirelessModuleSeries", collection
+        // ff60:0061) asks 05 01 01 0a 07 8b as report 0 and stores the answer's "batteryvalue" (byte 8
+        // after the report), though it doesn't show it. The Red Square Alumix TKL answers the same request
+        // with its real level. Report 7 framing (Red Square's) is the fallback. No charging flag. Not
+        // confirmed on hardware. (upgrade-electron 5b32f6e)
+        Entry {
+            product: Some(re(r"(?i)ONIONITE")),
+            channel: Some(vec![Rule::page(0xff60).usage(0x61)]),
+            steps: vec![Step::new(pad(&[0x00, 0x05, 0x01, 0x01, 0x0a, 0x07, 0x8b], 33), gsky_battery).with_timeout(2500)],
+            fallback_steps: Some(vec![Step::new(pad(&[0x07, 0x05, 0x01, 0x01, 0x0a, 0x07, 0x8b], 33), gsky_battery).with_timeout(2500)]),
+            fallback_on_refusal: true,
+            ..Entry::new("Dark Project ONIONITE 87 (2.4G)", "keyboard", 0x342d, &[0xe411])
+        },
+        // Maono PD100W wireless mic on its receiver "Maono Wireless Mic RX" 352f:0414 (issue #408), as
+        // Maono Link 4.8.3 asks it (MaonoDevicesInfo pid_0414 PD100XW.dll; read 2026-12-10): a 64-byte C4
+        // frame on the receiver's interface 3, C4 <length 9> 00 00 04 <id lo hi> <0x10000 - sum, lo hi>;
+        // the answer lists 4-byte <id> <value> entries, id 0x0042 the mic's level. C4 is the report id as
+        // well as the header; the 65-byte 00 C4 framing is the fallback when Windows refuses that. Not
+        // confirmed on hardware. (upgrade-electron 5b32f6e)
+        Entry {
+            channel: Some(vec![Rule::path(r"(?i)mi_03&col0[2-9]").interface(3)]),
+            steps: vec![Step::new(pad(&[0xc4, 0x09, 0x00, 0x00, 0x04, 0x42, 0x00, 0xed, 0xfe], 64), maono_battery).with_timeout(1500)],
+            fallback_steps: Some(vec![
+                Step::new(pad(&[0x00, 0xc4, 0x09, 0x00, 0x00, 0x04, 0x42, 0x00, 0xed, 0xfe], 65), maono_battery).with_timeout(1500),
+            ]),
+            fallback_on_refusal: true,
+            ..Entry::new("Maono PD100W", "headset", 0x352f, &[0x0414])
+        },
+        // "USB Receiver" 1919:1919 (issue #277): its scan held feature report 5 05 01 02 .., the answer to
+        // command 01 in the report-5 family of the Redragon M690 PRO (OpenMouse-Project/mouse-protocol
+        // USBPcap captures, 258a:002e/002f): 05 80 is the link check (05 80 01 linked, 00 off), 05 90 the
+        // status. Exactly 8 bytes, as that firmware answers no other length. Not confirmed on hardware.
+        // (upgrade-electron 5b32f6e)
+        Entry {
+            channel: Some(vec![Rule::page(0xff00).usage(0x01)]),
+            steps: vec![
+                m690_step(pad(&[0x05, 0x80], 8), |f, _, _| {
+                    if f.first() != Some(&0x05) || f.get(1) != Some(&0x80) {
+                        None
+                    } else if f.get(2) == Some(&1) {
+                        Some(Part::empty())
+                    } else {
+                        Some(OFFLINE)
+                    }
+                })
+                .with_wait(60),
+                m690_step(pad(&[0x05, 0x90], 8), redragon_power),
+            ],
+            ..Entry::new("Mouse on 1919:1919 receiver", "mouse", 0x1919, &[0x1919])
+        },
+        // Yealink BT51 Bluetooth dongle 6993:b204 (issue #459), as Yealink USB Connect 4.42.11.0 asks it
+        // (libyealinkusbsdk.dll GetBatery; read 2026-12-13). RC8 framing, 64-byte reports: C8 <channel << 3
+        // | scrambled << 2 | last << 1 | first> <length lo, packet index in the top 6 bits> <data>. The
+        // request is message 0x0231 on channel 2 (16-byte header, p4 = 2); the dongle acks it there and
+        // the headset's level comes as notification 0x000A on channel 7: 02 <dev id 4 bytes> <percent>
+        // <charge state, 1 = charging> ... Not confirmed on hardware. (upgrade-electron 5b32f6e)
+        Entry {
+            channel: Some(vec![Rule::page(0xff00)]),
+            steps: vec![Step::new(pad(&[0xc8, 0x13, 0x10, 0x00, 0x31, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02], 64), yealink_battery)
+                .with_timeout(2000)],
+            ..Entry::new("Yealink BT51 (headset)", "headset", 0x6993, &[0xb204])
+        },
+        // Genesis Zircon 660 Pro on its 2.4G dongle 331a:502e (issue #485), as Genesis' own Zircon 660 Pro
+        // software asks it: output report 5, 33 bytes, 05 24 FA 48, on the collection with no usage on
+        // page 01 (the app's ini names 502e and the cable 5031, where it just shows 100 %). Not
+        // confirmed on hardware yet. (upgrade-electron 00483c3)
+        Entry {
+            channel: Some(vec![Rule::page(0x01).no_usage(), Rule::page(0x01).usage(0)]),
+            steps: vec![Step::new(pad(&[0x05, 0x24, 0xfa, 0x48], 33), genesis_zircon)],
+            ..Entry::new("Genesis Zircon 660 Pro", "mouse", 0x331a, &[0x502e])
+        },
+        // SMX Bonobo V2 RGB (issue #530): its web driver's device list gives 248a:8373 for the 2.4G
+        // receiver and 248a:fb01 for the mouse on its cable (the app shows it charging there). Output
+        // report 5, 33 bytes, 05 24 FA 48 (24 = 66 XOR the sum), on the usage page 1 collection with
+        // no usage, like the Genesis Zircon 660 Pro. Not confirmed on hardware yet. (upgrade-electron 830fdfa)
+        Entry {
+            channel: Some(vec![Rule::page(0x01).no_usage(), Rule::page(0x01).usage(0)]),
+            steps: vec![Step::new(pad(&[0x05, 0x24, 0xfa, 0x48], 33), smx_bonobo)],
+            ..Entry::new("SMX Bonobo V2 RGB", "mouse", 0x248a, &[0x8373])
+        },
+        Entry {
+            wired: true,
+            channel: Some(vec![Rule::page(0x01).no_usage(), Rule::page(0x01).usage(0)]),
+            steps: vec![Step::new(pad(&[0x05, 0x24, 0xfa, 0x48], 33), |f, p, r| {
+                let mut part = smx_bonobo(f, p, r)?;
+                if let Part::Fields(fields) = &mut part {
+                    fields.charging = Some(true);
+                }
+                Some(part)
+            })],
+            ..Entry::new("SMX Bonobo V2 RGB (cable)", "mouse", 0x248a, &[0xfb01])
+        },
+        // MelGeek's MG-Dongle 0416:e324 (issue #441), as MelGeek Hive (hive.melgeek.com, its Rust WASM
+        // core read with wabt on 2026-12-14) asks it on its "256" protocol: 10 60, zero-padded; the
+        // answer repeats 10 60, byte 2 its length (over 19: the long form), byte 9 the link (8 USB, 9
+        // 2.4G), byte 10 the level (Hive takes it only up to 100), long form bytes 15-16 the current
+        // (above 0: charging). The dongle also pushes F0 B0 frames with the same layout. Hive sends with
+        // report F0 when the dongle has it, else its largest report; the owner's scan doesn't show
+        // which, so the ids are tried in turn. Not confirmed. (upgrade-electron 519c66b)
+        Entry {
+            channel: Some(vec![Rule::page(0xff01), Rule::page(0xff00)]),
+            steps: vec![Step::new(vec![0x00, 0x10, 0x60], melgeek_battery)
+                .with_report_ids(vec![0xf0, 0, 1, 2, 3, 4, 5, 6, 7, 8])
+                .with_timeout(1700)],
+            ..Entry::new("MelGeek keyboard (MG-Dongle)", "keyboard", 0x0416, &[0xe324])
         },
         // Jabra Link 390 (HeadsetControl PR #632, 2e51 on Windows) and Link 380 (PR #596, 24c7).
         Entry {
@@ -653,6 +1124,21 @@ fn epos_request() -> Vec<u8> {
     r
 }
 
+/// ASUS Gear Link's earbud battery reply (the Cetra Open entry): CC 12 12 00 00 <left> <right> <case>.
+/// The lower earbud in 1-100; neither = off (both in the case or away).
+fn cetra_open_level(f: &[u8]) -> Option<Part> {
+    if f.len() < 8 || f[0] != 0xcc {
+        return None;
+    }
+    if f[1] == 0xff && f[2] == 0xaa {
+        return Some(OFFLINE);
+    }
+    if f[1] != 0x12 || f[2] != 0x12 {
+        return None; // the receiver's own events (22 ..) and other replies
+    }
+    Some([f[5], f[6]].into_iter().filter(|v| (1..=100).contains(v)).min().map_or(OFFLINE, Part::level))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,10 +1178,11 @@ mod tests {
     #[test]
     fn every_entry_is_found_for_each_id() {
         let mine = entries();
-        assert_eq!(mine.len(), 52);
+        assert_eq!(mine.len(), 69);
         for e in &mine {
             for &p in &e.product_ids {
-                let d = test_device(e.vendor_id, p, "", &[]);
+                // an entry matched on its name (the MCHOSE V9 PRO) is looked for under that name
+                let d = test_device(e.vendor_id, p, if e.product.is_some() { &e.name } else { "" }, &[]);
                 assert!(std::ptr::eq(find_in(&mine, &d).unwrap(), e), "{} {p:04x}", e.name);
                 let found = find(&d).unwrap();
                 assert_eq!((&found.name, &found.product_ids), (&e.name, &e.product_ids), "{p:04x}");
@@ -762,7 +1249,7 @@ mod tests {
     fn entries_keep_the_js_order_and_fields() {
         let mine = entries();
         let names: Vec<&str> = mine.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(&names[..15], &[
+        assert_eq!(&names[..16], &[
             "HECATE G5 Max",
             "HECATE G5 Max (dock base)",
             "HECATE G5 MAX v2",
@@ -777,10 +1264,21 @@ mod tests {
             "AJAZZ AJ159 NearLink (cable)",
             "Keychron Ultra-Link 8K",
             "SKN Ultra-Link 8K",
+            "Keychron Link-KM",
             "VGN (Keychron platform)",
         ]);
-        assert_eq!(names[50], "Lenovo Wireless VoIP Headset");
-        assert_eq!(names[51], "Logitech G321");
+        assert_eq!(names[67], "Lenovo Wireless VoIP Headset");
+        assert_eq!(names[68], "Logitech G321");
+        let core = names.iter().position(|n| *n == "HyperX Cloud Core Wireless").unwrap();
+        assert_eq!(&names[core + 1..core + 3], ["HyperX Cloud Stinger Core Wireless", "HyperX Cloud Stinger Core Wireless (HP)"], "8dec3be");
+        let v3 = names.iter().position(|n| *n == "Razer BlackShark V3").unwrap();
+        assert_eq!(names[v3 + 1..v3 + 3], ["Razer BlackShark V3 (cable)", "Razer BlackShark V3 for PlayStation"]);
+        let x2 = names.iter().position(|n| *n == "Logitech G PRO X 2").unwrap();
+        assert_eq!(
+            names[x2 + 1..x2 + 10],
+            ["Dark Project ONIONITE 87 (2.4G)", "Maono PD100W", "Mouse on 1919:1919 receiver", "Yealink BT51 (headset)", "Genesis Zircon 660 Pro", "SMX Bonobo V2 RGB", "SMX Bonobo V2 RGB (cable)", "MelGeek keyboard (MG-Dongle)", "Jabra Link 390"],
+            "upgrade-electron 5b32f6e, 519c66b, 00483c3, 830fdfa"
+        );
         let v9 = names.iter().position(|n| *n == "MCHOSE V9 PRO").unwrap();
         assert_eq!(names[v9 + 1..v9 + 3], ["ENDORFY Viro Wireless", "Logitech G633, G933"]);
         let g633 = names.iter().position(|n| *n == "Logitech G633, G933").unwrap();
@@ -790,12 +1288,18 @@ mod tests {
         let nari = names.iter().position(|n| *n == "Razer Nari Essential").unwrap();
         assert_eq!(names[nari - 1], "Razer BlackShark V2 Pro (2020), Nari, Barracuda X (2021)", "table.js puts it right after");
         let wired: Vec<&str> = mine.iter().filter(|e| e.wired).map(|e| e.name.as_str()).collect();
-        assert_eq!(wired, ["HECATE G5 Max (cable)", "HECATE G3 Max (cable)", "AJAZZ AJ159 NearLink (cable)", "Corsair HS80 RGB, Virtuoso XT (cable)", "Corsair SABRE v3 PRO (cable)", "ASUS ROG Strix Go 2.4 (cable)"]);
+        assert_eq!(wired, ["HECATE G5 Max (cable)", "HECATE G3 Max (cable)", "AJAZZ AJ159 NearLink (cable)", "Razer BlackShark V3 (cable)", "Corsair HS80 RGB, Virtuoso XT (cable)", "Corsair SABRE v3 PRO (cable)", "Razer BlackShark V2 HyperSpeed, Kraken V4, Kraken V4 Pro (cable)", "ASUS ROG Strix Go 2.4 (cable)", "SMX Bonobo V2 RGB (cable)"]);
         assert!(mine.iter().all(|e| e.wake.is_some() == e.name.starts_with("HECATE")));
         assert_eq!(entry(0x1b1c, 0x0a62).family.as_deref(), Some("Corsair HS80 RGB, Virtuoso XT"));
         assert_eq!(entry(0x35bb, 0xa211).family.as_deref(), Some("HECATE G5 Max"));
         let kinds = |k: &str| mine.iter().filter(|e| e.kind == k).count();
-        assert_eq!((kinds("mouse"), kinds("headset")), (9, 41));
+        assert_eq!((kinds("mouse"), kinds("headset")), (14, 51)); // d4ed79e: the PRO X Wireless out of the G PRO; 830fdfa: the SMX Bonobo V2 RGB and its cable; 8dec3be: the two Stinger Core Wireless entries; 1089422: the BlackShark V3 for PlayStation; 5b32f6e: the 1919:1919 mouse, the Maono and the Yealink; b3f42d5: Keychron Link-KM; 00483c3: Genesis
+        // a35445b: the Cetra Open right after the Delta II, the G522 right after the G325, as in table.js
+        let after = |n: &str| names[names.iter().position(|x| *x == n).unwrap() + 1];
+        assert_eq!(after("ASUS ROG Delta II, Pelta"), "ASUS ROG Cetra SpeedNova");
+        assert_eq!(after("ASUS ROG Cetra SpeedNova"), "ASUS ROG Cetra Open Wireless");
+        assert_eq!(after("Logitech G325"), "Logitech G522");
+        assert_eq!(after("Logitech G522"), "Logitech G PRO X 2");
         // the step options the JS sets
         let s = &entry(0x1532, 0x0528).steps[0];
         assert_eq!((s.via, s.report_id, s.length, s.wait_ms, s.tries), (Via::Feature, 0xff, 64, Some(100), Some(5)));
@@ -803,7 +1307,7 @@ mod tests {
         assert_eq!((s.via, s.wait_ms, s.tries), (Via::Feature, Some(35), Some(3)));
         let s = &entry(0x0b05, 0x1963).steps[0];
         assert_eq!((s.wait_ms, s.tries), (Some(50), Some(4)));
-        let s = &entry(0x0951, 0x1740).steps[0];
+        let s = &entry(0x0951, 0x1740).steps[1]; // after the optional link question
         assert_eq!((s.wait_ms, s.tries, request(s).len()), (Some(20), Some(8), 64));
         assert_eq!(&request(s)[..12], &[0xff, 0x07, 0x00, 0xfd, 0x04, 0x0c, 0xf1, 0x02, 0x01, 0x04, 0xf0, 0x0c]);
         assert_eq!(request(&entry(0x1038, 0x230a).steps[0]), vec![0x00, 0xb0]);
@@ -1032,16 +1536,101 @@ mod tests {
         assert_eq!(parse(step, &frame(&[0x02, 0x02, 0x61, 0, 0, 0, 0x05, 0, 0, 0x80, 0x21, 0x01, 0x01, 36])), None);
     }
 
+    // test/protocols.test.js 'Razer BlackShark V3 for PlayStation 1532:101E: the V3 class 0x21 frame on FF14 (#516)'
+    #[test]
+    fn blackshark_v3_for_playstation_101e_asks_the_v3_class_0x21_on_ff14() {
+        let ps = entry(0x1532, 0x101e);
+        assert_eq!(ps.name, "Razer BlackShark V3 for PlayStation");
+        let step = &ps.steps[0];
+        let r = request(step);
+        assert_eq!(&r[..13], &[0x02, 0x00, 0x60, 0, 0, 0, 0x04, 0, 0, 0x80, 0x21, 0, 0]);
+        assert_eq!(r[62], 0xc7);
+        assert_eq!(parse(step, &frame(&[0x02, 0x02, 0x60, 0, 0, 0, 0x05, 0, 0, 0x80, 0x21, 0x01, 0x01, 31])), Some(Part::level(31)));
+        // From the owner's scan: Synapse's EQ-bands reply (class 0x15), not the battery.
+        let mut eq = frame(&[0x02, 0x02, 0x60, 0, 0, 0, 0x0f, 0, 0, 0x80, 0x15, 0x01, 0x0b, 0x05, 0, 0, 0x03, 0x03, 0, 0, 0x02, 0x03, 0x01, 0x01]);
+        eq[62] = 0xf4;
+        assert_eq!(parse(step, &eq), None);
+        let d = test_device(0x1532, 0x101e, "", &[(0x0c, 1), (0xff13, 1), (0xff14, 1)]);
+        assert_eq!(crate::drivers::detect(&d).map(|drv| drv.id()), Some("tabled"));
+    }
+
+    // test/check-1217.test.js 'SMX Bonobo V2 RGB 248a:8373 / fb01: 05 24 FA 48, level 100 x (raw - 750) / 235 (#530)'
+    #[test]
+    fn smx_bonobo_v2_rgb_05_24_fa_48_level_from_raw() {
+        let rx = entry(0x248a, 0x8373);
+        let cable = entry(0x248a, 0xfb01);
+        assert!(rx.name == "SMX Bonobo V2 RGB" && cable.wired);
+        let r = request(&rx.steps[0]);
+        assert_eq!((&r[..4], r.len()), (&[0x05, 0x24, 0xfa, 0x48][..], 33));
+        let raw = |raw: u16| pad(&[0x05, 0x00, 0xfa, 0x48, (raw & 0xff) as u8, (raw >> 8) as u8], 33);
+        let p = |e: &Entry, f: &[u8]| (e.steps[0].parse)(f, 0, &Partial::default());
+        assert_eq!(p(rx, &raw(985)), Some(Part::level(100)));
+        assert_eq!(p(rx, &raw(868)), Some(Part::level(50)));
+        assert_eq!(p(rx, &raw(700)), Some(Part::level(0)));
+        assert_eq!(p(rx, &raw(0)), None);
+        assert_eq!(p(rx, &pad(&[0x05, 0x00, 0xfa, 0x49, 1, 2], 33)), None);
+        assert_eq!(p(cable, &raw(868)), Some(Part::new(50, true)));
+        for id in ["248a:8373", "248a:fb01"] {
+            assert!(crate::unconfirmed::IDS.contains(&id), "{id}");
+        }
+    }
+
+    // test/check-1217.test.js 'HyperX Cloud Stinger Core Wireless dongles use the Cloud Core request (#526)'
+    #[test]
+    fn hyperx_cloud_stinger_core_wireless_dongles_use_the_cloud_core_request() {
+        let core = request(&entry(KINGSTON, 0x173f).steps[0]);
+        for (vendor_id, product_id) in [(KINGSTON, 0x170b), (HP, 0x0a93), (HP, 0x0a8e)] {
+            let e = entry(vendor_id, product_id);
+            assert!(e.name.contains("Stinger Core"), "{product_id:04x}");
+            assert_eq!(request(&e.steps[0]), core);
+            assert!(crate::unconfirmed::IDS.contains(&format!("{vendor_id:04x}:{product_id:04x}").as_str()));
+        }
+    }
+
     // test/protocols.test.js 'MCHOSE V9 PRO reads like the X9'
     #[test]
     fn mchose_v9_pro_reads_like_the_x9() {
-        let v9 = &entry(0x291d, 0x385d).steps[0];
+        static MINE: std::sync::LazyLock<Vec<Entry>> = std::sync::LazyLock::new(entries);
+        let named = |product: &str| find_in(&MINE, &test_device(0x291d, 0x385d, product, &[]));
+        let v9 = &named("MCHOSE V9 PRO").expect("the V9 PRO").steps[0];
+        // the same generic C-Media dongle id under other headsets' names isn't claimed (#318, #488)
+        assert!(named("GEAR SX2 Ultra").is_none());
+        assert!(named("Skadi HSW191B").is_none());
+        assert!(named("").is_none());
+        assert!(named("MCHOSE G9 Pro").is_some());
+        assert!(named("V9PRO").is_some());
         assert_eq!(&request(v9)[..3], &[0x55, 0x65, 0x01]);
         assert_eq!(parse(v9, &frame(&[0x55, 0x65, 0x32, 0x02])), Some(Part::new(50, false)));
         assert_eq!(parse(v9, &frame(&[0x55, 0x65, 0x64, 0x04])), Some(Part::new(100, false))); // #43's scan
         assert_eq!(parse(v9, &frame(&[0x55, 0x65, 0x32, 26])), Some(OFFLINE));
         assert_eq!(parse(v9, &frame(&[0x55, 0x0a])), Some(OFFLINE));
         assert_eq!(parse(v9, &frame(&[0x55, 0x65, 0x32, 0x05])), None);
+    }
+
+    // test/check-1219 'MCHOSE V9 PRO firmware 0024 answers state 0 on battery (#43): 55 65 28 00 = 40 %'
+    #[test]
+    fn mchose_v9_pro_firmware_0024_answers_state_0_on_battery() {
+        static MINE: std::sync::LazyLock<Vec<Entry>> = std::sync::LazyLock::new(entries);
+        let v9 = &find_in(&MINE, &test_device(0x291d, 0x385d, "MCHOSE V9 PRO", &[])).unwrap().steps[0];
+        assert_eq!(parse(v9, &frame(&[0x55, 0x65, 0x28, 0x00])), Some(Part::new(40, false)));
+        assert_eq!(parse(v9, &[0x55, 0x65, 0x32, 0x03]), Some(Part::new(50, true)));
+        assert_eq!(parse(v9, &[0x55, 0x65, 0x00, 0x00]), None);
+        // other headsets on the shared parser keep the strict states
+        let x9 = &crate::drivers::table::find(&test_device(0x3837, 0x6045, "", &[(0xff90, 1)])).unwrap().steps[0];
+        assert_eq!(parse(x9, &[0x55, 0x65, 0x28, 0x00]), None);
+    }
+
+    // test/check-1221 'MCHOSE S9 PRO 291d:385d (#583): the V9 PRO entry by name (M HUB BLK 55 65 01); other 385d names left out'
+    #[test]
+    fn mchose_s9_pro_takes_the_v9_pro_entry_by_name() {
+        // the reporter's channels
+        let chans = [(0xff82, 1), (0x0c, 1), (0xff22, 1), (0x0b, 1), (0xff90, 1)];
+        let e = find(&test_device(0x291d, 0x385d, "MCHOSE S9 PRO", &chans)).unwrap();
+        assert_eq!(e.name, "MCHOSE V9 PRO");
+        assert_eq!(request(&e.steps[0])[..3], [0x55, 0x65, 0x01]);
+        assert_eq!(parse(&e.steps[0], &[0x55, 0x65, 0x28, 0x02]), Some(Part::new(40, false)));
+        assert!(find(&test_device(0x291d, 0x385d, "GEAR SX1 Ultra", &chans)).is_none(), "#577 shares the id");
+        assert!(find(&test_device(0x291d, 0x385d, "Secret Gear SX2 Ultra", &chans)).is_none());
     }
 
     // test/protocols.test.js 'switched-off devices read as off instead of a made-up level' (G733)
@@ -1079,6 +1668,22 @@ mod tests {
             assert_eq!(entry(0x046d, id).name, "Logitech G733");
         }
         assert_eq!(entry(0x046d, 0x0a87).name, "Logitech G633, G933");
+    }
+
+    // test/check-1219 'Logitech PRO X Wireless 046d:0aba (#550): its own G HUB curve, 3766 mV is about 53 %'
+    #[test]
+    fn logitech_pro_x_wireless_has_its_own_g_hub_curve() {
+        let e = entry(0x046d, 0x0aba);
+        assert_eq!(e.name, "Logitech PRO X Wireless");
+        let at = |mv: u32| {
+            parse(&e.steps[0], &pad(&[0x11, 0xff, 0x06, 0x0d, (mv >> 8) as u8, (mv & 0xff) as u8, 0x01], 20)).and_then(|p| p.fields().and_then(|f| f.capacity))
+        };
+        assert_eq!(at(3766), Some(53));
+        assert!(at(4102).unwrap() >= 99);
+        assert!((21..35).contains(&at(3700).unwrap()));
+        for id in [0x0aa7, 0x0aaa, 0x0afb, 0x0afc] {
+            assert_eq!(entry(0x046d, id).name, "Logitech G PRO");
+        }
     }
 
     // test/protocols.test.js 'Logitech headsets convert voltage through the model curve'
@@ -1322,7 +1927,7 @@ mod tests {
         let tuf_reply = |chg: u8, mv: u32| frame(&[0xff, 0x12, 0x05, 0xfe, 0x0c, 0x04, 0x1f, 0x0b, 0x01, chg, 0, (mv & 0xff) as u8, (mv >> 8) as u8]);
         assert_eq!(parse(tuf, &tuf_reply(0x03, 3904)).unwrap().fields().unwrap().capacity.unwrap() % 25, 0);
         assert_eq!(parse(tuf, &tuf_reply(0x0a, 3904)), None);
-        let core = &entry(0x0951, 0x173f).steps[0];
+        let core = &entry(0x0951, 0x173f).steps[1]; // step 0 asks if the headset is on
         assert_eq!(parse(core, &frame(&[0xff, 0x12, 0x05, 0xfe, 0, 0, 0, 0, 0, 0x05, 0, 0x2c, 0x0f])).unwrap().fields().unwrap().charging, Some(true));
         // A millivolt value no cell can have is a stray frame, not a low battery; 0 is off.
         assert_eq!(parse(core, &frame(&[0xff, 0x12, 0x05, 0xfe, 0, 0, 0, 0, 0, 0x03, 0, 0x10, 0x00])), None);
@@ -1345,8 +1950,8 @@ mod tests {
     // test/check-1201b.test.js 'ROG Delta II reads CC 12 07 byte 6 and CC 12 08 byte 5, as G-Helper does'
     #[test]
     fn rog_delta_ii_reads_like_g_helper() {
-        for pid in [0x1afa, 0x1d41, 0x1b84, 0x1ad3] {
-            assert_eq!(entry(0x0b05, pid).name, "ASUS ROG Delta II, Pelta, Cetra SpeedNova");
+        for pid in [0x1afa, 0x1d41, 0x1b84] {
+            assert_eq!(entry(0x0b05, pid).name, "ASUS ROG Delta II, Pelta");
         }
         let delta = entry(0x0b05, 0x1afa);
         let r = request(&delta.steps[0]);
@@ -1401,13 +2006,114 @@ mod tests {
         assert_eq!(&request(g325)[..11], &[0x50, 0x23, 0x0b, 0x00, 0x03, 0x1a, 0x00, 0x03, 0x00, 0x07, 0x0a]);
         assert_eq!(parse(g325, &frame(&[0x50, 0x23, 0x03, 0x00, 0x03, 0x1a])), None); // the acknowledgement
         assert_eq!(parse(g325, &frame(&[0x50, 0x23, 0x0b, 0x00, 0x03, 0x10, 0x00, 0x06, 0x00, 0x07, 0x0a, 0xb4, 72, 0x02])), Some(Part::new(72, true)));
-        let x2 = &entry(0x046d, 0x0af7).steps[0];
+        let x2 = &entry(0x046d, 0x0af7).fallback_steps.as_ref().unwrap()[0]; // the fixed index 4, now the fallback (#256)
         assert_eq!(&request(x2)[..10], &[0x51, 0x08, 0x00, 0x03, 0x1a, 0x00, 0x03, 0x00, 0x04, 0x0a]);
         assert_eq!(parse(x2, &frame(&[0x51, 0x0b, 0, 0, 0, 0, 0, 0, 0x04, 0, 75, 0, 0x00])), Some(Part::new(75, false)));
         assert_eq!(parse(x2, &frame(&[0x51, 0x05, 0, 0, 0, 0, 0x00])), Some(OFFLINE));
         assert_eq!(parse(x2, &frame(&[0x51, 0x03, 0, 0, 0, 0, 0])), None);
         let centurion = entry(0x046d, 0x0b21).channel.as_ref().unwrap()[0].clone();
         assert_eq!((centurion.usage_page, centurion.interface), (Some(0xffa0), Some(3)));
+    }
+
+    // test/check-1212.test.js '12-13 waiting issues: PRO X 2 lookup, ONIONITE, Maono, 1919, Yealink,
+    // Darmoshark, MAD G, ATK 8K, Rapoo 187b, K63' (the table parts in this run of entries)
+    #[test]
+    fn waiting_issues_12_13_pro_x_2_onionite_maono_1919_yealink() {
+        static MINE: std::sync::LazyLock<Vec<Entry>> = std::sync::LazyLock::new(entries);
+        let named = |v: u16, p: u16, product: &str| find_in(&MINE, &test_device(v, p, product, &[]));
+        let fr = |bytes: &[u8], n: usize| pad(bytes, n);
+        let with_battery = |i: i64| {
+            let mut p = Partial::default();
+            p.merge(&Fields::default().with_scratch("_battery", i));
+            p
+        };
+        // PRO X 2 (#256): battery feature index from Root.getFeature, then the battery at it
+        let x2 = &entry(0x046d, 0x0af7).steps;
+        assert_eq!(&request(&x2[0])[..12], &[0x51, 0x0a, 0x00, 0x03, 0x1a, 0x00, 0x05, 0x00, 0x00, 0x0a, 0x01, 0x04]);
+        assert_eq!(parse(&x2[0], &fr(&[0x51, 0x0a, 0x00, 0x03, 0x10, 0, 0, 0, 0x00, 0x0a, 0x06], 64)), Some(Fields::default().with_scratch("_battery", 6).into()));
+        assert_eq!(parse(&x2[0], &fr(&[0x51, 0x05, 0x00, 0x03, 0x00, 0x00, 0x00], 64)), Some(OFFLINE));
+        assert_eq!(parse(&x2[0], &fr(&[0x51, 0x0a, 0x00, 0x03, 0x10, 0, 0, 0, 0x00, 0x0a, 0x00], 64)), None, "no index");
+        let six = with_battery(6);
+        assert_eq!(&x2[1].request.build(&six).unwrap()[..10], &[0x51, 0x08, 0x00, 0x03, 0x1a, 0x00, 0x03, 0x00, 0x06, 0x0a]);
+        assert_eq!(x2[1].request.build(&Partial::default()), None, "skipped without an index");
+        assert_eq!((x2[1].parse)(&fr(&[0x51, 0x0b, 0x00, 0x03, 0x10, 0, 0, 0, 0x06, 0x0a, 81, 0, 0x01], 64), 0x0af7, &six), Some(Part::new(81, true)));
+        assert_eq!((x2[1].parse)(&fr(&[0x51, 0x0b, 0x00, 0x03, 0x10, 0, 0, 0, 0x04, 0x0a, 81, 0, 0x01], 64), 0x0af7, &six), None, "another index");
+        // ONIONITE 87 (#484): report 0 answer, level at byte 8; Red Square's report-7 framing still works
+        let onion = named(0x342d, 0xe411, "ONIONITE87_2.4G").expect("ONIONITE");
+        assert_eq!(onion.name, "Dark Project ONIONITE 87 (2.4G)");
+        assert_eq!(parse(&onion.steps[0], &fr(&[0x05, 0xa1, 0x01, 0x0a, 0x07, 0x8b, 0x0a, 0x05, 100], 32)), Some(Part::level(100)));
+        assert_eq!(parse(&onion.steps[0], &fr(&[0x07, 0x05, 0xa1, 0x01, 0x0a, 0x07, 0x8b, 0x0a, 0x05, 64], 33)), Some(Part::level(64)));
+        assert_eq!(parse(&onion.steps[0], &fr(&[0x05, 0xa1, 0x01, 0x0a, 0x07, 0x8b, 0x0a, 0x05, 0], 32)), None);
+        assert_eq!(&request(&onion.steps[0])[..7], &[0x00, 0x05, 0x01, 0x01, 0x0a, 0x07, 0x8b]);
+        assert_eq!(&request(&onion.fallback_steps.as_ref().unwrap()[0])[..7], &[0x07, 0x05, 0x01, 0x01, 0x0a, 0x07, 0x8b]);
+        assert!(onion.fallback_on_refusal);
+        assert!(named(0x342d, 0xe411, "RSQ_20055").is_none(), "Red Square's name is another entry's");
+        assert_eq!(crate::drivers::table::find(&test_device(0x342d, 0xe411, "RSQ_20055", &[])).unwrap().name, "Red Square Alumix TKL");
+        // Maono PD100W (#408)
+        let maono = named(0x352f, 0x0414, "").expect("Maono");
+        assert_eq!(&request(&maono.steps[0])[..9], &[0xc4, 0x09, 0x00, 0x00, 0x04, 0x42, 0x00, 0xed, 0xfe]);
+        assert_eq!(request(&maono.fallback_steps.as_ref().unwrap()[0]).len(), 65);
+        assert_eq!(parse(&maono.steps[0], &fr(&[0xc4, 0x0d, 0x00, 0x00, 0x04, 0x42, 0x00, 57, 0x00, 0x00, 0x00], 64)), Some(Part::level(57)));
+        assert_eq!(parse(&maono.steps[0], &fr(&[0xc4, 0x0d, 0x00, 0x00, 0x04, 0x42, 0x00, 0, 0x00], 64)), Some(OFFLINE));
+        assert_eq!(
+            parse(&maono.steps[0], &fr(&[0x00, 0xc4, 0x11, 0x00, 0x00, 0x04, 0x42, 0x00, 57, 0x00, 0x49, 0x00, 1, 0], 65)),
+            Some(Part::new(57, true)),
+            "00 C4 framing, and 0x0049 charging"
+        );
+        // 1919:1919 (#277)
+        let r1919 = named(0x1919, 0x1919, "").expect("1919");
+        assert_eq!(parse(&r1919.steps[0], &[0x05, 0x80, 0x00, 0, 0, 0, 0, 0]), Some(OFFLINE));
+        assert_eq!(parse(&r1919.steps[0], &[0x05, 0x80, 0x01, 0, 0, 0, 0, 0]), Some(Part::empty()));
+        assert_eq!(parse(&r1919.steps[1], &[0x05, 0x90, 0x11, 77, 0, 0, 0, 0]), Some(Part::new(77, false)));
+        assert_eq!((r1919.steps[1].via, r1919.steps[1].report_id, r1919.steps[1].length), (Via::Feature, 0x05, 8));
+        // Yealink BT51 (#459): channel-7 notification 0x000A
+        let yl = &named(0x6993, 0xb204, "").expect("Yealink").steps[0];
+        assert_eq!(&request(yl)[..13], &[0xc8, 0x13, 0x10, 0x00, 0x31, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02]);
+        assert_eq!(parse(yl, &fr(&[0xc8, 0x3b, 0x14, 0x00, 0x0a, 0x00, 0x10, 0x00, 0x02, 0x01, 0, 0, 0, 0x46, 0x00], 64)), Some(Part::new(70, false)));
+        assert_eq!(parse(yl, &fr(&[0xc8, 0x13, 0x10, 0x00, 0x31, 0x02], 64)), None, "the ack on channel 2");
+    }
+
+    // test/check-1212.test.js 'Genesis Zircon 660 Pro: Genesis software 05 24 FA 48, voltage in 10 % steps (#485)'
+    #[test]
+    fn genesis_zircon_660_pro_genesis_software_05_24_fa_48_voltage_in_10_percent_steps() {
+        let e = entry(0x331a, 0x502e);
+        let step = &e.steps[0];
+        assert_eq!(request(step).len(), 33);
+        assert_eq!(request(step)[..4], [0x05, 0x24, 0xfa, 0x48]);
+        // raw 1000 -> 4125 mV -> 90 %
+        assert_eq!(parse(step, &[0x05, 0x24, 0xfa, 0x48, 0xe8, 0x03, 0x00]), Some(Part::new(90, false)));
+        assert_eq!(parse(step, &[0x05, 0x24, 0xfa, 0x48, 0xe8, 0x03, 0x01]), Some(Part::new(90, true)));
+        assert_eq!(parse(step, &[0x05, 0x24, 0xfa, 0x48, 0x00, 0x00, 0x00]), Some(OFFLINE));
+        assert_eq!(parse(step, &[0x05, 0x24, 0xfa, 0x49, 0xe8, 0x03, 0x00]), None); // a DPI/profile frame
+        assert_eq!(parse(step, &[0x05, 0x24, 0xfa, 0x48, 0x40, 0x03, 0x00]), Some(Part::new(30, false))); // 832 -> 3432 mV
+        assert_eq!(parse(step, &[0x05, 0x24, 0xfa, 0x48, 0x00, 0x03, 0x00]), Some(Part::new(10, false))); // 768 -> 3168 mV
+        assert_eq!(parse(step, &[0x05, 0x24, 0xfa, 0x48, 0xe8, 0x03]), None, "too short");
+        let rules = e.channel.as_ref().unwrap();
+        assert_eq!((rules[0].usage_page, rules[0].usage, rules[1].usage), (Some(0x01), crate::drivers::table::UsageRule::Absent, crate::drivers::table::UsageRule::Is(0)));
+        // windows gives the no-usage collection usage 0, so both rules take it, as in the JS
+        let d = test_device(0x331a, 0x502e, "", &[(0x01, 0), (0x01, 2), (0xff00, 1)]);
+        let pages: Vec<(u16, u16)> = channels_for(&d, e.channel.as_deref()).iter().map(|c| (c.usage_page, c.usage)).collect();
+        assert_eq!(pages, [(0x01, 0)]);
+    }
+
+    // test/check-1212.test.js 'MelGeek MG-Dongle: Hive's 10 60, level at byte 10 after the header (#441)'
+    #[test]
+    fn melgeek_mg_dongle_hives_10_60_level_at_byte_10_after_the_header() {
+        let step = &entry(0x0416, 0xe324).steps[0];
+        assert_eq!(request(step), [0x00, 0x10, 0x60]);
+        assert_eq!(step.report_ids.as_ref().unwrap()[0], 0xf0);
+        // report id F0, short form: 2.4G, 97 %, 3.8 V
+        assert_eq!(parse(step, &frame(&[0xf0, 0x10, 0x60, 0x0e, 0, 0, 0, 0, 0, 0, 0x09, 0x61, 0x26])), Some(Part::new(97, false)));
+        // pushed F0 B0, long form with current above 0
+        let push = frame(&[0x06, 0xf0, 0xb0, 0x18, 0, 0, 0, 0, 0, 0, 0x09, 50, 0, 0x7c, 0x01, 25, 0x0c, 0x00]);
+        assert_eq!(parse(step, &push), Some(Part::new(50, true)));
+        assert_eq!(parse(step, &frame(&[0xf0, 0x10, 0x60, 0x0e, 0, 0, 0, 0, 0, 0, 0x09, 0xc8])), None); // over 100
+        assert_eq!(parse(step, &frame(&[0xf0, 0x10, 0x61])), None);
+        // no report id, on USB (link 8): charging
+        assert_eq!(parse(step, &frame(&[0x10, 0x60, 0x0e, 0, 0, 0, 0, 0, 0, 0x08, 64])), Some(Part::new(64, true)));
+        assert_eq!(parse(step, &[0xf0, 0x10, 0x60, 0x0e]), None, "too short");
+        let pages: Vec<Option<u16>> = entry(0x0416, 0xe324).channel.as_ref().unwrap().iter().map(|r| r.usage_page).collect();
+        assert_eq!(pages, [Some(0xff01), Some(0xff00)]);
     }
 
     // test/headsets-2026-11-27.test.js 'Jabra GN battery, Lenovo VoIP, Poly BT600 and JBL Quantum'
@@ -1427,5 +2133,58 @@ mod tests {
         assert_eq!(parse(lenovo, &pad(&[0x27, 0x01, 0x00, 0, 0, 0, 0, 58], 61)), Some(Part::level(58)));
         assert_eq!(parse(lenovo, &pad(&[0x27, 0x01, 0x01], 61)), Some(OFFLINE));
         assert_eq!(parse(lenovo, &pad(&[0x27, 0x01, 0x00, 0, 0, 0, 0, 0], 61)), None);
+    }
+
+    // test/check-1212.test.js 'ROG Cetra Open Wireless 0b05:1cac: Gear Link CC 12 12 earbuds, CC 12 11 charging (#479)'
+    #[test]
+    fn rog_cetra_open_gear_link_earbuds_and_charging() {
+        let hx = |s: &str| frame(&s.split_whitespace().map(|b| u8::from_str_radix(b, 16).unwrap()).collect::<Vec<u8>>());
+        let found = find(&device_with_paths(0x0b05, 0x1cac, &[("a", 0xff00, 1, -1)])).expect("an entry");
+        assert!(found.name.contains("Cetra Open"));
+        let [level, charging] = &found.steps[..] else { panic!("two steps") };
+        assert_eq!(request(level)[..5], [0xcc, 0x12, 0x12, 0x00, 0x00]);
+        assert_eq!(parse(level, &hx("cc 12 12 00 00 5f 60 50")), Some(Part::level(95)));
+        assert_eq!(parse(level, &hx("cc 12 12 00 00 ff 40 50")), Some(Part::level(64))); // one bud in the case
+        assert_eq!(parse(level, &hx("cc 12 12 00 00 ff ff 50")), Some(OFFLINE));
+        assert_eq!(parse(level, &hx("cc ff aa 12 12")), Some(OFFLINE));
+        assert_eq!(parse(level, &hx("cc 22 12 00 00 5f 60 50")), None); // an event, not the answer
+        assert_eq!(parse(charging, &hx("cc 12 11 00 00 03 00")), Some(Part::charging(true)));
+        assert_eq!(parse(charging, &hx("cc 12 11 00 00 00 01")), Some(Part::charging(false)));
+        assert!(crate::unconfirmed::IDS.contains(&"0b05:1cac"));
+    }
+
+    // test/check-1212.test.js 'Logitech G522 046d:0b18: battery feature looked up through the bridge, then read (#436)'
+    #[test]
+    fn logitech_g522_battery_feature_looked_up_then_read() {
+        let hx = |s: &str| frame(&s.split_whitespace().map(|b| u8::from_str_radix(b, 16).unwrap()).collect::<Vec<u8>>());
+        let found = find(&device_with_paths(0x046d, 0x0b18, &[("a", 0xffa0, 1, 3)])).expect("an entry");
+        assert!(found.name.contains("G522"));
+        let [lookup, battery] = &found.steps[..] else { panic!("two steps") };
+        assert_eq!(request(lookup)[..13], [0x50, 0x23, 0x0a, 0x00, 0x03, 0x1a, 0x00, 0x05, 0x00, 0x00, 0x0a, 0x01, 0x04]);
+        assert_eq!(parse(lookup, &hx("50 23 03 00 03 1a")), None); // the bridge's acknowledgement
+        assert_eq!(parse(lookup, &hx("50 23 0b 00 03 10 00 06 00 00 0f 05 00 03")), None); // G HUB's
+        let mut reading = Partial::default();
+        match parse(lookup, &hx("50 23 0b 00 03 10 00 06 00 00 0a 06 00 00")) {
+            Some(Part::Fields(f)) => reading.merge(&f),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(reading.scratch_value("_battery"), Some(6));
+        assert_eq!(reading.capacity, None);
+        assert_eq!(battery.request.build(&reading).unwrap()[..11], [0x50, 0x23, 0x08, 0x00, 0x03, 0x1a, 0x00, 0x03, 0x00, 0x06, 0x0a]);
+        assert!(battery.request.skips(&Partial::default()));
+        let read = |s: &str| (battery.parse)(&hx(s), 0x0b18, &reading);
+        assert_eq!(read("50 23 0b 00 03 10 00 06 00 06 0a 2f 32 00"), Some(Part::new(47, false)));
+        assert_eq!(read("50 23 0b 00 03 10 00 06 00 06 0a 46 46 01"), Some(Part::new(70, true)));
+        assert_eq!(read("50 23 0b 00 03 10 00 06 00 05 0a 46 46 01"), None);
+        assert!(!crate::unconfirmed::IDS.contains(&"046d:0b18"), "confirmed by its owner (#436)");
+    }
+
+    // upgrade-electron a35445b: Viro Studio's driver files install the same driver for 0072 and 00f0 (#474).
+    #[test]
+    fn endorfy_viro_black_0072_and_00f0() {
+        for pid in [0x00ee, 0x0072, 0x00f0] {
+            assert_eq!(entry(0x3738, pid).name, "ENDORFY Viro Wireless");
+        }
+        assert!(crate::unconfirmed::IDS.contains(&"3738:0072") && crate::unconfirmed::IDS.contains(&"3738:00f0"));
     }
 }
