@@ -20,7 +20,7 @@
   });
   Object.assign(S['zh-TW'], {
     'Taskbar battery levels': '工作列電量',
-    "Show each connected device's icon and level next to the tray.": '在系統匣旁顯示每個已連線裝置的圖示和電量。',
+    "Show each connected device's icon and level next to the tray.": '在托盤旁顯示每個已連線裝置的圖示和電量。',
   });
   Object.assign(S.he, {
     'Taskbar battery levels': 'רמות סוללה בשורת המשימות',
