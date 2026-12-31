@@ -43,10 +43,10 @@ PC の fork 版を Electron 版から fork の Rust 版に移し、そのあと�
 
 ### 書き換えのスクリプト（新規 `scripts/fork-rust-version.js`、テスト `test/fork-rust-version.test.js`）
 
-`node scripts/fork-rust-version.js --tag vX.Y.Z-fork.N`。CI の中だけで動かし、結果はコミットしない。
+`node scripts/fork-rust-version.js --tag vX.Y.Z-fork.N`、または手動ビルド用の `--dev <run_number>`（版数は `X.Y.Z-fork.0.<run_number>`）。CI の中だけで動かし、結果はコミットしない。
 
-- タグの形と、`X.Y.Z` が `Cargo.toml` と同じことを確かめる。違えば失敗する。
-- `rust/app/Cargo.toml` と `rust/Cargo.lock` の `battery-hub` の版数を `X.Y.Z-fork.N` にする（`--locked` でビルドするので両方要る）。
+- `--tag` では、タグの形と、`X.Y.Z` が `Cargo.toml` と同じことを確かめる。違えば失敗する。
+- `rust/app/Cargo.toml` と `rust/Cargo.lock` の `battery-hub` の版数を fork の版数にする（`--locked` でビルドするので両方要る）。
 - `rust/app/tauri.final.conf.json` に、次を書く。
   - `plugins.updater.endpoints`: `https://github.com/rurute/battery-hub/releases/latest/download/latest.json` だけ
   - `plugins.updater.pubkey`: fork の公開鍵（スクリプトの中の定数）
@@ -55,8 +55,8 @@ PC の fork 版を Electron 版から fork の Rust 版に移し、そのあと�
 
 ### 本家のファイルへの変更（`fork:` の目印を付ける）
 
-- `rust/scripts/release.ps1`: final の版数の検査で、`-fork.N` の形だけを通す。1 行。
-- `.github/workflows/rust-release.yml`: ジョブに `if: github.repository == 'battery-hub/battery-hub'` を足す。1 行。fork のタグでも、誤って push した本家の v3 のタグでも、fork では何もしない。
+- `rust/scripts/release.ps1`: final の版数の検査で、`-fork.N` と `-fork.0.<数字>` の形だけを通す。1 行。
+- `.github/workflows/rust-release.yml`: ジョブに `if: github.repository == 'battery-hub/battery-hub'` を足す。1 行。`fork/rust` のコミットに付けた fork のタグでは、ジョブが動かなくなる。**本家のコミットに付いた v3 のタグには効かない**（タグのコミットにある、この行の無いワークフローが動く）ので、本家の v3 のタグを fork に push しない決まり（`docs/fork.md`）は残す。誤って push しても、Secret の名前が本家の `TAURI_SIGNING_PRIVATE_KEY` と違うので、署名の手順で失敗し、Release はできない。
 
 ### リリースのワークフロー（新規 `.github/workflows/fork-release.yml`、`fork/rust` に置く）
 
@@ -77,6 +77,13 @@ fork の `main` にある Electron 用と同じ名前にする。タグの push 
 
 10 の決まりで、`fork.1` に問題があって `fork.2` を作り直したときも、PC で確かめて手で公開するまでは下書きになる。1 度公開したあとは、いまと同じくすぐ公開される。
 
+### 手動ビルド（`build.yml` を `fork/rust` に置き、Rust 版にする）
+
+- 役目は Electron の fork 版の `build.yml` と同じ。ブランチを指定して手で起動し（`gh workflow run build.yml -R rurute/battery-hub --ref <branch>`）、自分用のインストーラーを成果物として作る。Release は作らない。
+- 書き換えのスクリプトを `--dev <run_number>` で動かし、上のリリースの手順 2〜5 と同じことをする。final の識別子なので、入れると Electron の fork 版と入れ替わる。更新は fork の Releases から受ける。`fork.0.*` は `fork.1` より小さいので、次の fork のリリースに更新される。
+- 署名はしない。署名が要るのは更新として配るファイルだけで、鍵をこのワークフローに渡さずに済む。
+- Electron 版と並べて試すだけなら、いまの `fork-rust.yml` のテスト用インストーラー（preview の識別子、更新なし）を使う。この使い分けを `docs/fork.md` に書く。
+
 ### 署名の鍵
 
 - fork 専用の鍵を 1 組作る（パスワードなし。秘密鍵と同じ場所に置くことになり、足しても守りが増えないため。作り手の判断）。
@@ -87,16 +94,16 @@ fork の `main` にある Electron 用と同じ名前にする。タグの push 
 ### PC の切り替え（HUMAN が行う）
 
 1. `v3.0.0-fork.1` の下書きから `Battery-Hub-Installer-3.0.0-fork.1.exe` を落として入れる。
-2. 下の「完了の条件」の PC の項目を確かめる。
-3. よければ下書きを公開する（latest にする）。よくなければ公開せず、Rust 版をアンインストールして `Battery-Hub-Installer-2.1.4-fork.1.exe` を入れ直す。
+2. 下の「完了の条件」の「PC で、公開の前に確かめること」を確かめる。
+3. よければ下書きを公開し（latest にする）、「PC で、公開のあとに確かめること」を確かめる。よくなければ公開せず、Rust 版をアンインストールして `Battery-Hub-Installer-2.1.4-fork.1.exe` を入れ直す。
 
-公開するまでは、fork の最新のリリース（2.1.4-fork.1）に `latest.json` が無いので、Rust 版の更新の確認は失敗する。ログに出るだけで、害はない。
+公開するまでは、fork の最新のリリース（2.1.4-fork.1）に `latest.json` が無いので、Rust 版の更新の確認は失敗する。自動の確認ではログに出て、設定の「更新を確認」を押すと画面にもエラーが出る。アプリの動きには影響しない。
 
 公開したあとは Electron の fork 版（2.x）を出さない。Rust 版が見る「最新のリリース」から `latest.json` が無くなるため。公開したあとに Electron 版へ戻すと、自動更新でまた Rust 版になる。
 
 ### 文書
 
-- `docs/fork.md`（fork の `main` にある）を直す: Rust 版のリリースの手順、鍵の扱い、`rust-release.yml` の止め方、公開後は 2.x を出さないこと、fork だけの変更の一覧。`main` 向けの別の PR にする。
+- `docs/fork.md`（fork の `main` にある）を直す: Rust 版のリリースの手順、鍵の扱い、`rust-release.yml` の止め方、公開後は 2.x を出さないこと、手動ビルドの使い分け、fork だけの変更の一覧。`main` 向けの別の PR にする。
 
 ## 変えないもの
 
@@ -108,17 +115,21 @@ fork の `main` にある Electron 用と同じ名前にする。タグの push 
 
 CI とファイルで確かめること:
 
-- スクリプトのテストが通る（正しいタグ、形の違うタグ、版数の違うタグ、書き換えの結果）。
+- スクリプトのテストが通る（正しいタグ、形の違うタグ、版数の違うタグ、手動ビルドの版数、書き換えの結果）。
 - `v3.0.0-fork.1` の Release が下書きでできて、5 つのファイルがある。`latest.json` の URL は `rurute/battery-hub`、版数は `3.0.0-fork.1`、署名に同じ版数が入っている。
 - 同じタグで `rust-release.yml` のジョブが動かない（skip になる）。
+- `build.yml` を `fork/rust` から切ったブランチで動かすと、版数 `3.0.0-fork.0.<run_number>` のインストーラーが成果物にできて、Release はできない。
 - 本家のファイルへの変更が、上の 2 か所だけである。
 
-PC で確かめること（HUMAN）:
+PC で、公開の前に確かめること（HUMAN）:
 
 - Electron 版が消え、「Battery Hub」が 1 つだけになる。デバイス、名前、設定が残っている。「Windows の起動時に開く」が前のとおりである。
 - タスクバーの残量表示が出る。
 - 設定の版数が `3.0.0-fork.1` で、「問題を確認」の Version が通る。
-- 公開したあと、「更新を確認」で「最新」と出る（確認先が fork で、`latest.json` を読めている）。
+
+PC で、公開のあとに確かめること（HUMAN）:
+
+- 「更新を確認」で「最新」と出る（確認先が fork で、`latest.json` を読めている）。
 
 次の fork のリリースで確かめること:
 
