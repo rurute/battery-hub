@@ -1,0 +1,66 @@
+name: Fork Rust build
+description: >-
+  Fork only. Tests and builds the fork's Rust app (the final "Battery Hub", which replaces the
+  Electron one), unsigned. Run scripts/fork-rust-version.js first. Never give this the signing key:
+  a build runs the build scripts of hundreds of packages. Used by build.yml and fork-release.yml.
+
+outputs:
+  version:
+    description: The version built (X.Y.Z-fork.N)
+    value: ${{ steps.installer.outputs.version }}
+  installer:
+    description: Path of the unsigned installer
+    value: ${{ steps.installer.outputs.path }}
+
+runs:
+  using: composite
+  steps:
+    # The same toolchain as upstream's rust-release.yml.
+    - name: Rust
+      shell: pwsh
+      run: rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
+
+    - name: Cache Rust builds
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: rust -> target
+
+    - name: Test
+      shell: pwsh
+      working-directory: rust
+      run: cargo test --release --locked -p hub-core -p battery-hub
+
+    # Before the installer, which bundles it (fork-rust-version.js adds it to the Tauri config).
+    - name: Build taskbar-battery.exe
+      shell: pwsh
+      run: node scripts/build-taskbar-battery.js
+
+    - name: Self-test taskbar-battery.exe
+      shell: pwsh
+      env:
+        CI: 'true'
+      run: node --test test/taskbar-exe.test.js
+
+    - name: Build the installer
+      shell: pwsh
+      run: ./rust/scripts/release.ps1 -Channel final -BuildOnly
+
+    - name: Check the taskbar files in the build
+      shell: pwsh
+      run: |
+        $exe = 'rust/target/release/src/main/taskbar-battery.exe'
+        $icons = 'rust/target/release/assets/taskbar'
+        if (-not (Test-Path $exe -PathType Leaf)) { throw "no $exe" }
+        $count = @(Get-ChildItem $icons -Filter '*.png' -File).Count
+        if ($count -ne 80) { throw "expected 80 icons in $icons, found $count" }
+        "taskbar files OK: $exe, $count icons"
+
+    - name: Find the installer
+      id: installer
+      shell: pwsh
+      run: |
+        $setup = @(Get-ChildItem 'rust/target/release/bundle/nsis' -Filter 'Battery Hub_*-setup.exe' -File)
+        if ($setup.Count -ne 1) { throw "expected one installer, found $($setup.Count)" }
+        if ($setup[0].Name -notmatch '^Battery Hub_(\d+\.\d+\.\d+-fork\.[\d.]+)_x64-setup\.exe$') { throw "not a fork version: $($setup[0].Name)" }
+        "version=$($Matches[1])" >> $env:GITHUB_OUTPUT
+        "path=$($setup[0].FullName)" >> $env:GITHUB_OUTPUT
