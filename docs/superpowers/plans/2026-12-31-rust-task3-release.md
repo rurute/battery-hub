@@ -1,6 +1,6 @@
 # タスク 3: fork の Rust 版のリリースと自動更新 実装計画
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans. The approved spec keeps the implementation in one session (「進め方」); don't split it over subagents. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** タグ `vX.Y.Z-fork.N` の push で、fork の鍵で署名した Rust 版のリリースが fork にでき、入れたアプリがそこから自動更新される。
 
@@ -16,7 +16,7 @@
 - 確認先は `https://github.com/rurute/battery-hub/releases/latest/download/latest.json` だけ。
 - 本家のファイルの変更は `rust/scripts/release.ps1` 1 行と `.github/workflows/rust-release.yml` 1 行だけ。`fork:` の目印を付ける。書き換えの結果はコミットしない。
 - 秘密鍵の Secret は `FORK_UPDATER_PRIVATE_KEY`。署名と梱包の手順にだけ環境変数で渡す。
-- `gh` は必ず `-R rurute/battery-hub`。タグの push、merge、リリースの公開は HUMAN に聞く。
+- `gh` の `pr`・`issue`・`run`・`workflow`・`release`・`secret` は必ず `-R rurute/battery-hub`。`-R` の無い `gh api` は、パスに `repos/rurute/battery-hub/` を書く（ワークフローの中では `repos/$env:GITHUB_REPOSITORY/`）。タグの push、merge、リリースの公開は HUMAN に聞く。
 - コードのコメントは英語、文書は日本語。コミットと PR に Claude のセッションの URL を付けない。
 
 ## Review Focus
@@ -56,6 +56,7 @@ test('a manual build gets fork.0.<run>', () => {
   assert.equal(devVersion('3.0.0', '12'), '3.0.0-fork.0.12');
   for (const run of ['', '0', 'x']) assert.throws(() => devVersion('3.0.0', run));
 });
+test('reads the version of the app', () => assert.equal(appVersion(TOML), '3.0.0'));
 test('sets the version of the app only', () => {
   assert.equal(setCargoVersion(TOML, '3.0.0-fork.1'), TOML.replace('"3.0.0"', '"3.0.0-fork.1"'));
   assert.equal(setLockVersion(LOCK, '3.0.0-fork.1'), LOCK.replace('"3.0.0"', '"3.0.0-fork.1"'));
@@ -79,8 +80,11 @@ test('the committed public key is a real one, and not upstream\'s', () => {
 });
 test('works on the repository\'s own files', () => {
   const read = (...p) => fs.readFileSync(path.join(__dirname, '..', 'rust', ...p), 'utf8');
-  const v = `${appVersion(read('app', 'Cargo.toml'))}-fork.1`;
-  assert.equal(appVersion(setCargoVersion(read('app', 'Cargo.toml'), v)), v);
+  // the base version, read here without the code under test
+  const base = read('app', 'Cargo.toml').split('\n').find((l) => l.startsWith('version = ')).split('"')[1];
+  const v = `${base}-fork.1`;
+  assert.equal(appVersion(read('app', 'Cargo.toml')), base);
+  assert.ok(setCargoVersion(read('app', 'Cargo.toml'), v).includes(`name = "battery-hub"`) && setCargoVersion(read('app', 'Cargo.toml'), v).includes(`\nversion = "${v}"\n`));
   assert.ok(setLockVersion(read('Cargo.lock'), v).includes(`name = "battery-hub"\nversion = "${v}"`));
 });
 ```
@@ -140,8 +144,8 @@ test('the command fails on another version', () => {
   2. composite action
   3. **Sign**（`env: TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.FORK_UPDATER_PRIVATE_KEY }}`）: 空なら失敗。`npx --yes '@tauri-apps/cli@2.13.0' signer sign --app-version <version> <setup.exe>`。続けて `node scripts/fork-check-signature.js "<setup.exe>.sig" <version>`。どちらも `$LASTEXITCODE` を見る
   4. **Package**（同じ env）: `./rust/scripts/release.ps1 -Channel final -Tag <tag> -NoBuild -Repo rurute/battery-hub`
-  5. **Draft**: `gh release view <tag> --json isDraft` があり下書きなら `gh release upload --clobber`、公開済みなら throw、無ければ `gh release create <tag> <files> --draft --title <tag> --notes …`。ファイルは `rust/dist` の `notes.md` 以外。5 つでなければ throw
-  6. **Publish**: `gh api "repos/$env:GITHUB_REPOSITORY/releases" --paginate --jq '.[] | select(.draft | not) | select(any(.assets[]; .name == "latest.json")) | .tag_name'`。`$LASTEXITCODE` が 0 でなければ throw（下書きのまま）。1 行でもあれば `gh release edit <tag> --draft=false --prerelease=false --latest`、無ければ「下書きで止めた。PC で確かめてから公開する」と `$env:GITHUB_STEP_SUMMARY` に書く
+  5. **Draft**（`env: GH_TOKEN: ${{ github.token }}`）: `gh release view <tag> --json isDraft` があり下書きなら `gh release upload --clobber`、公開済みなら throw、無ければ `gh release create <tag> <files> --draft --title <tag> --notes …`。ファイルは `rust/dist` の `notes.md` 以外。5 つでなければ throw
+  6. **Publish**（同じ `GH_TOKEN`）: `gh api "repos/$env:GITHUB_REPOSITORY/releases" --paginate --jq '.[] | select(.draft | not) | select(any(.assets[]; .name == "latest.json")) | .tag_name'`。`$LASTEXITCODE` が 0 でなければ throw（下書きのまま）。1 行でもあれば `gh release edit <tag> --draft=false --prerelease=false --latest`、無ければ「下書きで止めた。PC で確かめてから公開する」と `$env:GITHUB_STEP_SUMMARY` に書く
 - [ ] **Step 2: 確かめる** — YAML が読める。6 の `gh api` を手元で動かすと、いまは 0 行（どの Release にも `latest.json` が無い）。同じ jq の式で `battery-hub/battery-hub` を見ると `v3.0.0` が出る。`secrets.` が出る行は Sign と Package だけ。
 - [ ] **Step 3: Commit**
 
@@ -162,7 +166,9 @@ test('the command fails on another version', () => {
   - 手動ビルドの使い分け: `build.yml`（Electron 版と入れ替わる、fork から更新）と `fork-rust.yml`（並べて入る、更新なし）
   - `rust-release.yml`: 1 行で止めていること、効くのは `fork/rust` のコミットのタグだけなので、本家の v3 のタグを push しない決まりは続けること
   - 「fork だけのもの」の表に、新しいファイルと本家のファイルの 2 行
-- [ ] **Step 2:** spec の「文書」の項目と突き合わせ、commit、push、`gh pr create -R rurute/battery-hub --base main`
+- [ ] **Step 2:** spec の「文書」の項目と突き合わせ、commit
+- [ ] **Step 3:** このブランチも skill `cross-model-final-review` に通す（比較元 `origin/main`）。直したら再レビュー
+- [ ] **Step 4:** push、`gh pr create -R rurute/battery-hub --base main`
 
 ### HUMAN と行うこと（この計画の外）
 
