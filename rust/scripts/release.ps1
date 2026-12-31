@@ -51,7 +51,7 @@ $app = Join-Path $root 'rust\app'
 $dist = Join-Path $root 'rust\dist'
 
 $version = (Select-String -Path (Join-Path $app 'Cargo.toml') -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-$prerelease = $version.Contains('-')
+$prerelease = $version.Contains('-') -and $version -notmatch '^\d+\.\d+\.\d+-fork\.(0\.)?[1-9]\d*$' # fork: a fork version is a final one (docs/fork.md on the fork's main)
 if ($Channel -eq 'beta' -and -not $prerelease) { throw "A beta needs a pre-release version (like 3.0.0-beta.1); rust\app\Cargo.toml has $version." }
 if ($Channel -eq 'final' -and $prerelease) { throw "The final release needs a plain version (like 3.0.0); rust\app\Cargo.toml has $version." }
 if ($Tag -and $Tag -ne "v$version") { throw "The tag $Tag doesn't match the version in rust\app\Cargo.toml (expected v$version)." }

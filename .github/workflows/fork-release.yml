@@ -1,0 +1,96 @@
+name: Fork release
+
+# Fork only (rurute/battery-hub). Builds, signs and releases the fork's Rust app whenever a fork
+# release tag is pushed, so fork builds update from the fork instead of from upstream:
+#
+#   git tag vX.Y.Z-fork.N && git push origin vX.Y.Z-fork.N
+#
+# X.Y.Z must be the version in rust/app/Cargo.toml (the upstream version merged in).
+# scripts/fork-rust-version.js sets the fork's version, updater address and key inside CI only.
+#
+# The release stays a draft until the fork has a published release of the Rust app (one with a
+# latest.json): publishing the first one moves the installed Electron app over, so it is tried and
+# published by hand. After that, releases are published at once. See docs/fork.md on the fork's main.
+
+on:
+  push:
+    tags:
+      - 'v*-fork.*'
+
+permissions:
+  contents: write   # to create the release and upload its files
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set the fork version, updater address and key
+        run: node scripts/fork-rust-version.js --tag $env:GITHUB_REF_NAME
+
+      - name: Build
+        id: build
+        uses: ./.github/actions/fork-rust-build
+
+      # Not release.ps1 -Sign: it leaves the version out of the signature, and the app refuses that.
+      - name: Sign
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.FORK_UPDATER_PRIVATE_KEY }}
+          SETUP: ${{ steps.build.outputs.installer }}
+          VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { throw 'The secret FORK_UPDATER_PRIVATE_KEY is not set.' }
+          npx --yes '@tauri-apps/cli@2.13.0' signer sign --app-version $env:VERSION $env:SETUP
+          if ($LASTEXITCODE -ne 0) { throw "signing failed ($LASTEXITCODE)" }
+          node scripts/fork-check-signature.js "$env:SETUP.sig" $env:VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'the signature is not bound to the version' }
+
+      # Checks that the signature is by the key the app carries, and writes rust/dist. It only wants
+      # the key to be there; nothing is signed again.
+      - name: Package
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.FORK_UPDATER_PRIVATE_KEY }}
+        run: ./rust/scripts/release.ps1 -Channel final -Tag $env:GITHUB_REF_NAME -NoBuild -Repo $env:GITHUB_REPOSITORY
+
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.Substring(1)
+          $files = @("Battery-Hub-Installer-$version.exe", "Battery-Hub-Update-$version.exe", 'latest.json', 'latest.yml', 'SHA256SUMS.txt') | ForEach-Object { "rust/dist/$_" }
+          foreach ($file in $files) { if (-not (Test-Path $file -PathType Leaf)) { throw "missing $file" } }
+          $draft = gh release view $tag --json isDraft --jq .isDraft 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            # Installed copies may have these files already.
+            if ($draft -ne 'true') { throw "$tag is published: its files are never replaced. Use the next number." }
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --draft --title $tag --notes "Battery Hub $version (fork)."
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh failed ($LASTEXITCODE)" }
+
+      - name: Publish, unless it is the first of the Rust app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $published = @(gh api "repos/$env:GITHUB_REPOSITORY/releases" --paginate --jq '.[] | select(.draft | not) | select(any(.assets[]; .name == "latest.json")) | .tag_name')
+          if ($LASTEXITCODE -ne 0) { throw "could not list the releases ($LASTEXITCODE): $tag stays a draft" }
+          if ($published.Count -eq 0) {
+            "**$tag is a draft.** Try its installer on the PC, then publish it (docs/fork.md): publishing moves the installed Electron app over." >> $env:GITHUB_STEP_SUMMARY
+            return
+          }
+          gh release edit $tag --draft=false --prerelease=false --latest
+          if ($LASTEXITCODE -ne 0) { throw "could not publish $tag ($LASTEXITCODE)" }
+          "Published $tag." >> $env:GITHUB_STEP_SUMMARY

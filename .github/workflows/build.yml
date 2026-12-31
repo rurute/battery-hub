@@ -1,0 +1,62 @@
+name: Build (manual)
+
+# Fork only. Builds the fork's Rust app from a branch and keeps the installer as a workflow artifact.
+# Publishes nothing: no release, no tag, no key.
+#
+#   gh workflow run build.yml -R rurute/battery-hub --ref <branch>
+#   gh run watch -R rurute/battery-hub
+#
+# It REPLACES the installed Battery Hub (the Electron one too). To try a branch beside it, use the
+# test installer of fork-rust.yml instead.
+#
+# The build is versioned X.Y.Z-fork.0.<run number> and updates from the fork's Releases, so the next
+# fork release (X.Y.Z-fork.1 and up) replaces it. See docs/fork.md on the fork's main.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set the fork version, updater address and key
+        run: node scripts/fork-rust-version.js --dev ${{ github.run_number }}
+
+      - name: Build
+        id: build
+        uses: ./.github/actions/fork-rust-build
+
+      # Branch names like feat/x have a slash, which an artifact name can't.
+      - name: Name the artifact
+        id: artifact
+        env:
+          SETUP: ${{ steps.build.outputs.installer }}
+          VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $env:SETUP "dist/Battery-Hub-Setup-$env:VERSION.exe"
+          "name=battery-hub-$($env:GITHUB_REF_NAME.Replace('/', '-'))-$($env:GITHUB_SHA.Substring(0, 7))" >> $env:GITHUB_OUTPUT
+
+      - name: Upload the installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: dist/Battery-Hub-Setup-*.exe
+          if-no-files-found: error
+          # An installer is already compressed; zipping it again only slows the upload.
+          compression-level: 0
+          retention-days: 14
