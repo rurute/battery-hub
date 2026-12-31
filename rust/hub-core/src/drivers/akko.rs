@@ -33,6 +33,12 @@ const CHERRY: u16 = 0x046a;
 /// CHERRY MX 3.0S Wireless (046a:00ea dongle, 00e3 cable) asks the same register with 03 .. 55
 /// and the sum filled in (HaloBattery cherry.py, from B1Chat/BatteryWatch, on the dongle).
 pub const REQUEST_CHERRY: [u8; 8] = [0x04, 0x72, 0x00, 0x1a, 0x03, 0x00, 0x00, 0x55];
+/// Lenovo Legion M410 (17ef:6198 receiver, 6197 cable): the same register with other lengths
+/// (HaloBattery lenovo_m410.json, 83 % on hardware; upgrade-electron 45c0635).
+const LENOVO: u16 = 0x17ef;
+const LENOVO_M410: [u16; 2] = [0x6198, 0x6197];
+const LENOVO_RECEIVER: [u8; 8] = [0x04, 0x32, 0x00, 0x1a, 0x18, 0x00, 0x00, 0x00];
+const LENOVO_CABLE: [u8; 8] = [0x04, 0x52, 0x00, 0x1a, 0x38, 0x00, 0x00, 0x00];
 const TIMEOUT_MS: u64 = 2000;
 /// A keyboard read asks up to this many times in one burst (see `is_keyboard`).
 pub const BURST: usize = 12;
@@ -40,6 +46,17 @@ pub const BURST: usize = 12;
 const BURST_STEP_MS: u64 = 150;
 /// The wait before the second burst: the silent stretch of the keyboard's cycle.
 const GAP_MS: u64 = 2600;
+
+/// Read by the table instead: Rapoo's VT2 ULTRA V2 and Lofree's Hyzen have their own commands on this collection.
+const NOT_AKKO: [u16; 2] = [0x24ae, 0x388d];
+/// Havit MS966WB (320f:2261, cable 222e): the summed form with 02 at byte 32, on the full 64-byte report
+/// (havit-ms966wb-battery-monitor); FE or FF at byte 3 or 7 of the answer = asleep. (upgrade-electron 584ef59)
+const HAVIT: [u16; 2] = [0x2261, 0x222e];
+pub const REQUEST_HAVIT: [u8; 64] = {
+    let mut r = [0u8; 64];
+    (r[0], r[1], r[3], r[4], r[32]) = (0x04, 0x20, 0x1a, 0x06, 0x02);
+    r
+};
 
 pub struct Akko;
 
@@ -76,6 +93,23 @@ pub fn parse_reply(f: &[u8]) -> Option<Reply> {
     Some(Reply::Level(Reading::new(f[8], f[9] == 1)))
 }
 
+/// akko.js `parseHavit`.
+fn parse_havit(f: &[u8]) -> Option<Reply> {
+    if f.len() >= 10 && f[0] == 0x04 && [f[3], f[7]].iter().any(|&b| b == 0xfe || b == 0xff) {
+        return Some(Reply::Offline);
+    }
+    parse_reply(f)
+}
+
+/// The parser of the answer to `request`.
+pub(super) fn parser(request: &[u8]) -> fn(&[u8]) -> Option<Reply> {
+    if request == REQUEST_HAVIT {
+        parse_havit
+    } else {
+        parse_reply
+    }
+}
+
 /// akko.js `isKeyboard` (`/keyboard|kbd/i` on the product): keyboards on this collection, e.g. the
 /// Wobkey Rainy75 on its 320f:5088 dongle ("Wireless Gaming Keyboard", issues #65, #363, #407). It
 /// answers the plain request with the frame below, values tracking its battery, but only in narrow
@@ -96,11 +130,13 @@ fn is_timeout(e: &str) -> bool {
 }
 
 /// The forms a mouse is asked with, in turn: CHERRY's own and the summed one for its vendor id;
-/// Akko's, the summed one and the short one for Telink's 320f receivers; Akko's and the summed one
+/// the Lenovo M410's two lengths; Akko's, the summed one and the short one for Telink's 320f receivers; Akko's and the summed one
 /// for everyone else.
 fn forms(d: &LogicalDevice) -> &'static [&'static [u8; 8]] {
     if d.vendor_id == CHERRY {
         &[&REQUEST_CHERRY, &REQUEST_SUMMED]
+    } else if d.vendor_id == LENOVO && LENOVO_M410.contains(&d.product_id) {
+        &[&LENOVO_RECEIVER, &LENOVO_CABLE]
     } else if d.vendor_id == TELINK {
         &[&REQUEST, &REQUEST_SUMMED, &REQUEST_SHORT]
     } else {
@@ -114,24 +150,24 @@ impl Driver for Akko {
     }
 
     fn matches(&self, d: &LogicalDevice) -> bool {
-        channel_of(d).is_some()
+        !NOT_AKKO.contains(&d.vendor_id) && channel_of(d).is_some()
     }
 
     fn read_battery(&self, hid: &mut Hid, d: &LogicalDevice, _profile: Option<&Profile>) -> Res<Reading> {
         let ch = channel_of(d).ok_or_else(|| "no command channel".to_string())?;
-        read_with(d, GAP_MS, |request, timeout_ms| exchange(hid, ch, request, parse_reply, timeout_ms))
+        read_with(d, GAP_MS, |request, timeout_ms| exchange(hid, ch, request, parser(request), timeout_ms))
     }
 }
 
-/// akko.js `keyboardBursts`: two bursts of `BURST` plain requests, `gap_ms` apart, stopping at the
+/// akko.js `keyboardBursts`: two bursts of `BURST` times `request`, `gap_ms` apart, stopping at the
 /// first answer. Only a timeout moves on to the next try; any other error ends the read.
-fn keyboard_bursts(gap_ms: u64, ask: &mut impl FnMut(&[u8], u64) -> Res<Reply>) -> Res<Reply> {
+fn keyboard_bursts(gap_ms: u64, request: &[u8], ask: &mut impl FnMut(&[u8], u64) -> Res<Reply>) -> Res<Reply> {
     for round in 0..2 {
         if round > 0 {
             sleep_ms(gap_ms);
         }
         for _ in 0..BURST {
-            match ask(&REQUEST, BURST_STEP_MS) {
+            match ask(request, BURST_STEP_MS) {
                 Err(e) if is_timeout(&e) => {}
                 Ok(Reply::Refused) => {}
                 other => return other,
@@ -146,6 +182,14 @@ fn keyboard_bursts(gap_ms: u64, ask: &mut impl FnMut(&[u8], u64) -> Res<Reply>) 
 /// give the level (issue #11). Any other error ends the read as it is.
 fn mouse_read(d: &LogicalDevice, ask: &mut impl FnMut(&[u8], u64) -> Res<Reply>) -> Res<Reply> {
     let mut off = false;
+    if d.vendor_id == TELINK && HAVIT.contains(&d.product_id) {
+        match ask(&REQUEST_HAVIT, TIMEOUT_MS) {
+            Err(e) if is_timeout(&e) => {}
+            Err(e) => return Err(e),
+            Ok(Reply::Level(r)) => return Ok(Reply::Level(r)),
+            Ok(_) => off = true, // another maker's mouse on this receiver may still answer the forms below (issue #11)
+        }
+    }
     for request in forms(d) {
         match ask(*request, TIMEOUT_MS) {
             Err(e) if is_timeout(&e) => {}
@@ -169,9 +213,11 @@ fn mouse_read(d: &LogicalDevice, ask: &mut impl FnMut(&[u8], u64) -> Res<Reply>)
 
 /// A keyboard asks in bursts (`keyboard_bursts`); a mouse asks each of its forms (`mouse_read`).
 /// `ask(request, timeout_ms)` is one exchange; `gap_ms` the wait between bursts.
-fn read_with(d: &LogicalDevice, gap_ms: u64, mut ask: impl FnMut(&[u8], u64) -> Res<Reply>) -> Res<Reading> {
+pub(super) fn read_with(d: &LogicalDevice, gap_ms: u64, mut ask: impl FnMut(&[u8], u64) -> Res<Reply>) -> Res<Reading> {
     let kind = if is_keyboard(d) { "keyboard" } else { "mouse" };
-    let reply = if kind == "keyboard" { keyboard_bursts(gap_ms, &mut ask) } else { mouse_read(d, &mut ask) };
+    // CHERRY's keyboards (MX-LP 2.1 01b7 / 01b2, PIXIU 75 01e4) take only CHERRY's own form (krisgfx9, on hardware)
+    let bursts = if d.vendor_id == CHERRY { &REQUEST_CHERRY } else { &REQUEST };
+    let reply = if kind == "keyboard" { keyboard_bursts(gap_ms, bursts, &mut ask) } else { mouse_read(d, &mut ask) };
     match reply {
         Ok(Reply::Level(r)) => Ok(r),
         Ok(Reply::Offline) => Err(format!("{kind} is off")),
@@ -212,7 +258,7 @@ mod tests {
         let mut sent = Vec::new();
         let result = read_with(d, 0, |request, _timeout_ms| {
             sent.push(request.to_vec());
-            answer(request).and_then(|f| parse_reply(&f)).ok_or_else(|| "timeout waiting for battery response".to_string())
+            answer(request).and_then(|f| parser(request)(&f)).ok_or_else(|| "timeout waiting for battery response".to_string())
         });
         (result, sent)
     }
@@ -305,7 +351,7 @@ mod tests {
         let mouse = |vendor_id| test_device(vendor_id, 0x2261, "Wireless Gaming Mouse", &[(0xff1c, 0x92)]);
         let (result, sent) = read_fake(&mouse(0x320f), telink);
         assert_eq!(result, Ok(Reading::new(93, false)));
-        assert_eq!(sent.len(), 3);
+        assert_eq!(sent.len(), 4, "the 2261 is asked the Havit MS966WB form first");
         // Akko's own receivers: a 0 still ends it
         let (result, sent) = read_fake(&mouse(0x38ee), |_| Some(vec![0x04, 0x00, 0x00, 0x1a, 0x06, 0, 0, 0, 0, 0]));
         assert_eq!(result, Err("mouse is off".into()));

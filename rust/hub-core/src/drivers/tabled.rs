@@ -7,6 +7,12 @@
 //!   `report_id` (`length` bytes, at least 65; at `length` itself when Windows refuses the padded
 //!   buffer) up to `tries` times, `wait` ms apart.
 //! - `via: FeatureInput` sends the request as a feature report, then reads input reports.
+//! - `via: Listen` asks nothing: the newest report the device sent by itself since the last read, else
+//!   one that comes within `timeout_ms`.
+//! - `optional`: the step may stay unanswered or be refused: what the other steps read still counts, and
+//!   an "off" it answers after the level is known doesn't undo that level.
+//! - `again_ms`: ask again that often while it waits for the answer.
+//! - `silent_is_off`: no answer means the device is off, so no other collection is asked for it.
 //! - `no_reply` writes the request and waits `wait` ms: a setup frame with nothing to read.
 //! - `request` may be dynamic, for a frame that changes every time (a sequence number).
 //! - `report_ids`: report ids to put in the request's first byte, tried in turn while Windows
@@ -16,7 +22,7 @@
 //!
 //! An entry's `fallback_steps` run when its steps got no answer at all: a second framing for a
 //! device whose sources disagree. With `fallback_on_refusal` they also run when Windows refuses the
-//! request ("Cannot write"), e.g. a report id the collection doesn't have.
+//! request ("Cannot write", or "could not send feature report"), e.g. a report id the collection doesn't have.
 //!
 //! The engine talks to the device through [`HidPort`], which [`Hid`] implements, so the tests can
 //! run it against a scripted device (test/tabled.test.js does the same with a fake node-hid).
@@ -47,6 +53,10 @@ pub trait HidPort {
     /// Everything that arrived since the last poll, oldest first.
     fn read_queued(&mut self, path: &CStr) -> Res<Vec<Vec<u8>>>;
     fn write(&mut self, path: &CStr, bytes: &[u8]) -> Res<usize>;
+    /// The same, but a refused write leaves the handle open, with what is waiting on it.
+    fn write_keeping_handle(&mut self, path: &CStr, bytes: &[u8]) -> Res<usize> {
+        self.write(path, bytes)
+    }
     fn get_feature_report(&mut self, path: &CStr, report_id: u8, length: usize) -> Res<Vec<u8>>;
     fn send_feature_report(&mut self, path: &CStr, bytes: &[u8]) -> Res<()>;
 }
@@ -63,6 +73,9 @@ impl HidPort for Hid {
     }
     fn write(&mut self, path: &CStr, bytes: &[u8]) -> Res<usize> {
         Hid::write(self, path, bytes)
+    }
+    fn write_keeping_handle(&mut self, path: &CStr, bytes: &[u8]) -> Res<usize> {
+        Hid::write_keeping_handle(self, path, bytes)
     }
     fn get_feature_report(&mut self, path: &CStr, report_id: u8, length: usize) -> Res<Vec<u8>> {
         Hid::get_feature_report(self, path, report_id, length)
@@ -115,6 +128,12 @@ fn refused(message: &str) -> bool {
     message.to_ascii_lowercase().contains("cannot write")
 }
 
+/// JS `REFUSED`: a write or a feature report Windows didn't take, in node-hid's words.
+fn refused_any(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    ["cannot write", "could not send feature report", "could not get feature report"].iter().any(|words| message.contains(words))
+}
+
 /// JS `/^timeout/.test(message)`.
 fn timed_out(message: &str) -> bool {
     message.starts_with("timeout")
@@ -147,19 +166,37 @@ fn listen<P: HidPort + ?Sized>(hid: &mut P, path: &CStr, accept: &mut dyn FnMut(
     Err(TIMEOUT.to_string())
 }
 
-/// exchange.js `exchange(channel, request, accept, timeoutMs)` over a [`HidPort`] (the same steps
-/// as drivers/exchange.rs `exchange`): drain stale reports, write `request`, then listen.
+/// exchange.js `exchange(channel, request, accept, timeoutMs, againMs)` over a [`HidPort`] (the same steps
+/// as drivers/exchange.rs `exchange`): drain stale reports, write `request`, then listen, asking again
+/// every `again_ms`.
 fn exchange<P: HidPort + ?Sized>(
     hid: &mut P,
     path: &CStr,
     request: &[u8],
     accept: &mut dyn FnMut(&[u8]) -> Option<Part>,
     timeout_ms: u64,
+    again_ms: Option<u64>,
 ) -> Res<Part> {
     hid.acquire(path)?;
     hid.read_queued(path)?; // a late reply to an old request is stale
     hid.write(path, request)?;
-    listen(hid, path, accept, timeout_ms)
+    let Some(again) = again_ms.map(Duration::from_millis) else { return listen(hid, path, accept, timeout_ms) };
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut asked = Instant::now();
+    while Instant::now() < deadline {
+        if asked.elapsed() >= again {
+            asked = Instant::now();
+            hid.write(path, request)?;
+        }
+        let frame = hid.read(path, READ_SLICE_MS)?;
+        if frame.is_empty() {
+            continue;
+        }
+        if let Some(result) = accept(&frame) {
+            return Ok(result);
+        }
+    }
+    Err(TIMEOUT.to_string())
 }
 
 /// tabled.js `featureRead`: send the request (if any) as a feature report, then read feature report
@@ -253,7 +290,7 @@ fn exchange_trying_ids<P: HidPort + ?Sized>(
     let tail = request.get(1..).unwrap_or_default();
     for (i, &id) in ids.iter().enumerate() {
         let framed: Vec<u8> = std::iter::once(id).chain(tail.iter().copied()).collect();
-        match exchange(hid, path, &framed, accept, step.timeout_ms.unwrap_or(EXCHANGE_TIMEOUT_MS)) {
+        match exchange(hid, path, &framed, accept, step.timeout_ms.unwrap_or(EXCHANGE_TIMEOUT_MS), None) {
             Ok(result) => {
                 lock(&TAKEN_REPORT_ID).insert(path.to_owned(), id);
                 return Ok(result);
@@ -270,6 +307,21 @@ fn exchange_trying_ids<P: HidPort + ?Sized>(
         }
     }
     Err("Cannot write: no report id was taken".into())
+}
+
+/// tabled.js `WAITING`: not a failure, the device sends its level now and then.
+pub const WAITING: &str = "waiting for the device to send its level";
+
+/// tabled.js `listen`: the newest usable report that queued up since the last read, else one that comes
+/// within `timeoutMs`.
+fn listen_only<P: HidPort + ?Sized>(hid: &mut P, path: &CStr, step: &Step, accept: &mut dyn FnMut(&[u8]) -> Option<Part>) -> Res<Part> {
+    hid.acquire(path)?;
+    let queued = hid.read_queued(path)?.iter().filter_map(|f| accept(f)).last();
+    if let Some(newest) = queued {
+        return Ok(newest);
+    }
+    let timeout_ms = step.timeout_ms.filter(|&t| t != 0).unwrap_or(EXCHANGE_TIMEOUT_MS);
+    listen(hid, path, accept, timeout_ms).map_err(|e| if timed_out(&e) { WAITING.to_string() } else { e })
 }
 
 /// tabled.js `runStep`: one step on one collection. The parser sees the reading so far; the
@@ -291,6 +343,7 @@ pub fn run_step<P: HidPort + ?Sized>(hid: &mut P, channel: &Channel, step: &Step
     match step.via {
         Via::Feature => return feature_read(hid, channel, step, request.as_deref(), reading, &mut accept),
         Via::FeatureInput => return feature_then_input(hid, channel, step, request.as_deref(), &mut accept),
+        Via::Listen => return listen_only(hid, channel.path.as_c_str(), step, &mut accept),
         Via::Exchange => {}
     }
     let request = request.unwrap_or_default();
@@ -304,21 +357,26 @@ pub fn run_step<P: HidPort + ?Sized>(hid: &mut P, channel: &Channel, step: &Step
         sleep_ms(step.wait_ms.unwrap_or(50));
         return Ok(Part::empty());
     }
-    exchange(hid, path, &request, &mut accept, step.timeout_ms.unwrap_or(EXCHANGE_TIMEOUT_MS))
+    exchange(hid, path, &request, &mut accept, step.timeout_ms.unwrap_or(EXCHANGE_TIMEOUT_MS), step.again_ms)
 }
 
 /// tabled.js `runSteps`: the steps in order, each one's fields merged into the reading. An OFFLINE
 /// answer is "<kind> is off"; steps that never gave a level are "waiting for device to report".
-/// An `optional` step may stay unanswered or be refused; its "off" still counts.
+/// An `optional` step may stay unanswered or be refused; its "off" counts only while there is no level.
 /// A step may pass something to the next (a `_` key); it isn't part of the reading.
 pub fn run_steps<P: HidPort + ?Sized>(hid: &mut P, channel: &Channel, entry: &Entry, steps: &[Step], product_id: u16) -> Res<Reading> {
     let mut reading = Partial::default();
     for step in steps {
+        if step.off_if.is_some_and(|key| reading.scratch_value(key).is_some()) {
+            return Err(format!("{} is off", entry.kind));
+        }
         let part = match run_step(hid, channel, step, product_id, &reading) {
+            Err(e) if step.silent_is_off && timed_out(&e) => return Err(format!("{} is off", entry.kind)),
             Ok(Part::Fail(_)) | Err(_) if step.optional => Part::empty(),
             part => part?,
         };
         match part {
+            Part::Offline if step.optional && reading.capacity.is_some() => {}
             Part::Offline => return Err(format!("{} is off", entry.kind)),
             Part::Fail(message) => return Err(message),
             Part::Fields(fields) => reading.merge(&fields),
@@ -329,12 +387,15 @@ pub fn run_steps<P: HidPort + ?Sized>(hid: &mut P, channel: &Channel, entry: &En
 }
 
 /// tabled.js `readChannel`: the steps, then the fallback steps when they got no answer at all
-/// (a timeout), or with `fallback_on_refusal` when Windows refused the write.
+/// (a timeout), or with `fallback_on_refusal` when Windows refused the request.
 fn read_channel<P: HidPort + ?Sized>(hid: &mut P, channel: &Channel, entry: &Entry, product_id: u16) -> Res<Reading> {
+    if let Some((_, own)) = entry.steps_on.iter().find(|(page, _)| *page == channel.usage_page) {
+        return run_steps(hid, channel, entry, own, product_id); // a collection the maker reads another way
+    }
     match run_steps(hid, channel, entry, &entry.steps, product_id) {
         Ok(reading) => Ok(reading),
         Err(e) => {
-            let was_refused = entry.fallback_on_refusal && refused(&e);
+            let was_refused = entry.fallback_on_refusal && refused_any(&e);
             match &entry.fallback_steps {
                 Some(fallback) if was_refused || timed_out(&e) => run_steps(hid, channel, entry, fallback, product_id),
                 _ => Err(e),
@@ -627,6 +688,116 @@ mod tests {
         assert_eq!(dev.features_sent.len(), 4, "each round is asked again at the report's own size");
         // A keyboard id of the same maker is not read.
         assert!(table::find(&crate::device::test_device(0xb6a4, 0x4101, "", &[(0xff01, 1)])).is_none());
+    }
+
+    // test/check-1228.test.js 'YXT mice: on the cable the link byte is 0 and does not mean off (frames of a GB-WM18W)'
+    // and 'YXT mice: on the receiver a link byte of 0 is still off, whatever the product id'
+    #[test]
+    fn yxt_mice_on_the_cable_the_link_byte_is_0_and_does_not_mean_off() {
+        let entry = |id: u16| table::find(&device(0xb6a4, id, "", &[(0xff01, 1, 0, "a")])).expect("a YXT entry");
+        let answer = |link: u8, level: u8| pad(&[0x06, 0, 0, 0x81, 1, 0, 0, 0, 3, link, level, 0x03], 41);
+        let p = Partial::default();
+        for step in [&entry(0x4000).steps[0], &entry(0x4000).fallback_steps.as_ref().unwrap()[0], &entry(0x40a0).steps[0]] {
+            assert_eq!((step.parse)(&answer(0, 0xe4), 0x4000, &p), Some(Part::new(100, true)));
+            assert_eq!((step.parse)(&yxt_request(0), 0x4000, &p), None, "our own question read back");
+            assert_eq!((step.parse)(&pad(&[0x06], 41), 0x4000, &p), None, "asleep: an empty report");
+        }
+        let receiver = &entry(0x4001).steps[0];
+        assert_eq!((receiver.parse)(&answer(0, 0xe4), 0x4001, &p), Some(OFFLINE));
+        assert_eq!((receiver.parse)(&answer(1, 0x64), 0x4001, &p), Some(Part::new(100, false)));
+        assert_eq!((receiver.parse)(&answer(1, 0xe4), 0x4001, &p), Some(Part::new(100, true)));
+        // and through the app's own read
+        let mut dev = Fake { features: VecDeque::from([answer(0, 0xe4)]), ..Default::default() };
+        let reading = read_battery(&mut dev, &device(0xb6a4, 0x4000, "", &[(0xff01, 1, 0, "a")])).unwrap();
+        assert_eq!((reading.capacity, reading.charging), (100, Some(true)));
+    }
+
+    // test/check-1226.test.js 'the CY receiver b832:0011 (FURYCUBE G11): YXT's question with 10 at byte 2 (#640)'
+    #[test]
+    fn the_cy_receiver_b832_0011_is_asked_yxts_question_with_10_at_byte_2_640() {
+        let d = device(0xb832, 0x0011, "Wireless Receiver", &[(0xff00, 1, 0, "a"), (0xff01, 1, 0, "b")]);
+        let entry = table::find(&d).expect("the CY receiver's entry");
+        assert_eq!(paths(&channels_for(&d, entry.channel.as_deref())), ["b"]);
+        let reply = |link: u8, level: u8, two: u8| pad(&[0x06, 0, two, 0x81, 1, 0, 0, 0, 3, link, level, 0x08], 41);
+        let read = |answer: Vec<u8>| {
+            let mut dev = Fake { features: VecDeque::from([answer]), ..Default::default() };
+            let reading = read_battery(&mut dev, &d);
+            (reading.map(|r| (r.capacity, r.charging)), dev)
+        };
+        let (reading, dev) = read(reply(1, 0x1f, 0x10));
+        assert_eq!(reading, Ok((31, Some(false))), "the captured answer");
+        let question = dev.features_sent[0].clone();
+        assert_eq!((question.len(), &question[..4], &question[5..9]), (41, &[6, 0, 0x10, 0x81][..], &[0, 0, 0, 3][..]));
+        assert_eq!(read(reply(1, 0x9f, 0x10)).0, Ok((31, Some(true))));
+        assert_eq!(read(reply(0, 0x1f, 0x10)).0, Err("mouse is off".to_string()));
+        // another selector's answer, our own question read back, and asleep: an empty report
+        let parse = |f: &[u8]| (entry.steps[0].parse)(f, 0x0011, &Partial::default());
+        assert_eq!(parse(&reply(1, 0x1f, 0x00)), None);
+        assert_eq!(parse(&question), None);
+        assert_eq!(parse(&pad(&[0x06], 41)), None);
+        assert!(crate::unconfirmed::IDS.contains(&"b832:0011"));
+        // YXT's own mice are still asked with 00 there: fantech_wg9rd_is_asked_as_yxts_own_web_driver_asks_it_593
+    }
+
+    /// test/check-1226.test.js's receiver 25a7:2420: what it gives back for FD and for FB (none: all zeros).
+    fn read_2420(fd: &[u8], fb: &[u8]) -> (Res<(u8, Option<bool>)>, Vec<u8>) {
+        struct Receiver<'a> {
+            fd: &'a [u8],
+            fb: &'a [u8],
+            asked: Vec<u8>,
+        }
+        impl HidPort for Receiver<'_> {
+            fn acquire(&mut self, _: &CStr) -> Res<()> {
+                Ok(())
+            }
+            fn read(&mut self, _: &CStr, _: i32) -> Res<Vec<u8>> {
+                Ok(Vec::new())
+            }
+            fn read_queued(&mut self, _: &CStr) -> Res<Vec<Vec<u8>>> {
+                Ok(Vec::new())
+            }
+            fn write(&mut self, _: &CStr, bytes: &[u8]) -> Res<usize> {
+                Ok(bytes.len())
+            }
+            fn get_feature_report(&mut self, _: &CStr, _: u8, _: usize) -> Res<Vec<u8>> {
+                let answer = if self.asked.last() == Some(&0xfd) { self.fd } else { self.fb };
+                Ok(pad(&[&[0], answer].concat(), 65))
+            }
+            fn send_feature_report(&mut self, _: &CStr, bytes: &[u8]) -> Res<()> {
+                self.asked.push(bytes[1]);
+                Ok(())
+            }
+        }
+        let d = device(0x25a7, 0x2420, "2.4G Wireless Device", &[(1, 6, 0, "akko-1226")]);
+        let mut port = Receiver { fd, fb, asked: Vec::new() };
+        let reading = read_battery(&mut port, &d).map(|r| (r.capacity, r.charging));
+        (reading, port.asked)
+    }
+
+    // test/check-1226.test.js 'ROYALAXE on 25a7:2420: FB alone when FD gets no answer, with the frames an R87 gave (#642)'
+    #[test]
+    fn royalaxe_on_25a7_2420_fb_alone_when_fd_gets_no_answer_642() {
+        let (awake, asked) = read_2420(&[], &[0x01, 0x5a, 0x00, 0x01, 0x00, 0x01]);
+        assert_eq!(awake, Ok((90, Some(false))));
+        assert_eq!((asked.first(), asked.last()), (Some(&0xfd), Some(&0xfb)));
+        assert_eq!(read_2420(&[], &[0x01, 0x5f, 0x01, 0x01, 0x00, 0x01]).0, Ok((95, Some(true))));
+        assert_eq!(read_2420(&[], &[0x00, 0x55, 0x00, 0x00, 0x00, 0x00]).0, Err("keyboard is off".into()));
+        for silent in [&[][..], &[0x01, 0x5a, 0x00, 0x01, 0x00, 0x00]] {
+            // all zeros is no answer, not 0 %; and another firmware's tail
+            let err = read_2420(&[], silent).0.unwrap_err();
+            assert!(err.contains("not answering"), "{err}");
+        }
+    }
+
+    // test/check-1226.test.js 'Akko on 25a7:2420: a resting keyboard is off or asleep, not "not answering" (measured frames)'
+    #[test]
+    fn akko_on_25a7_2420_a_resting_keyboard_is_off_not_silent() {
+        let akko = [0xaa, 0x55, 0x01];
+        assert_eq!(read_2420(&akko, &[0x01, 0x3a, 0x00, 0x01]).0, Ok((58, Some(false))));
+        assert_eq!(read_2420(&akko, &[0x01, 0x3d, 0x01, 0x01]).0, Err("keyboard is off".into()));
+        assert_eq!(read_2420(&akko, &[0x00, 0x3d, 0x01, 0x00]).0, Err("keyboard is off".into()));
+        let err = read_2420(&akko, &[0xfb]).0.unwrap_err(); // our own question handed back
+        assert!(err.contains("not answering"), "{err}");
     }
 
     #[test]

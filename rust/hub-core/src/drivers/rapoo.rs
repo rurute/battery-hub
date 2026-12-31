@@ -61,7 +61,43 @@ const PRODUCTS: [u16; 13] = [0x1413, 0x1414, 0x1417, 0x14a1, 0x14a9, 0x4613, 0x4
 /// Telink receivers (1870-1876, 186c: ff00:000e control, ffef update), and AHUB only listens there for
 /// BB B0. It has no ff00:0002, so it is heard on ff00:000e, and nothing is written to it. Not
 /// confirmed. (upgrade-electron 5b32f6e)
+/// 3.0 adds OLD_VT and ON_CONTROL.
 const LISTEN_ONLY: [u16; 5] = [0x186a, 0x1205, 0x1905, 0x1906, 0x187b];
+/// 3.0: the rest of Rapoo's VT mice, receivers and cables, from the list in its AHUB web driver (hid.rapoo.cn, all
+/// on ff00:0002 with report 7; the parse is confirmed on the ids above), and the RT mice, whose bytes are the
+/// same. (upgrade-electron a0ac74d)
+#[rustfmt::skip]
+const VT_LIST: [u16; 141] = [
+    0x1b17, 0x1b18, 0x1b19, 0x1b12, 0x1b13, 0x1b0c, 0x1b0d, 0x1b14, 0x1b0e, 0x1b0f, 0x1b15, 0x1b10, 0x1b11, 0x14a2, 0x1b0a, 0x1b09,
+    0x1b04, 0x1b06, 0x1b07, 0x1b03, 0x1b05, 0x1b02, 0x1b0b, 0x1b08, 0x1b01, 0x1475, 0x1476, 0x146d, 0x146e, 0x1477, 0x1470, 0x1471,
+    0x1478, 0x1473, 0x1474, 0x144a, 0x144b, 0x14a5, 0x14a6, 0x14a7, 0x14a8, 0x14aa, 0x14a4, 0x146a, 0x1468, 0x145d, 0x1462, 0x1464,
+    0x145b, 0x1460, 0x1459, 0x146c, 0x1466, 0x1453, 0x1410, 0x1420, 0x1415, 0x1444, 0x1422, 0x1423, 0x1412, 0x1411, 0x1421, 0x1451,
+    0x1452, 0x1416, 0x1418, 0x1b20, 0x1b21, 0x1b24, 0x4b17, 0x4b18, 0x4b19, 0x4b12, 0x4b13, 0x4b0c, 0x4b0d, 0x4b14, 0x4b0e, 0x4b0f,
+    0x4b15, 0x4b10, 0x4b11, 0x46a2, 0x4b0a, 0x4b09, 0x4b04, 0x4b06, 0x4b07, 0x4b03, 0x4b05, 0x4b02, 0x4b0b, 0x4b08, 0x4b01, 0x4675,
+    0x4676, 0x466d, 0x466e, 0x4677, 0x4670, 0x4671, 0x4678, 0x4673, 0x4674, 0x464a, 0x464b, 0x46a5, 0x46a6, 0x46a7, 0x46a8, 0x46aa,
+    0x46a4, 0x466a, 0x4668, 0x465d, 0x4662, 0x4664, 0x465b, 0x4660, 0x4659, 0x466c, 0x4666, 0x4653, 0x4610, 0x4620, 0x4615, 0x4644,
+    0x4622, 0x4623, 0x4612, 0x4611, 0x4621, 0x4651, 0x4652, 0x4616, 0x4618, 0x4b20, 0x4b21, 0x4617, 0x46a9,
+];
+/// Older VT mice that send BB frames by themselves (krisgfx9 read 185a, 1200, 1233 and 4433): VT9 PRO 1K, VT9 Air,
+/// VT3 Pro, VT3 Pro Max, VT1 Pro Max. Only listened to.
+const OLD_VT: [u16; 7] = [0x185a, 0x1200, 0x1215, 0x4415, 0x1244, 0x1233, 0x4433];
+/// The MT550-MT770L office mice, which send on ff00:000e. Only listened to, and rare pushers.
+const MT_ON_CONTROL: [u16; 14] = [
+    0x4506, 0x1874, 0x4504, 0x1872, 0x4507, 0x1876, 0x4500, 0x1870, 0x4503, 0x1871, 0x4520, 0x186c, 0x4c00, 0x1c00,
+];
+/// More V700DIY / A83 Air keyboards on ff00:000e. Only listened to.
+const KEYBOARDS_ON_CONTROL: [u16; 6] = [0x1907, 0x1924, 0x4805, 0x4806, 0x4807, 0x4824];
+
+/// rapoo.js `ON_CONTROL`.
+fn on_control(product_id: u16) -> bool {
+    MT_ON_CONTROL.contains(&product_id) || KEYBOARDS_ON_CONTROL.contains(&product_id)
+}
+
+/// Listened to only, and for longer: OLD_VT and ON_CONTROL.
+fn only_pushes(product_id: u16) -> bool {
+    OLD_VT.contains(&product_id) || on_control(product_id)
+}
+
 pub const UNLOCK: [u8; 33] = {
     let mut u = [0u8; 33];
     u[0] = 0x06;
@@ -95,7 +131,7 @@ const STATUS_ON_CONTROL: [u16; 1] = [0x187b];
 
 fn status_channel(d: &LogicalDevice) -> Option<&Channel> {
     d.channels.iter().find(|c| c.usage_page == 0xff00 && c.usage == 0x02).or_else(|| {
-        if STATUS_ON_CONTROL.contains(&d.product_id) {
+        if STATUS_ON_CONTROL.contains(&d.product_id) || on_control(d.product_id) {
             d.channels.iter().find(|c| c.usage_page == 0xff00 && c.usage == 0x0e)
         } else {
             None
@@ -231,7 +267,7 @@ pub fn parse_status(f: &[u8]) -> Option<Reading> {
 }
 
 fn listen_for(product_id: u16) -> Duration {
-    if SLOW_PUSHERS.contains(&product_id) {
+    if SLOW_PUSHERS.contains(&product_id) || only_pushes(product_id) {
         SLOW_TIMEOUT
     } else {
         TIMEOUT
@@ -244,7 +280,9 @@ impl Driver for Rapoo {
     }
 
     fn matches(&self, d: &LogicalDevice) -> bool {
-        d.vendor_id == VENDOR && PRODUCTS.contains(&d.product_id) && status_channel(d).is_some()
+        d.vendor_id == VENDOR
+            && (PRODUCTS.contains(&d.product_id) || VT_LIST.contains(&d.product_id) || only_pushes(d.product_id))
+            && status_channel(d).is_some()
     }
 
     /// hid-client.js SLOW_DRIVERS: the VT3 MAX is listened to for up to 10.5 s.
@@ -273,7 +311,7 @@ impl Driver for Rapoo {
         if let Some(r) = queued {
             return Ok(r);
         }
-        let command = if LISTEN_ONLY.contains(&d.product_id) { None } else { command_channel(d) };
+        let command = if LISTEN_ONLY.contains(&d.product_id) || only_pushes(d.product_id) { None } else { command_channel(d) };
         if let Some(c) = command {
             hid.acquire(c.path.as_c_str())?;
         }
@@ -291,7 +329,7 @@ impl Driver for Rapoo {
                 return Ok(r);
             }
         }
-        if RARE_PUSHERS.contains(&d.product_id) {
+        if RARE_PUSHERS.contains(&d.product_id) || OLD_VT.contains(&d.product_id) || MT_ON_CONTROL.contains(&d.product_id) {
             return Err(WAITING.into());
         }
         Err("mouse is not answering".into())

@@ -3,7 +3,7 @@
 //! of `...asusMice()` sit where the JS spreads them).
 
 use super::helpers::*;
-use super::{re, Entry, Fields, Part, Partial, Rule, Step, Via};
+use super::{re, Entry, Fields, Part, Partial, Request, Rule, Step, Via};
 
 /// JBL Quantum's read-only feature report 0x68: 1 = headset on, else off.
 /// EVGA X20 (issue #518), as EVGA Unleash RGB 1.0.28.0 reads it (EDispNetLib.dll
@@ -90,6 +90,12 @@ fn dareu_tg_battery(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Pa
     Some(Part::new(g[7], charging))
 }
 
+/// table.js `dareuTg`: the TG battery question with report id `report_id`, to `target` (10 the first slot
+/// of a receiver, 00 the device on its cable).
+fn dareu_tg(report_id: u8, target: u8) -> Step {
+    Step::feature(report_id, 65, dareu_tg_battery).with_request(pad(&[report_id, target, 0x04, 0x07, 0x80], 65)).with_wait(50).with_tries(6)
+}
+
 /// table.js `akkoData`: Akko's 2.4G keyboard receiver (the Akko entry): feature report 0 comes back
 /// with the report-id byte first; Akko's own byte numbers start after it.
 fn akko_data(f: &[u8]) -> &[u8] {
@@ -106,16 +112,53 @@ fn akko_mode(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
     (g.len() >= 2 && g[0] == 0xaa && g[1] == 0x55).then(Part::empty)
 }
 
-/// table.js `akkoBattery`: <1 = can read> <level> <0 = online>; no charging flag.
+/// table.js `akkoBattery`: <1 = can read> <level> <0 = online> <can write>; no charging flag.
 fn akko_battery(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
     let g = akko_data(f);
-    if g.len() < 3 || g[0] != 1 {
+    if g.len() < 4 || g[0] > 1 || !(1..=100).contains(&g[1]) || g[2] > 1 || g[3] > 1 {
         return None;
     }
-    if g[2] != 0 {
+    Some(if g[0] == 1 && g[2] == 0 { Part::new(g[1], false) } else { OFFLINE })
+}
+
+/// table.js `royalaxeBattery`: ROYALAXE's answer to the same FB: 01 <level> <charging> 01 00 01, or
+/// 00 <last level> 00 00 00 00 when it's off. (upgrade-electron 198ee81)
+fn royalaxe_battery(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
+    let g = akko_data(f);
+    if g.len() < 6 || !(1..=100).contains(&g[1]) || g[2] > 1 {
+        return None;
+    }
+    if g[0] == 0 {
         return Some(OFFLINE);
     }
-    (1..=100).contains(&g[1]).then(|| Part::new(g[1], false))
+    (g[0] == 1 && g[3..6] == [1, 0, 1]).then(|| Part::new(g[1], g[2] == 1))
+}
+
+/// table.js `shinetekBattery`: Shinetek's status answer (the keyboards on 1a2c:8fff): AA 55 CC 33 0E <level>
+/// <link: 0 none, 1 2.4G, 3 cable> <1 charging>. (upgrade-electron 76ab606)
+fn shinetek_battery(f: &[u8], wired: bool) -> Option<Part> {
+    if f.len() < 8 || f[..5] != [0xaa, 0x55, 0xcc, 0x33, 0x0e] {
+        return None;
+    }
+    if f[6] == 0 {
+        return if wired { None } else { Some(OFFLINE) };
+    }
+    if f[6] > 3 || !(1..=100).contains(&f[5]) {
+        return None; // FF: a moment without a level, as the cable goes in or out
+    }
+    Some(if f[7] == 1 { Part::new(f[5], true) } else { Part::level(f[5]) })
+}
+
+/// One of the Shinetek keyboard entries.
+fn shinetek(name: &str, product_ids: &[u16], wired: bool) -> Entry {
+    Entry {
+        family: Some("Shinetek keyboard".into()),
+        many_models: true,
+        wired,
+        channel: Some(vec![Rule::page(0xff02).usage(0x02)]),
+        steps: vec![Step::new(pad(&[0x00, 0xaa, 0x55, 0xcc, 0x33, 0x0e], 65), move |f, _, _| shinetek_battery(f, wired))],
+        ..Entry::new(name, "keyboard", 0x1a2c, product_ids)
+    }
 }
 
 /// table.js `atkEvisionReply`: ATK HUB's EVISION_V2 keyboard replies (the YOGO 75 PRO entry): AA,
@@ -125,7 +168,7 @@ fn atk_evision_reply(f: &[u8], code: u8) -> bool {
 }
 
 /// table.js `pmoReply`: PMO's SDK replies (KRUX Drox): AA <cmd> echoed, 55 at byte 7 when done.
-fn pmo_reply(f: &[u8], cmd: u8) -> bool {
+pub(super) fn pmo_reply(f: &[u8], cmd: u8) -> bool {
     f.len() >= 9 && f[0] == 0xaa && f[1] == cmd && f[7] == 0x55
 }
 
@@ -143,7 +186,7 @@ fn pmo_steps() -> Vec<Step> {
 }
 
 /// table.js `atkEvisionStart`: the start (AA 10) reply; an error means the keyboard isn't there.
-fn atk_evision_start(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
+pub(super) fn atk_evision_start(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
     if !atk_evision_reply(f, 0x01) {
         None
     } else if f[2] == 0xff {
@@ -155,7 +198,7 @@ fn atk_evision_start(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<P
 
 /// table.js `atkEvisionPower`: the power_info (AA 30) reply: level at byte 8 (capped at 100), byte 9
 /// = 2 charging; level 0 while not charging is off.
-fn atk_evision_power(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
+pub(super) fn atk_evision_power(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
     if !atk_evision_reply(f, 0x02) {
         return None;
     }
@@ -169,19 +212,50 @@ fn atk_evision_power(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<P
     Some(if f[8] == 0 { Part::charging(charging) } else { Part::new(f[8].min(100), charging) })
 }
 
+/// table.js `KEYCHRON_1K`: Keychron's 1K mouse question (see the Keychron Link entry), at the report's real
+/// length and at the short one. (upgrade-electron 584ef59)
+fn keychron_1k() -> Vec<Step> {
+    let step = |length| {
+        Step::feature(0x51, length, |f, _, _| {
+            if f.len() < 13 || f[0] != 0x51 || f[1] != 0x06 {
+                None
+            } else {
+                level_in(f[11], f[12] & 3 != 0)
+            }
+        })
+        .with_request(pad(&[0x51, 0x06], 21))
+        .with_wait(200)
+        .with_tries(4)
+    };
+    let unless_read = |r: &Partial| r.capacity.is_none().then(|| pad(&[0x51, 0x06], 21));
+    vec![step(1001).optional(), Step { request: Request::Skippable(Box::new(unless_read)), ..step(21) }]
+}
+
 /// The Redragon M690 PRO's feature report 5 (8 bytes), sent then read back.
 pub(super) fn m690_step(request: Vec<u8>, parse: impl Fn(&[u8], u16, &Partial) -> Option<Part> + Send + Sync + 'static) -> Step {
     Step::feature(0x05, 8, parse).with_request(request).with_wait(30).with_tries(3)
 }
 
-/// G-Wolves' getOldBattery reply: A1 02 8F .. <charging> <level>, with or without a byte before it.
+/// G-Wolves' getOldBattery reply: A1 02 8F .. <charging> <level>, with or without a byte before it; A0 in
+/// its place: the mouse is asleep.
 fn g_wolves_old_battery(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
-    let i = (0..3).find(|&o| f.get(o) == Some(&0xa1) && f.get(o + 1) == Some(&0x02) && f.get(o + 2) == Some(&0x8f))?;
+    let at = |first: u8| (0..3).find(|&o| f.get(o..o + 3) == Some(&[first, 0x02, 0x8f]));
+    let Some(i) = at(0xa1) else { return at(0xa0).map(|_| OFFLINE) };
     if f.len() < i + 6 {
         return None;
     }
     let level = f[i + 5];
     (1..=100).contains(&level).then(|| Part::new(level, f[i + 4] == 1))
+}
+
+/// table.js `gwolvesOld`: getOldBattery over the receiver (link 1) or the cable (0).
+pub(super) fn g_wolves_old_step(link: u8) -> Step {
+    Step::feature(0x00, 65, g_wolves_old_battery).with_request(pad(&[0x00, 0x00, 0x02, 0x8f, link], 65)).with_wait(50).with_tries(4)
+}
+
+/// table.js `gwolvesNew`: getBatPer.
+pub(super) fn g_wolves_new_step() -> Step {
+    Step::feature(0x00, 65, g_wolves_bat_per).with_request(pad(&[0x00, 0x00, 0x00, 0x02, 0x02, 0x00, 0x83], 65)).with_wait(100).with_tries(4)
 }
 
 /// A G-Wolves old-protocol mouse (the VUK, the HTX Mini) on its receiver (link 1) or its cable
@@ -192,7 +266,7 @@ fn g_wolves_old(family: &str, product_ids: &[u16], link: u8, wired: bool) -> Ent
         family: Some(family.into()),
         wired,
         channel: Some(vec![Rule::page(0xffff)]),
-        steps: vec![Step::feature(0x00, 65, g_wolves_old_battery).with_request(pad(&[0x00, 0x00, 0x02, 0x8f, link], 65)).with_wait(50).with_tries(4)],
+        steps: vec![g_wolves_old_step(link)],
         ..Entry::new(&name, "mouse", 0x33e4, product_ids)
     }
 }
@@ -214,12 +288,41 @@ fn g_wolves_new(name: &str, product_id: u16, wired: bool, family: Option<&str>) 
         family: family.map(Into::into),
         wired,
         channel: Some(vec![Rule::page(0xffff)]),
-        steps: vec![Step::feature(0x00, 65, g_wolves_bat_per)
-            .with_request(pad(&[0x00, 0x00, 0x00, 0x02, 0x02, 0x00, 0x83], 65))
-            .with_wait(100)
-            .with_tries(4)],
+        steps: vec![g_wolves_new_step()],
         ..Entry::new(name, "mouse", 0x33e4, &[product_id])
     }
+}
+
+/// Pwnage mice (issue #629: Trinity CF on its dongle 3662:2006). Pwnage's own web hub
+/// (pwnage.com/pages/drivers-hub, hub-3.5.5.min.js, read 2026-12-25) lists each mouse's cable and dongle id and
+/// reads all five with one question: feature report 0 of 64 bytes, answered A1 with bytes 4 and 5 repeated; A0 =
+/// busy or no mouse, asked again. The bytes are the G-Wolves ones: renanleonel (windows-taskbar-battery
+/// pwnage.rs) caught A1 00 02 02 00 83 00 58 on 2006 while the hub showed 88 %, .. 01 49 on the cable 2005 (73 %,
+/// charging) and A0 with the mouse off. It is the 0xFFFF collection without a usage, not 0xFFFF/0x0001. The
+/// Symm 3 is a CompX mouse (kysona.rs). Not confirmed here. (upgrade-electron 00ad686)
+const PWNAGE: [(&str, u16, u16); 5] = [
+    ("StormBreaker V2", 0x2002, 0x2001),
+    ("StormBreaker Max CF", 0x2004, 0x2003),
+    ("Trinity CF", 0x2006, 0x2005),
+    ("StormBreaker V3", 0x2008, 0x2007),
+    ("Vanta", 0x200a, 0x200b),
+];
+
+/// [`PWNAGE`]: each mouse on its dongle, then on its cable.
+fn pwnage() -> impl Iterator<Item = Entry> {
+    PWNAGE.into_iter().flat_map(|(model, dongle, cable)| {
+        [(dongle, false), (cable, true)].map(|(id, wired)| {
+            let family = format!("Pwnage {model}");
+            let name = if wired { format!("{family} (cable)") } else { family.clone() };
+            Entry {
+                family: Some(family),
+                wired,
+                channel: Some(vec![Rule::page(0xffff).no_usage(), Rule::page(0xffff).usage(0)]),
+                steps: vec![g_wolves_new_step()],
+                ..Entry::new(&name, "mouse", 0x3662, &[id])
+            }
+        })
+    })
 }
 
 pub(super) fn entries() -> Vec<Entry> {
@@ -289,7 +392,7 @@ pub(super) fn entries() -> Vec<Entry> {
             wired: true,
             channel: Some(vec![Rule::page(0xffc0).usage(0x01).interface(3)]),
             steps: vec![Step::new(pad(&[0x00, 0x92], 65), |f, p, r| if f.len() < 2 || f[0] != 0x92 { None } else { aerox_battery(f, p, r) })],
-            ..Entry::new("SteelSeries Apex Pro TKL Wireless (cable)", "keyboard", STEELSERIES, &[0x1646, 0x1632])
+            ..Entry::new("SteelSeries Apex Pro TKL Wireless (cable)", "keyboard", STEELSERIES, &[0x1646, 0x1632, 0x1626]) // 1626: Apex Pro Mini, same base in GG's spec
         },
         // ---- Mice ----
         Entry {
@@ -337,30 +440,85 @@ pub(super) fn entries() -> Vec<Entry> {
         // driver 03; both read the same 4-byte answer. Not confirmed on hardware. (upgrade-electron 285a9fa)
         Entry {
             channel: Some(vec![Rule::page(0x000c).usage(0x01)]),
-            steps: vec![Step::feature(0x00, 65, dareu_tg_battery).with_request(pad(&[0x00, 0x10, 0x04, 0x07, 0x80], 65)).with_wait(50).with_tries(6)],
-            ..Entry::new("DAREU 2.4G receiver (TG)", "keyboard", 0x260d, &[0x0042, 0x0037])
+            steps: vec![dareu_tg(0x00, 0x10)],
+            fallback_steps: Some(vec![dareu_tg(0x0a, 0x10)]), // 0A: krisgfx9, on an EK75 Pro
+            fallback_on_refusal: true,
+            // 0112: its web driver's list
+            ..Entry::new("DAREU 2.4G receiver (TG)", "keyboard", 0x260d, &[0x0042, 0x0037, 0x0112])
         },
         // DAREU's TG mouse receiver 260D:1131 (A980 PRO, A980 PRO MAX, A950 AIR on TG firmware), read the
         // same way with report id 0x0A (ALL IN ONE get_ReportId and the web driver's FwType 1). Not
         // confirmed on hardware. (upgrade-electron 285a9fa)
         Entry {
             channel: Some(vec![Rule::page(0x000c).usage(0x01)]),
-            steps: vec![Step::feature(0x0a, 65, dareu_tg_battery).with_request(pad(&[0x0a, 0x10, 0x04, 0x07, 0x80], 65)).with_wait(50).with_tries(6)],
+            steps: vec![dareu_tg(0x0a, 0x10)],
             ..Entry::new("DAREU 2.4G mouse receiver (TG)", "mouse", 0x260d, &[0x1131])
+        },
+        // The same frame from dr.dareu.com's list: the FLEX 87's receivers, and keyboards and mice on their
+        // cable, where the target is 00 (krisgfx9 read 0046). Not confirmed on hardware.
+        Entry {
+            family: Some("DAREU 2.4G receiver (TG)".into()),
+            channel: Some(vec![Rule::page(0x000c).usage(0x01)]),
+            steps: vec![dareu_tg(0x0a, 0x10)],
+            ..Entry::new("DAREU FLEX 87 (TG)", "keyboard", 0x260d, &[0x0210, 0x0211])
+        },
+        Entry {
+            family: Some("DAREU 2.4G receiver (TG)".into()),
+            wired: true,
+            many_models: true,
+            channel: Some(vec![Rule::page(0x000c).usage(0x01)]),
+            steps: vec![dareu_tg(0x00, 0x00)],
+            fallback_steps: Some(vec![dareu_tg(0x0a, 0x00)]),
+            fallback_on_refusal: true,
+            ..Entry::new(
+                "DAREU keyboards (cable)",
+                "keyboard",
+                0x260d,
+                &[0x0030, 0x0043, 0x0046, 0x0051, 0x0056, 0x0060, 0x0070, 0x0136, 0x0161, 0x0178, 0x0206],
+            )
+        },
+        Entry {
+            family: Some("DAREU 2.4G mouse receiver (TG)".into()),
+            wired: true,
+            channel: Some(vec![Rule::page(0x000c).usage(0x01)]),
+            steps: vec![dareu_tg(0x0a, 0x00)],
+            ..Entry::new("DAREU mice (cable)", "mouse", 0x260d, &[0x1130, 0x1148, 0x1166, 0x1129, 0x1150, 0x1151, 0x1147, 0x1169])
         },
         // Akko's "2.4G Wireless Keyboard" receiver 25A7:2420 (issue #456), as Akko's own web driver reads it
         // (web.akkogear.com, read 2026-12-10: filter {type "DeviceYZW", 9639/9248, usage page 1, usage 6}, class
         // ZF, feature report 0, 64 bytes). It sends FD and reads back AA 55 (a keyboard is on 2.4G), then every
         // 2 s sends FB and reads back <1 = can read> <level> <0 = online> <can write>. It has no charging flag,
-        // and while the keyboard is away it keeps the last level. Not confirmed on hardware.
+        // and while the keyboard is away it keeps the last level: krisgfx9 (Wireless-Device-Battery-Monitor,
+        // docs/akko_keyboard_receiver.md) measured 01 3A 00 01 awake, 01 3D 01 01 idle and 00 3D 01 00 asleep.
+        // ROYALAXE keyboards come with the same receiver (R108 / Y97, issue #642: no answer with FD first). An
+        // R87's owner recorded it with FB alone (s0ng1v/Octans issue #142): 01 5A 00 01 00 01 = 90 %,
+        // 01 5F 01 01 00 01 = 95 % on the charger, 00 55 00 00 00 00 switched off, so FB is asked by itself when
+        // FD gets no AA 55. Not confirmed on hardware here. (upgrade-electron 198ee81)
         Entry {
             channel: Some(vec![Rule::page(0x0001).usage(0x06)]),
             steps: vec![
                 Step::feature(0x00, 65, akko_mode).with_request(pad(&[0x00, 0xfd], 65)).with_wait(20).with_tries(4),
                 Step::feature(0x00, 65, akko_battery).with_request(pad(&[0x00, 0xfb], 65)).with_wait(20).with_tries(4),
             ],
+            fallback_steps: Some(vec![
+                Step::feature(0x00, 65, royalaxe_battery).with_request(pad(&[0x00, 0xfb], 65)).with_wait(20).with_tries(4),
+            ]),
             ..Entry::new("Akko 2.4G receiver", "keyboard", 0x25a7, &[0x2420])
         },
+        // Keyboards on Shinetek's platform. AJAZZ's own web driver (ajazz.shinetek-ic.net,
+        // page-9c57e487fba44e27.js, read 2026-12-27) opens FF02/0002 of the shared receiver 8fff and of each
+        // cable and writes AA 55 CC 33 0E on report 0 (getDeviceStatusAndBattery). Owners' frames agree: an
+        // AK820 Max Plus on the receiver 0E 42 01 00 = 66 % (BrimDeck #613), a LANGTU T98 0E 4E 01 = 78 %, FF as
+        // the cable goes in (vigil-watt's docs), an Attack Shark X98 on 8fff (krisgfx9's semico.cpp). Byte 7
+        // stayed 0 on that T98 while it charged, so 0 there isn't taken as "not charging". Several makers'
+        // keyboards share the receiver. Its mice are asked another way that nobody has measured: left out, as are
+        // 9fff (issue #647) and 7fff (issue #374, answers nothing). Not confirmed on hardware here.
+        // (upgrade-electron 76ab606)
+        shinetek("Shinetek keyboard receiver", &[0x8fff], false),
+        shinetek("AJAZZ AK820 (cable)", &[0xa128], true),
+        shinetek("AJAZZ AK108 V2 (cable)", &[0xa143], true),
+        shinetek("AJAZZ AK820 MAX (cable)", &[0xa036, 0xa206, 0xa207, 0xa208], true),
+        shinetek("Attack Shark X98 (cable)", &[0xa034], true),
         // ATK YOGO 75 PRO keyboard on its 2.4G dongle 373B:11FF (issue #444), as ATK's own ATK HUB reads it
         // (v3.2.35, read 2026-12-09: device table "0x11ff":"yogo_75pro", EVISION_V2 keyboard controller).
         // On 0xFF60/0x61 it writes 32-byte frames AA <cmd> <offset lo> <offset hi> <length> <request code
@@ -378,7 +536,8 @@ pub(super) fn entries() -> Vec<Entry> {
                 Step::new(pad(&[0x00, 0xaa, 0x10, 0, 0, 0, 0x01, 0x00], 65), atk_evision_start),
                 Step::new(pad(&[0x00, 0xaa, 0x30, 0, 0, 0, 0x02, 0x00], 65), atk_evision_power),
             ]),
-            ..Entry::new("ATK YOGO 75 PRO (dongle)", "keyboard", 0x373b, &[0x11ff])
+            family: Some("ATK YOGO 75".into()),
+            ..Entry::new("ATK YOGO 75 PRO (dongle)", "keyboard", 0x373b, &[0x11ff, 0x1200])
         },
         // KRUX Drox keyboard on its 2.4G dongle 3299:2736 (issue #332). Krux's web driver
         // (krux.tech/drox-soft, read 2026-12-10) talks to this id in PMO's AA frames on 0xFF60/0x61: AA
@@ -405,19 +564,21 @@ pub(super) fn entries() -> Vec<Entry> {
         // GetFeature 0x51: 06 <version 2> <vid 2> <pid 2> .. <mode at 10> <level at 11> <state at 12,
         // non-zero charging>. Keychron keyboards on the Link have no battery command (Keychron's QMK
         // firmware), so they give no reading. Not confirmed on hardware. (upgrade-electron b3f42d5)
+        // The report is 1001 bytes long there, so Windows refuses a shorter read (krisgfx9, on a real M3); the short
+        // one stays as the second try. The cables of the M3, M1, M3 Mini, M2, M2 Mini, M6 and M7 take the same
+        // command. (upgrade-electron 584ef59)
         Entry {
+            family: Some("Keychron 1K mouse".into()),
             channel: Some(vec![Rule::page(0x008c).usage(0x0001)]),
-            steps: vec![Step::feature(0x51, 21, |f, _, _| {
-                if f.len() < 13 || f[0] != 0x51 || f[1] != 0x06 || !(1..=100).contains(&f[11]) {
-                    None
-                } else {
-                    Some(Part::new(f[11], f[12] & 3 != 0))
-                }
-            })
-            .with_request(pad(&[0x51, 0x06], 21))
-            .with_wait(200)
-            .with_tries(4)],
-            ..Entry::new("Keychron mouse (Keychron Link)", "mouse", 0x3434, &[0xd030])
+            steps: keychron_1k(),
+            ..Entry::new("Keychron mouse (Keychron Link)", "mouse", 0x3434, &[0xd030, 0xd031])
+        },
+        Entry {
+            family: Some("Keychron 1K mouse".into()),
+            wired: true,
+            channel: Some(vec![Rule::page(0x008c).usage(0x0001)]),
+            steps: keychron_1k(),
+            ..Entry::new("Keychron 1K mouse (cable)", "mouse", 0x3434, &[0xd033, 0xd035, 0xd036, 0xd03b, 0xd03d, 0xd03f, 0xd044])
         },
         // ATK "Waizowl" mice (ATK's web hub, class Qr; vendor driver decoded, not hardware-confirmed):
         // report 2, 0E 81 01 = get control data; byte 5 the level, 6 the state (1 charging, 2 asleep or
@@ -464,6 +625,7 @@ pub(super) fn entries() -> Vec<Entry> {
                 &[
                     0x1014, 0x1016, 0x1018, 0x101c, 0x101d, 0x4026, 0x4027, 0x4028, 0x4029, 0x402a, 0x4030, 0x4031, 0x4032,
                     0x4033, 0x4034, 0x4035, 0x4037, 0x4038, 0x403a, 0x403b, 0x403d, 0x403e, 0x4041,
+                    0x4036, 0x403c, 0x403f, 0x4040, 0x4043, // cables: R7 Ultra, K7 V2 Ultra, A7 Magnetic, K5 V2, A7 V4 Ultra+ (M HUB)
                 ],
             )
         },
@@ -505,18 +667,7 @@ pub(super) fn entries() -> Vec<Entry> {
         // gives charging.
         Entry {
             channel: Some(vec![Rule::any().interface(3)]),
-            steps: vec![
-                pulsar_fusion2(0x81, |v| {
-                    if v == 0xff {
-                        Some(OFFLINE)
-                    } else if (1..=100).contains(&v) {
-                        Some(Part::level(v))
-                    } else {
-                        None
-                    }
-                }),
-                pulsar_fusion2(0x83, |v| Some(Part::charging(v == 1))).optional(),
-            ],
+            steps: pulsar_fusion2_steps(),
             ..Entry::new(
                 "Pulsar Xlite V4, X3, Feinmann (Fusion2)",
                 "mouse",
@@ -541,15 +692,15 @@ pub(super) fn entries() -> Vec<Entry> {
             .with_tries(2)],
             ..Entry::new("Zebronics receiver", "mouse", 0x3554, &[0xfc0a])
         },
-        // Darmoshark N5 on its cable (HaloBattery #430, 63 %): the receiver's 41 00 81 01 as 01 00 81 01,
-        // so the last byte is 0x1E to keep the frame's sum at 0xA1 (the receiver 1915:0723 is on the
-        // OGM entry).
+        // Darmoshark M3 XS Pro on its cable (HaloBattery #430, 63 %, which calls it the N5; Darmoshark's own list
+        // says M3 XS Pro): the receiver's 41 00 81 01 as 01 00 81 01,
+        // so the last byte is 0x1E to keep the frame's sum at 0xA1 (the receiver 1915:0723: devices2.rs).
         Entry {
             family: Some("Darmoshark".into()),
             wired: true,
             channel: Some(vec![Rule::page(0xff0a).usage(0x01)]),
             steps: vec![Step::new(nordic_request(0x01, 0x1e), nordic_battery)],
-            ..Entry::new("Darmoshark N5 (cable)", "mouse", 0x1915, &[0x073c])
+            ..Entry::new("Darmoshark M3 XS Pro (cable)", "mouse", 0x1915, &[0x073c])
         },
         // SteelSeries Aerox 3 Wireless Gen 2 (rivalcfg branch device_aerox3_wireless_gen2; the #276
         // owner's traces D2 00 61 00 = 97 %, 92 01 64 00): plain percent at byte 2, charging at 1,
@@ -592,9 +743,11 @@ pub(super) fn entries() -> Vec<Entry> {
             })],
             ..Entry::new("SteelSeries Rival 650 Wireless (cable)", "mouse", STEELSERIES, &[0x172b])
         },
-        // Rival Pro (rivalcfg PR #294, captured from GG and tested by its author): 92 00 <mouse %> ...
+        // Rival Pro (rivalcfg PR #294, captured from GG and tested by its author): 92 00 <mouse %> ... GG's own
+        // spec for this base station covers the Sensei Pro, Sensei Pro Mini, Rival Pro and Rival Pro Mini, on
+        // 1880 and the travel dongle 1882 (OpenMouse; 1882 not seen on hardware).
         Entry {
-            channel: Some(vec![Rule::any().interface(2)]),
+            channel: Some(vec![Rule::page(0xffc0).usage(0x01), Rule::any().interface(2)]),
             steps: vec![Step::new(vec![0x00, 0x92], |f, _, _| {
                 if f.len() < 3 || f[0] != 0x92 || f[2] < 1 || f[2] > 100 {
                     None
@@ -602,7 +755,7 @@ pub(super) fn entries() -> Vec<Entry> {
                     Some(Part::level(f[2]))
                 }
             })],
-            ..Entry::new("SteelSeries Rival Pro", "mouse", STEELSERIES, &[0x1880])
+            ..Entry::new("SteelSeries Rival Pro, Sensei Pro", "mouse", STEELSERIES, &[0x1880, 0x1882])
         },
     ];
     // ...asusMice()
@@ -616,7 +769,7 @@ pub(super) fn entries() -> Vec<Entry> {
             steps: hyperx_alpha2_steps(),
             // a waking mouse can leave the first question unanswered (krisgfx9 #376)
             fallback_steps: Some(hyperx_alpha2_steps()),
-            ..Entry::new("HyperX Pulsefire Haste 2 Wireless", "mouse", HP, &[0x0f98, 0x0ab5])
+            ..Entry::new("HyperX Pulsefire Haste 2 Wireless", "mouse", HP, &[0x0f98, 0x0ab5, 0x0299]) // 0299: revision 2
         },
         // On its cable (0d97) 52 01 answers 0 although the mouse is there (OpenMouse
         // hyperx-pulsefire-haste-2-s.md, krisgfx9 #376), so only the battery is asked.
@@ -624,34 +777,65 @@ pub(super) fn entries() -> Vec<Entry> {
             wired: true,
             channel: Some(vec![Rule::page(0xff00).usage(0x01)]),
             steps: hyperx_alpha2_steps().split_off(1),
-            ..Entry::new("HyperX Pulsefire Haste 2 Wireless (cable)", "mouse", HP, &[0x0d97])
+            ..Entry::new("HyperX Pulsefire Haste 2 Wireless (cable)", "mouse", HP, &[0x0d97, 0x0f97]) // 0f97: revision 2
+        },
+    ]);
+    // The same two questions on the rest of the family: Haste 2 Mini, Saga Pro (tested on hardware, ferloom #553;
+    // its cable is on FF13) and Haste 2 S (its owner's reply 51 02 2F 00 1C 00 E8 0E = 47 %, ferloom #201; on
+    // FF90/FF00). None is confirmed on hardware here. (upgrade-electron 4304fbe)
+    let ff00 = || Rule::page(0xff00).usage(0x01);
+    for (name, dongle, cable, channel) in [
+        ("HyperX Pulsefire Haste 2 Mini Wireless", 0x0da0, 0x0ba0, vec![ff00()]),
+        ("HyperX Pulsefire Saga Pro Wireless", 0x06bf, 0x04bf, vec![ff00(), Rule::page(0xff13)]),
+        ("HyperX Pulsefire Haste 2 S Wireless", 0x0bb8, 0x0ab8, vec![Rule::page(0xff90).usage(0xff00)]),
+    ] {
+        v.push(Entry {
+            channel: Some(channel.clone()),
+            steps: hyperx_alpha2_steps(),
+            fallback_steps: Some(hyperx_alpha2_steps()),
+            ..Entry::new(name, "mouse", HP, &[dongle])
+        });
+        v.push(Entry {
+            wired: true,
+            channel: Some(channel),
+            steps: hyperx_alpha2_steps().split_off(1),
+            ..Entry::new(&format!("{name} (cable)"), "mouse", HP, &[cable])
+        });
+    }
+    v.extend(vec![
+        // The first Pulsefire Haste Wireless: the Dart's question, answered 51 00 00 09 <percent> <0, 1 charging,
+        // 2 full> (an owner's replies in ferloom #1049). 51 .. 02 EC is an error, not a level. Not confirmed here.
+        Entry {
+            channel: Some(vec![Rule::page(0xff00), Rule::page(0xff13)]),
+            steps: vec![hyperx_heartbeat(0x09)],
+            ..Entry::new("HyperX Pulsefire Haste Wireless", "mouse", HP, &[0x028e, 0x048e])
         },
         // HyperX Pulsefire Dart (santeri3700's reverse engineering, from captures): the heartbeat 00 51,
         // answered 51 00 00 03 <percent> <charging 1 / full 2>. 16e1 is the dongle, 16e2 the cable.
         Entry {
             channel: Some(vec![Rule::page(0xff00), Rule::page(0xff13)]),
-            steps: vec![Step::new(pad(&[0x00, 0x51], 65), |f, _, _| {
-                // 51 00 02 EC 05 comes while the dongle has no level: not 5 %
-                if f.len() < 6 || f[..4] != [0x51, 0, 0, 0x03] || f[4] < 1 || f[4] > 100 {
-                    None
-                } else {
-                    Some(Part::new(f[4], f[5] == 1))
-                }
-            })],
+            steps: vec![hyperx_heartbeat(0x03)],
             ..Entry::new("HyperX Pulsefire Dart", "mouse", KINGSTON, &[0x16e1, 0x16e2])
+        },
+        // The Dart under HP's vendor id, from NGENUITY's tables. Not confirmed on hardware.
+        Entry {
+            channel: Some(vec![Rule::page(0xff00), Rule::page(0xff13)]),
+            steps: vec![hyperx_heartbeat(0x03)],
+            ..Entry::new("HyperX Pulsefire Dart (HP)", "mouse", HP, &[0x068e, 0x088e])
         },
         // MSI VERSA PRO WIRELESS (HaloBattery msi.py parse_pro_reply, tested by its reporter):
         // 00 0D B0 01 .. 05 on 0x00FF/0x0001; reply byte 6 = 05, level at 8, 9 = 01 on external power.
         Entry {
             channel: Some(vec![Rule::page(0x00ff).usage(0x01)]),
-            steps: vec![Step::new(pad(&[0x00, 0x0d, 0xb0, 0x01, 0x00, 0x00, 0x00, 0x05], 65), |f, _, _| {
-                if f.len() < 10 || f[6] != 0x05 || f[8] < 1 || f[8] > 100 {
-                    None
-                } else {
-                    Some(Part::new(f[8], f[9] == 0x01))
-                }
-            })],
+            steps: vec![msi_pro_step()],
             ..Entry::new("MSI VERSA PRO Wireless", "mouse", 0x0db0, &[0x1fc6])
+        },
+        // MSI STRIKE PRO WIRELESS keyboard: the same frame (HaloBattery, on hardware). Not confirmed here.
+        // (upgrade-electron 45c0635)
+        Entry {
+            channel: Some(vec![Rule::page(0x00ff).usage(0x01)]),
+            steps: vec![msi_pro_step()],
+            ..Entry::new("MSI STRIKE PRO Wireless", "keyboard", 0x0db0, &[0x1620])
         },
         // NZXT Lift Elite Wireless (HaloBattery nzxt.py, a USBPcap of CAM, #148; both links confirmed):
         // 4E 02 81 00 B0, reply 4E 02 97 ...: level 16-bit at 17-18, charging bit 0 of byte 22. Silent
@@ -782,9 +966,17 @@ pub(super) fn entries() -> Vec<Entry> {
         g_wolves_new("G-Wolves mouse (8K receiver)", 0x3817, false, Some("G-Wolves HTM Plus")),
         g_wolves_new("G-Wolves HTM Plus (cable)", 0x3808, true, Some("G-Wolves HTM Plus")),
     ]);
+    v.extend(pwnage());
     // ...YXT_MICE.flatMap(...)
     v.extend(yxt_mice());
     v.extend(vec![
+        // Not confirmed on hardware; the mouse of #640 isn't named, so other mice may use this receiver too.
+        // (upgrade-electron b1dd8c9)
+        Entry {
+            channel: Some(vec![Rule::page(0xff01).usage(0x01)]),
+            steps: cy_steps(),
+            ..Entry::new("FURYCUBE G11 (CY receiver)", "mouse", 0xb832, &[0x0011])
+        },
         // Delux M800 Pro / Kmart wireless mouse receiver and cable (fuyue521 misc_mice.cpp; OpenMouse's
         // kmart, confirmed on 5b2f): feature report 0C 01 20 00 <sequence> (the sequence must change),
         // level at 18, state at 19 (1 charging, 2 full). fuyue521 PollDeluxM800 checks the 0x20 echo.
@@ -914,7 +1106,12 @@ const FINALMOUSE_CURVE: [(f64, f64); 7] =
 /// table.js `finalmouseBattery`: an input report 5 from the Finalmouse ULX dongle, 05 <2+len> <cmd> <len>
 /// <payload>. 25 (charging) is noted for the burst's later frames; 24 with 0 = the mouse isn't linked.
 fn finalmouse_battery(f: &[u8], _product_id: u16, reading: &Partial) -> Option<Part> {
-    if f.len() < 5 || f[0] != 0x05 || u16::from(f[1]) != u16::from(f[3]) + 2 {
+    finalmouse_report(f, reading, 0x05)
+}
+
+/// The same payloads on input report `report` (the Starlight X's is 2).
+pub(super) fn finalmouse_report(f: &[u8], reading: &Partial, report: u8) -> Option<Part> {
+    if f.len() < 5 || f[0] != report || u16::from(f[1]) != u16::from(f[3]) + 2 {
         return None;
     }
     let (cmd, len) = (f[2] & 0x7f, f[3]);
@@ -1060,126 +1257,6 @@ mod tests {
         pad(bytes, 64)
     }
 
-    /// The JS entry names, in order (node, table.js DEVICES from the Poly BT600 on).
-    const NAMES: [&str; 109] = [
-        "Poly BT600 (Voyager headsets)",
-        "JBL Quantum 810, 910",
-        "JBL Quantum 350, 360X Wireless",
-        "SteelSeries Apex Pro Wireless",
-        "SteelSeries Apex Pro TKL Wireless (cable)",
-        "EVGA X20",
-        "EVGA X20 (cable)",
-        "ATK A9 PRO MAX (Hechi)",
-        "DAREU 2.4G receiver (TG)",
-        "DAREU 2.4G mouse receiver (TG)",
-        "Akko 2.4G receiver",
-        "ATK YOGO 75 PRO (dongle)",
-        "KRUX Drox (dongle)",
-        "PMO keyboard (2.4G receiver)",
-        "Keychron mouse (Keychron Link)",
-        "ATK Duckbill ELITE (Waizowl)",
-        "MCHOSE A5 V3, A7 V3, K7 V2, R7 Ultra, V7 Pro, G3 V3",
-        "VGN Dragonfly F1 V2 Extreme, Falcon3 Extreme",
-        "VGN (king)",
-        "VGN (king)",
-        "Pulsar Xlite V4, X3, Feinmann (Fusion2)",
-        "Zebronics receiver",
-        "Darmoshark N5 (cable)",
-        "SteelSeries Aerox 3 Wireless Gen 2",
-        "SteelSeries Aerox 3 Wireless Gen 2 (cable)",
-        "SteelSeries Rival 650 Wireless",
-        "SteelSeries Rival 650 Wireless (cable)",
-        "SteelSeries Rival Pro",
-        "ASUS ROG Chakram X",
-        "ASUS ROG Chakram X (cable)",
-        "ASUS ROG Chakram",
-        "ASUS ROG Chakram (cable)",
-        "ASUS ROG Gladius III Wireless",
-        "ASUS ROG Gladius III Wireless (cable)",
-        "ASUS ROG Gladius III AimPoint (cable)",
-        "ASUS ROG Gladius III AimPoint EVA-02",
-        "ASUS ROG Gladius III AimPoint EVA-02 (cable)",
-        "ASUS ROG Harpe Ace Aim Lab Edition",
-        "ASUS ROG Harpe Ace Aim Lab Edition (cable)",
-        "ASUS ROG Harpe Ace Extreme (cable)",
-        "ASUS ROG Harpe Ace Mini (cable)",
-        "ASUS ROG Harpe II Ace (cable)",
-        "ASUS ROG Keris II Ace (cable)",
-        "ASUS ROG Keris II Origin (cable)",
-        "ASUS ROG Keris II Origin (cable)",
-        "ASUS ROG Keris Wireless AimPoint",
-        "ASUS ROG Keris Wireless AimPoint (cable)",
-        "ASUS MD200",
-        "ASUS ProArt MD301",
-        "ASUS ProArt MD301 (cable)",
-        "ASUS ROG Spatha X",
-        "ASUS ROG Spatha X (cable)",
-        "ASUS TUF Gaming M4 Wireless",
-        "ASUS TX Gaming Mouse",
-        "ASUS TX Gaming Mouse Mini",
-        "ASUS TX Gaming Mouse Mini (cable)",
-        "ASUS TUF Gaming Mini Miku Edition",
-        "ASUS TUF Gaming Mini Miku Edition (cable)",
-        "ASUS ROG Strix Impact II Wireless",
-        "ASUS ROG Harpe II Ace (receiver)",
-        "ASUS ROG Raikiri II",
-        "HyperX Pulsefire Haste 2 Wireless",
-        "HyperX Pulsefire Haste 2 Wireless (cable)",
-        "HyperX Pulsefire Dart",
-        "MSI VERSA PRO Wireless",
-        "NZXT Lift Elite Wireless",
-        "Cooler Master MM712, MM731",
-        "VAXEE wireless",
-        "CROCIRIS X7",
-        "DARKRIM SHADOW",
-        "Ninjutso Sora V3",
-        "Ninjutso Sora V3",
-        "Ninjutso TEN",
-        "G-Wolves VUK",
-        "G-Wolves VUK (cable)",
-        "G-Wolves HTX Mini",
-        "G-Wolves HTX Mini (cable)",
-        "G-Wolves Fenrir Pro",
-        "G-Wolves Fenrir Pro (cable)",
-        "G-Wolves HSK Pro 2.0",
-        "G-Wolves HSK Pro 2.0 (cable)",
-        "G-Wolves HTXU",
-        "G-Wolves HTXU (cable)",
-        "G-Wolves mouse (8K receiver)",
-        "G-Wolves HTM Plus (cable)",
-        "Fantech KANATA WIRELESS WG9RD",
-        "Fantech KANATA WIRELESS WG9RD (cable)",
-        "YXT M100",
-        "YXT M100 (cable)",
-        "YXT M120",
-        "YXT M120 (cable)",
-        "YXT M200",
-        "YXT M200 (cable)",
-        "YXT M210",
-        "YXT M210 (cable)",
-        "YXT M320",
-        "YXT M320 (cable)",
-        "YXT M400",
-        "YXT M400 (cable)",
-        "YXT M450",
-        "YXT M450 (cable)",
-        "Delux M800 Pro",
-        "Redragon M690 PRO",
-        "Redragon M602-KS",
-        "SteelSeries Rival 3 Wireless",
-        "SteelSeries Aerox and Prime Wireless",
-        "SteelSeries Aerox and Prime Wireless (cable)",
-        "Finalmouse UltralightX",
-        "Fractal Design Scape",
-    ];
-
-    #[test]
-    fn the_run_has_every_js_entry_in_order() {
-        let all = entries();
-        let names: Vec<&str> = all.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, NAMES);
-    }
-
     #[test]
     fn every_entry_is_found_for_each_of_its_ids() {
         // In table.js no entry of this run is shadowed by an earlier one (checked with node over the
@@ -1196,20 +1273,8 @@ mod tests {
                 assert_eq!((global.name.as_str(), global.vendor_id), (e.name.as_str(), e.vendor_id), "entry {i}");
                 assert_eq!(global.product_ids, e.product_ids);
             }
-            // the YOGO 75 PRO's 64-byte frames (ATK HUB tries them when 32 gets no answer), the Finalmouse's
-            // VBAT ask (98f7766) and a second ask of the YXT mice (ac4b0b5), the Haste 2, the Delux M800 and
-            // the Aerox mice (6a35aab) are the only fallbacks here
-            let twice = [
-                "ATK YOGO 75 PRO (dongle)",
-                "Finalmouse UltralightX",
-                "HyperX Pulsefire Haste 2 Wireless",
-                "Delux M800 Pro",
-                "SteelSeries Aerox and Prime Wireless",
-                "SteelSeries Aerox and Prime Wireless (cable)",
-            ];
-            let fallback = e.vendor_id == 0xb6a4 || twice.contains(&e.name.as_str());
-            assert_eq!(e.fallback_steps.is_some(), fallback, "{}", e.name);
-            assert!(!e.fallback_on_refusal && e.wake.is_none());
+            // which entries fall back on a refusal is checked against table.js in the_table_is_the_electron_apps
+            assert!(e.wake.is_none(), "{}", e.name);
             assert!(!e.steps.is_empty());
         }
     }
@@ -1408,7 +1473,7 @@ mod tests {
         reply[3] = 0x01;
         reply[6] = 63;
         reply[63] = 0xa1u8.wrapping_sub(reply[..63].iter().fold(0u8, |a, b| a.wrapping_add(*b)));
-        assert_eq!(p(cable, &reply), Some(Part::level(63)));
+        assert_eq!(p(cable, &reply), Some(Part::new(63, false)));
     }
 
     // test/mice-2026-11-27.test.js 'SteelSeries Aerox 3 Gen 2, Rival 650 and Rival Pro'
@@ -1704,7 +1769,8 @@ mod tests {
     fn keychron_link_mouse_bridge_link_km_and_the_pmo_receiver() {
         let find = |v, pid| crate::drivers::table::find(&test_device(v, pid, "", &[])).unwrap();
         let link = &find(0x3434, 0xd030).steps[0];
-        assert_eq!((link.via, link.report_id, link.length, link.wait_ms, link.tries), (Via::Feature, 0x51, 21, Some(200), Some(4)));
+        assert_eq!((link.via, link.report_id, link.length, link.wait_ms, link.tries), (Via::Feature, 0x51, 1001, Some(200), Some(4)));
+        assert_eq!(find(0x3434, 0xd030).steps[1].length, 21, "the short read as the second try");
         assert_eq!(req(link), pad(&[0x51, 0x06], 21));
         let mut f = vec![0u8; 21];
         f[0] = 0x51;
@@ -1872,7 +1938,8 @@ mod tests {
         assert_eq!((level.parse)(&framed(&[0x01, 57, 0x00, 0x01]), 0x2420, &p), Some(Part::new(57, false)));
         assert_eq!((level.parse)(&[0x01, 57, 0x00, 0x01], 0x2420, &p), Some(Part::new(57, false)));
         assert_eq!((level.parse)(&framed(&[0x01, 57, 0x01]), 0x2420, &p), Some(OFFLINE));
-        assert_eq!((level.parse)(&framed(&[0x00, 57, 0x00]), 0x2420, &p), None);
+        assert_eq!((level.parse)(&framed(&[0x00, 57, 0x00]), 0x2420, &p), Some(OFFLINE), "the receiver only keeps the last level");
+        assert_eq!((level.parse)(&framed(&[0x00, 0, 0x00]), 0x2420, &p), None);
         assert_eq!((level.parse)(&framed(&[0x01, 0, 0x00]), 0x2420, &p), None, "0 is no level");
         assert_eq!((level.parse)(&framed(&[0x01, 101, 0x00]), 0x2420, &p), None);
         assert_eq!((level.parse)(&framed(&[0x01, 100, 0x00]), 0x2420, &p), Some(Part::new(100, false)));

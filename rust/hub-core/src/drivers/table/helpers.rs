@@ -439,6 +439,33 @@ pub fn hyperx_cloud3_steps() -> Vec<Step> {
     ]
 }
 
+/// table.js `hyperx01c0Level`: Cloud III S, Stinger 3, MIX 2: 0c 02 03 01 00 <question> on collection
+/// 0x01C0, the answer at byte 6. (upgrade-electron 4304fbe)
+pub fn hyperx_01c0_level() -> Step {
+    // a level of 0 with nothing behind it is our own question handed back
+    Step::new(pad(&[0x0c, 0x02, 0x03, 0x01, 0x00, 0x06], 52), |f, _, _| {
+        if f.len() < 7 || f[0] != 0x0c || f[5] != 0x06 || f[6..].iter().take(3).all(|&b| b == 0) {
+            None
+        } else if f[6] > 100 {
+            Some(OFFLINE)
+        } else {
+            Some(Part::level(f[6]))
+        }
+    })
+}
+
+/// table.js `hyperx01c0Charging`.
+pub fn hyperx_01c0_charging() -> Step {
+    Step::new(pad(&[0x0c, 0x02, 0x03, 0x01, 0x00, 0x48], 52), |f, _, _| {
+        if f.len() < 7 || f[0] != 0x0c || f[5] != 0x48 {
+            return None;
+        }
+        hyperx_charging(f[6])
+    })
+    .with_timeout(400)
+    .optional()
+}
+
 /// table.js `cloud2Level`: the Cloud II's level answer has the cell's millivolts at bytes 5-6; all zero
 /// is no reading.
 pub fn cloud2_level(f: &[u8]) -> Option<Part> {
@@ -538,6 +565,25 @@ pub fn alpha_step(command: u8, parse: impl Fn(&[u8], &Partial) -> Option<Part> +
         }
         parse(f, sofar)
     })
+}
+
+/// table.js `hyperxAlphaSteps`: the Cloud Alpha Wireless's link, charging and level.
+pub fn hyperx_alpha_steps() -> Vec<Step> {
+    vec![
+        alpha_step(0x03, |f, _| Some(if f[3] == 0x01 { OFFLINE } else { Part::empty() })),
+        alpha_step(0x0c, |f, _| Some(Part::charging(f[3] == 0x01))),
+        // A level of 0 is not a reading: a headset that flat can't answer. HeadsetControl skips
+        // the level while charging; with the headset off the dongle answers 0 too.
+        alpha_step(0x0b, |f, sofar| {
+            Some(if f[3] > 0 {
+                Part::level(clamp_percent(f[3].into()))
+            } else if sofar.charging == Some(true) {
+                Part::empty()
+            } else {
+                OFFLINE
+            })
+        }),
+    ]
 }
 
 /// SteelSeries Aerox and Prime: byte 1 has the charging flag on top and the level in 5 % steps from
@@ -646,6 +692,97 @@ pub const LI_ION: [(f64, f64); 8] = [
 /// for the G325, its logitech_gpro_x2_lightspeed legacy request for the PRO X 2).
 pub const LOGITECH_CENTURION: Rule = Rule { usage_page: Some(0xffa0), usage: UsageRule::Is(0x01), interface: Some(3), path: None };
 
+/// The battery feature's index, passed from the lookup step to the battery step.
+pub const CENTURION_BATTERY: &str = "_battery";
+
+fn is_centurion(f: &[u8], length: usize) -> bool {
+    f.len() >= length && f[0] == 0x50 && f[1] == 0x23
+}
+
+/// The bridge event 03 00 00 00 and the refusal FF 03 1A: the headset isn't there.
+fn centurion_off(f: &[u8]) -> bool {
+    f[4..8] == [0x03, 0, 0, 0] || f[4..7] == [0xff, 0x03, 0x1a]
+}
+
+fn centurion_level(level: u8, state: u8) -> Option<Part> {
+    (1..=100).contains(&level).then(|| Part::new(level, state == 1 || state == 2))
+}
+
+fn centurion_index(reading: &Partial) -> Option<u8> {
+    reading.scratch_value(CENTURION_BATTERY).filter(|&i| i != 0).map(|i| i as u8)
+}
+
+fn centurion_found(index: u8) -> Option<Part> {
+    (index != 0).then(|| Fields::default().with_scratch(CENTURION_BATTERY, i64::from(index)).into())
+}
+
+/// Report 50 of Logitech's newer headsets: 50 23 <length> 00 <payload>. The headset is asked where its
+/// battery feature 0x0104 is, then for <level> <the level in tens, as G HUB shows it> <state>: 1 and 2
+/// charging, 3 full. Behind a receiver the payload goes through its bridge at index 3; on its own cable
+/// there is no bridge ([`centurion_cable_steps`]). Software id 0x0a, so G HUB's own answers (0x0b, 0x0f)
+/// are skipped. The JS default for `level_at` is 11. (upgrade-electron 4304fbe)
+pub fn centurion_steps(level_at: usize) -> Vec<Step> {
+    vec![
+        Step::new(pad(&[0x50, 0x23, 0x0a, 0x00, 0x03, 0x1a, 0x00, 0x05, 0x00, 0x00, 0x0a, 0x01, 0x04], 64), |f, _, _| {
+            if !is_centurion(f, 12) {
+                None
+            } else if centurion_off(f) {
+                Some(OFFLINE)
+            } else if f[4] != 0x03 || f[5] != 0x10 || f[9] != 0x00 || f[10] != 0x0a {
+                None
+            } else {
+                centurion_found(f[11])
+            }
+        }),
+        Step::skippable(
+            |r| Some(pad(&[0x50, 0x23, 0x08, 0x00, 0x03, 0x1a, 0x00, 0x03, 0x00, centurion_index(r)?, 0x0a], 64)),
+            move |f, _, r| {
+                if !is_centurion(f, 14) {
+                    None
+                } else if centurion_off(f) {
+                    Some(OFFLINE)
+                } else if f[4] != 0x03 || f[5] != 0x10 || Some(f[9]) != centurion_index(r) || f[10] != 0x0a {
+                    None
+                } else {
+                    centurion_level(f[level_at], f[13])
+                }
+            },
+        ),
+    ]
+}
+
+/// table.js `centurionCableSteps`: the same questions to a headset on its own cable, without the bridge.
+pub fn centurion_cable_steps() -> Vec<Step> {
+    vec![
+        // a length of 5 is our own question handed back
+        Step::new(pad(&[0x50, 0x23, 0x05, 0x00, 0x00, 0x0a, 0x01, 0x04], 64), |f, _, _| {
+            if !is_centurion(f, 7) || f[2] == 0x05 || f[4] != 0x00 || f[5] != 0x0a {
+                return None;
+            }
+            centurion_found(f[6])
+        }),
+        Step::skippable(
+            |r| Some(pad(&[0x50, 0x23, 0x03, 0x00, centurion_index(r)?, 0x0a], 64)),
+            |f, _, r| {
+                if !is_centurion(f, 9) || Some(f[4]) != centurion_index(r) || f[5] != 0x0a {
+                    return None;
+                }
+                centurion_level(f[6], f[8])
+            },
+        ),
+    ]
+}
+
+/// The G325's old fixed question, now its fallback: the battery at index 7.
+pub fn centurion_fixed_step() -> Step {
+    Step::new(pad(&[0x50, 0x23, 0x0b, 0x00, 0x03, 0x1a, 0x00, 0x03, 0x00, 0x07, 0x0a], 64), |f, _, _| {
+        if !is_centurion(f, 14) || f[2] != 0x0b || f[5] != 0x10 || f[9] != 0x07 {
+            return None;
+        }
+        centurion_level(f[12], f[13])
+    })
+}
+
 /// EPOS "Capricorn" datagrams (hiyufan/eposctl, MIT: decompiled from EPOS Gaming Suite, checked on
 /// an H3PRO dongle): report 1 on FFFF/0001, 01 EB FE 01 00 <kind> <node> <body length> <CRC-8 of
 /// the body, poly 07 init FF> 00 <group> <command> <values>, all u16 little-endian. Group 12 command
@@ -731,9 +868,14 @@ pub fn nuphy_refused(f: &[u8], cmd: u8, product_id: u16) -> bool {
     product_id == 0x2620 && f.len() >= 3 && f[0] == 0xaa && f[1] == cmd && f[2] == 0xff
 }
 
+/// table.js `nuphySum`: NuPhy's sum, over the bytes as sent.
+pub fn nuphy_sum(f: &[u8]) -> bool {
+    f.len() > 4 && f[4..].iter().fold(0u8, |sum, b| sum.wrapping_add(*b)) == f[3]
+}
+
 /// NuPhy IO's GetFunc 05 reply for the battery byte at offset `off` (see the NuPhy entry):
-/// AA 05 00 <sum of bytes 4..> 01 <off lo> <off hi> 00 <value>: percent in bits 0-6, charging in
-/// bit 7. JS default `off` 0x20 (mode 0). The U1 dongle's refusal fails the read
+/// AA 05 <key> <sum of bytes 4..> 01 <off lo> <off hi> 00 <value XOR key>: percent in bits 0-6, charging
+/// in bit 7. The key is 0 on a cable; dongles may use one (MyFinder; upgrade-electron 584ef59). JS default `off` 0x20 (mode 0). The U1 dongle's refusal fails the read
 /// ([`NUPHY_NO_LEVEL`], JS throws it).
 pub fn nuphy_battery(f: &[u8], off: u16, product_id: u16) -> Option<Part> {
     if nuphy_refused(f, 0x05, product_id) {
@@ -742,7 +884,6 @@ pub fn nuphy_battery(f: &[u8], off: u16, product_id: u16) -> Option<Part> {
     if f.len() < 9
         || f[0] != 0xaa
         || f[1] != 0x05
-        || f[2] != 0
         || f[4] != 1
         || u16::from(f[5]) != (off & 0xff)
         || u16::from(f[6]) != (off >> 8)
@@ -750,11 +891,11 @@ pub fn nuphy_battery(f: &[u8], off: u16, product_id: u16) -> Option<Part> {
     {
         return None;
     }
-    if f[4..].iter().fold(0u8, |sum, b| sum.wrapping_add(*b)) != f[3] {
+    if !nuphy_sum(f) {
         return None;
     }
-    let level = f[8] & 0x7f;
-    (1..=100).contains(&level).then(|| Part::new(level, f[8] & 0x80 != 0))
+    let value = f[8] ^ f[2];
+    level_in(value & 0x7f, value & 0x80 != 0)
 }
 
 /// JS `qhwSeq`: the running sequence byte of [`qhw_request`] (module state, shared by all devices).
@@ -775,11 +916,13 @@ pub fn qhw_request() -> Vec<u8> {
 /// <level> <charge>. On the receiver (D0) <linked> 1 is the headset on the air and anything else is
 /// the headset off; on the cable (E0) it is always there. The level is <level> % 101; charging only
 /// when <charge> % 3 == 1 (2 is full). A length of 1 is the request read back.
-pub fn hecate_battery(f: &[u8], report: u8) -> Option<Part> {
+/// The G3 MAX dock says 0 there with the headset on (D0 35 BB 0A 00 00 49 00 = 73 %, EdifierGuard's
+/// capture), so for the G3 MAX (`link_always_said` false) only a 0 without a level is off.
+pub fn hecate_battery(f: &[u8], report: u8, link_always_said: bool) -> Option<Part> {
     if f.len() < 8 || f[0] != report || f[1] != 0x35 || f[2] != 0xbb || f[3] < 3 || f[4] != 0 {
         return None;
     }
-    if report == 0xd0 && f[5] != 1 {
+    if report == 0xd0 && f[5] != 1 && (link_always_said || f[6] == 0) {
         return Some(OFFLINE);
     }
     let level = f[6] % 101;
@@ -798,23 +941,33 @@ pub fn hecate(name: &str, product_ids: &[u16], report: u8, query: &str, wake: &s
     Entry {
         family: Some("HECATE G5 Max".to_string()),
         channel: Some(vec![Rule::path(query), Rule::page(0xff02).usage(0x02)]),
-        steps: vec![Step::new(vec![report, 0x35, 0xbb, 0x01, 0x00], move |f, _, _| hecate_battery(f, report))],
+        steps: vec![Step::new(vec![report, 0x35, 0xbb, 0x01, 0x00], move |f, _, _| hecate_battery(f, report, true))],
         wake: Some(Wake { channel: vec![Rule::path(wake)], request: vec![0xed, 0x01], wait_ms: Some(200) }),
         ..Entry::new(name, "headset", 0x35bb, product_ids)
     }
 }
 
+/// [`hecate`] with the JS `{ family: 'HECATE G3 Max' }` extra: its own family and link byte.
+pub fn hecate_g3_max(name: &str, product_ids: &[u16], report: u8, query: &str, wake: &str) -> Entry {
+    Entry {
+        family: Some("HECATE G3 Max".to_string()),
+        steps: vec![Step::new(vec![report, 0x35, 0xbb, 0x01, 0x00], move |f, _, _| hecate_battery(f, report, false))],
+        ..hecate(name, product_ids, report, query, wake)
+    }
+}
+
 /// The Keychron Link-KM's answer to B2: `{}` when a Nape Pro (pid 0440 in Keychron's product list)
-/// is linked in one of its slots. Each slot (at bytes 2, 7, 12): vid lo hi, pid lo hi, status
+/// is linked in one of its slots, OFFLINE when it has a slot but isn't linked (another mouse on the same
+/// receiver must not lend it its level), `None` when it has none. Each slot (at bytes 2, 7, 12): vid lo hi, pid lo hi, status
 /// (Keychron Launcher: getVpid([re[3],re[2]],[re[5],re[4]])).
 pub fn nape_linked(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
     if f.len() < 17 || f[0] != 0xb2 {
         return None;
     }
     [2usize, 7, 12]
-        .iter()
-        .any(|&o| ((u16::from(f[o + 3]) << 8) | u16::from(f[o + 2])) == 0x0440 && f[o + 4] == 1)
-        .then(Part::empty)
+        .into_iter()
+        .find(|&o| u16::from_le_bytes([f[o + 2], f[o + 3]]) == 0x0440)
+        .map(|slot| if f[slot + 4] == 1 { Part::empty() } else { OFFLINE })
 }
 
 /// MCHOSE's 55 65 status, as its M HUB reads it: 2 on battery, 3 charging, 4 full, 26 asleep. A
@@ -862,6 +1015,160 @@ pub fn slipstream_v2(endpoint: u8, parse: fn(u16) -> Option<Part>) -> impl Fn(&[
     }
 }
 
+/// table.js `levelIn`: a level of 1-100 with its charging state, else no answer.
+pub fn level_in(level: u8, charging: bool) -> Option<Part> {
+    (1..=100).contains(&level).then(|| Part::new(level, charging))
+}
+
+/// table.js `vanguardCable`: a VANGUARD keyboard on its cable, asked with session `session`; the answer has 00
+/// where the receiver has 01. On its cable it can't be off: an error answer means the other session byte is the
+/// right one. (upgrade-electron 45c0635, 91ad1cf)
+pub fn vanguard_cable(session: u8) -> Vec<Step> {
+    let step = |property: u8, parse: fn(u16) -> Option<Part>| {
+        Step::new(pad(&[0x00, 0x00, 0x01, session, 0x02, property], 65), move |f, _, _| {
+            if f.len() < 7 || f[0] != 0x00 || f[2] > 0x01 || f[3] != 0x02 || f[4] != 0x00 {
+                return None;
+            }
+            parse(u16::from(f[5]) | (u16::from(f[6]) << 8))
+        })
+    };
+    vec![step(0x0f, bragi_battery), step(0x10, bragi_charge).with_timeout(600).optional()]
+}
+
+/// What [`read_msg_pack`] reads.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MsgPack {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    Text(String),
+    List(Vec<MsgPack>),
+    Map(Vec<(MsgPack, MsgPack)>),
+}
+
+impl MsgPack {
+    /// JS `message.key` (the last one, when a key comes twice).
+    fn get(&self, key: &str) -> Option<&MsgPack> {
+        match self {
+            MsgPack::Map(pairs) => pairs.iter().rev().find(|(k, _)| matches!(k, MsgPack::Text(t) if t == key)).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    fn int(&self, key: &str) -> Option<i64> {
+        match self.get(key) {
+            Some(MsgPack::Int(v)) => Some(*v),
+            _ => None,
+        }
+    }
+    /// JS truthiness.
+    fn truthy(&self) -> bool {
+        match self {
+            MsgPack::Nil => false,
+            MsgPack::Bool(b) => *b,
+            MsgPack::Int(v) => *v != 0,
+            MsgPack::Text(t) => !t.is_empty(),
+            MsgPack::List(_) | MsgPack::Map(_) => true,
+        }
+    }
+}
+
+/// LeadJoy's answers: A5 <length> CC <MessagePack> <sum of the bytes before it>. Only what they use is read:
+/// small maps, short strings and small integers; `None` for anything else.
+pub fn read_msg_pack(bytes: &[u8]) -> Option<MsgPack> {
+    fn value(b: &mut std::slice::Iter<'_, u8>) -> Option<MsgPack> {
+        let mut next = || b.next().copied();
+        let first = next()?;
+        Some(match first {
+            0x00..=0x7f => MsgPack::Int(first.into()),
+            0xe0..=0xff => MsgPack::Int(i64::from(first) - 256),
+            0x80..=0x8f => MsgPack::Map((0..first & 0x0f).map(|_| Some((value(b)?, value(b)?))).collect::<Option<_>>()?),
+            0x90..=0x9f => MsgPack::List((0..first & 0x0f).map(|_| value(b)).collect::<Option<_>>()?),
+            0xa0..=0xbf => MsgPack::Text((0..first & 0x1f).map(|_| next().map(char::from)).collect::<Option<_>>()?),
+            0xc0 => MsgPack::Nil,
+            0xc2 | 0xc3 => MsgPack::Bool(first == 0xc3),
+            0xcc | 0xd0 => MsgPack::Int(next()?.into()),
+            0xcd | 0xd1 => MsgPack::Int((i64::from(next()?) << 8) | i64::from(next()?)),
+            _ => return None,
+        })
+    }
+    value(&mut bytes.iter())
+}
+
+/// table.js `leadjoyBattery`: {c: 14, r: {mb: <percent>, cs: <1 charging>}}, no error `e`.
+pub fn leadjoy_battery(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
+    if f.len() < 6 || f[0] != 0xa5 || f[2] != 0xcc {
+        return None;
+    }
+    let message = read_msg_pack(&f[3..])?;
+    if message.int("c") != Some(14) || message.get("e").is_some_and(MsgPack::truthy) {
+        return None;
+    }
+    let r = message.get("r")?;
+    level_in(u8::try_from(r.int("mb")?).ok()?, r.int("cs") == Some(1))
+}
+
+/// table.js `mojhonStep`: 00 A5 04 04 AD -> A5 06 04 <level> <1 charging> <sum>.
+pub fn mojhon_step() -> Step {
+    Step::new(pad(&[0x00, 0xa5, 0x04, 0x04, 0xad], 65), |f, _, _| {
+        if f.len() < 6 || f[..3] != [0xa5, 0x06, 0x04] || f[5] != f[..5].iter().fold(0u8, |sum, b| sum.wrapping_add(*b)) {
+            return None;
+        }
+        level_in(f[3], f[4] == 1)
+    })
+}
+
+/// table.js `BEITONG_S`.
+const BEITONG_S: [u8; 16] = [0x0, 0xa, 0x6, 0xf, 0x1, 0xc, 0x2, 0x9, 0xe, 0x3, 0x7, 0xd, 0x4, 0xb, 0x5, 0x8];
+
+fn beitong_decode(b: u8) -> u8 {
+    let high = BEITONG_S.iter().position(|&s| s == b >> 4).unwrap_or(0) as u8; // every nibble is in the table
+    (high << 4) | ((b & 0x0f) ^ 0x08)
+}
+
+/// BEITONG's plain frame: 02 15 <percent> .. <1 = charging in the low nibble>. On newer receivers every byte
+/// after the report id is scrambled: enc(x) = S[high nibble] and the low nibble ^ 8 (krisgfx9 beitong.cpp,
+/// confirmed on 5128 and 5146); padding stays plain. Both forms are taken, as the ids' lists disagree. The 5146
+/// answers about one question in five while awake, so it is asked again while it waits.
+pub fn beitong_step(command: u8) -> Step {
+    Step::new(pad(&[0x02, command], 64), |f, _, _| {
+        if f.len() < 5 || f[0] != 0x02 {
+            return None;
+        }
+        let (level, state) = match f[1] {
+            0x15 => (f[2], f[4]),
+            0xad => (beitong_decode(f[2]), beitong_decode(f[4])),
+            _ => return None,
+        };
+        level_in(level, state & 0x0f == 1)
+    })
+    .with_timeout(3000)
+    .with_again(400)
+}
+
+/// table.js `alienwareMouse`: Alienware's mice answer C0 0A <length> ..; 03 there means the mouse is asleep.
+pub fn alienware_mouse(parse: fn(&[u8]) -> Option<Part>, asleep: bool) -> Step {
+    Step::new(pad(&[0x00, 0xc0, 0x0a], 65), move |f, _, _| {
+        if f.len() < 12 || f[0] != 0xc0 || f[1] != 0x0a {
+            None
+        } else if f[2] == 0x03 {
+            asleep.then_some(OFFLINE)
+        } else {
+            parse(f)
+        }
+    })
+}
+
+/// table.js `msiProBattery` with its question 0D B0 01 .. 05: reply byte 6 = 05, level at 8, 9 = 01 on external
+/// power.
+pub fn msi_pro_step() -> Step {
+    Step::new(pad(&[0x00, 0x0d, 0xb0, 0x01, 0x00, 0x00, 0x00, 0x05], 65), |f, _, _| {
+        if f.len() < 10 || f[6] != 0x05 {
+            return None;
+        }
+        level_in(f[8], f[9] == 0x01)
+    })
+}
+
 /// Razer BlackShark V3 X HyperSpeed: feature report 7 (64 bytes), XOR of bytes 3-60 in byte 62, for
 /// `command` (0x80 the level, 0x84 charging). The reply must say 02 (byte 1 0x01 = busy) and carry a
 /// good XOR; `parse` gets the value at byte 10.
@@ -876,6 +1183,50 @@ pub fn black_shark_v3x(command: u8, parse: impl Fn(u8) -> Option<Part> + Send + 
             return None;
         }
         parse(f[10])
+    })
+}
+
+/// table.js `blackSharkV3xSteps`.
+pub fn black_shark_v3x_steps() -> Vec<Step> {
+    vec![
+        black_shark_v3x(0x80, |v| Some(if (1..=100).contains(&v) { Part::level(v) } else { OFFLINE })),
+        black_shark_v3x(0x84, |v| Some(Part::charging(v == 1))),
+    ]
+}
+
+/// table.js `razerAirohaSteps` (Barracuda V2 Pro): output report 2, 02 00 60 00 00 00 <size> <class>
+/// <command>, XOR of bytes 3-61 at 62; 00 87 wakes the headset, 07 80 the level, 07 84 charging (1, 4, 5).
+/// (upgrade-electron 4304fbe)
+pub fn razer_airoha_steps() -> Vec<Step> {
+    let ask = |size: u8, class: u8, command: u8, parse: fn(&[u8]) -> Option<Part>| {
+        let mut request = pad(&[0x02, 0x00, 0x60, 0x00, 0x00, 0x00, size, class, command], 64);
+        request[62] = request[3..62].iter().fold(0, |x, b| x ^ b);
+        Step::new(request, move |f, _, _| {
+            if f.len() < 11 || f[..3] != [0x02, 0x02, 0x60] || f[7] != class || f[8] != command {
+                return None;
+            }
+            parse(f)
+        })
+    };
+    vec![
+        ask(0, 0x00, 0x87, |_| Some(Part::empty())).with_timeout(600).optional(),
+        ask(0, 0x07, 0x80, |f| Some(if f[10] == 0 { OFFLINE } else { Part::level(clamp_percent(f[10].into())) })),
+        ask(2, 0x07, 0x84, |f| (f[10] <= 5).then(|| Part::charging(matches!(f[10], 1 | 4 | 5)))).with_timeout(600).optional(),
+    ]
+}
+
+/// table.js `razerFeature40`: Razer's protocol 40 over feature report 2: 02 <status> <transaction id> 00 00
+/// 00 <size> <class> <command> <data>, XOR of bytes 3-61 at 62. `command` = size, class, command, data.
+/// (upgrade-electron 4304fbe)
+pub fn razer_feature40(command: &[u8], parse: impl Fn(&[u8], &Partial) -> Option<Part> + Send + Sync + 'static, id: u8) -> Step {
+    let mut request = pad(&[&[0x02, 0x00, id, 0x00, 0x00, 0x00], command].concat(), 64);
+    request[62] = request[3..62].iter().fold(0, |x, b| x ^ b);
+    let (class, number) = (command[1], command[2]);
+    feature_step(request, 0x02, 64, 110, 4, move |f, _, reading| {
+        if f.len() < 11 || f[..3] != [0x02, 0x02, id] || f[7] != class || f[8] != number {
+            return None;
+        }
+        parse(f, reading)
     })
 }
 
@@ -933,6 +1284,18 @@ pub fn hyperx_alpha2_steps() -> Vec<Step> {
             }
         }),
     ]
+}
+
+/// table.js `hyperxHeartbeat`: Pulsefire Dart (kind 03) and Haste Wireless (09), the heartbeat 00 51. 51 00 02
+/// EC 05 comes while the dongle has no level: not 5 %.
+pub fn hyperx_heartbeat(kind: u8) -> Step {
+    Step::new(pad(&[0x00, 0x51], 65), move |f, _, _| {
+        if f.len() < 6 || f[..4] != [0x51, 0, 0, kind] || f[4] < 1 || f[4] > 100 {
+            None
+        } else {
+            Some(Part::new(f[4], f[5] == 1))
+        }
+    })
 }
 
 /// ROG keyboards' 12 01 reply (G-Helper AsusKeyboard.cs ParseBattery): 12 01 .. .. .. <level> ..
@@ -996,13 +1359,17 @@ pub fn nordic_request(kind: u8, last: u8) -> Vec<u8> {
 
 /// The base-info reply of the Nordic framing: the level at byte 6, or at 11 when bytes 6-7 are 15 19.
 /// An answer doesn't have to sum to 0xA1 (41 00 8c 01 00 00 1d .. at 29 %, HaloBattery PR #613; the
-/// maker's hub never checks it), and byte 3 is 1 or 3.
+/// maker's hub never checks it), and byte 3 is 1 or 3. The charge state is at 5, or at 10 in the second
+/// form: 1 and 3 charging, 2 full (darmoshark.cc, Keychron Launcher); anything else isn't one.
 pub fn nordic_battery(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
     if f.len() < 64 || (f[0] & 0x3f) != 0x01 || (f[3] != 0x01 && f[3] != 0x03) {
         return None;
     }
-    let level = if f[6] == 0x15 && f[7] == 0x19 { f[11] } else { f[6] };
-    (1..=100).contains(&level).then(|| Part::level(level))
+    let (level, state) = if f[6] == 0x15 && f[7] == 0x19 { (f[11], f[10]) } else { (f[6], f[5]) };
+    if !(1..=100).contains(&level) {
+        return None;
+    }
+    Some(if state <= 3 { Part::new(level, state == 1 || state == 3) } else { Part::level(level) })
 }
 
 /// SteelSeries Aerox 3 Wireless Gen 2 (rivalcfg branch device_aerox3_wireless_gen2): the reply to
@@ -1118,39 +1485,60 @@ static YXT_SEQ: AtomicU32 = AtomicU32::new(0);
 /// table.js `yxtRequest`: YXT mice (vendor b6a4), as YXT's own web driver reads them
 /// (device.yxt-tech.com, ReadConnStaBatLev, read 2026-12-22; issue #593): feature report 6, 41 bytes
 /// with the id, on FF01/0001. Byte 3 = 81 (read CONNSTA_BATLEV), 4 a sequence number (1-255), 8 = 3
-/// (bytes wanted). (upgrade-electron ac4b0b5)
-pub fn yxt_request() -> Vec<u8> {
+/// (bytes wanted). Byte 2 is `selector`: 0 for YXT's own mice. (upgrade-electron ac4b0b5)
+pub fn yxt_request(selector: u8) -> Vec<u8> {
     let seq = (YXT_SEQ.fetch_add(1, Ordering::Relaxed) % 255 + 1) as u8;
-    pad(&[0x06, 0x00, 0x00, 0x81, seq, 0x00, 0x00, 0x00, 0x03], 41)
+    pad(&[0x06, 0x00, selector, 0x81, seq, 0x00, 0x00, 0x00, 0x03], 41)
 }
 
 /// table.js `yxtBattery`: 81 at 3, 0 at 5, 8 not 0, then 9 = the mouse is linked, 10 = level with bit 7
 /// for charging, 11 = the chip. MarcoVilera/peripheral-battery reads the WG9RD the same way;
 /// wushuai0802/myfinder-device-battery checked 40c1 on hardware (75 %).
-pub fn yxt_battery(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
+///
+/// On the cable byte 9 is 0 and says nothing: a GB-WM18W on b6a4:4000 sent 06 00 00 81 01 00 00 00 03 00 E4 03
+/// while it charged, and its maker's app ignores the byte there (krisgfx9/Wireless-Device-Battery-Monitor,
+/// gamebooster.cpp, #4261). (upgrade-electron 497f742)
+pub fn yxt_battery(f: &[u8], on_cable: bool) -> Option<Part> {
     if f.len() < 12 || f[0] != 0x06 || f[3] != 0x81 || f[5] != 0x00 || f[8] == 0x00 {
         return None;
     }
     if f[9..12] == [0, 0, 0] {
         return None; // our own request read back, no answer yet
     }
-    if f[9] == 0 {
+    if f[9] == 0 && !on_cable {
         return Some(OFFLINE);
     }
     let level = f[10] & 0x7f;
     (1..=100).contains(&level).then(|| Part::new(level, f[10] & 0x80 != 0))
 }
 
-/// table.js `YXT_STEPS`.
-pub fn yxt_steps() -> Vec<Step> {
+/// table.js `yxtSteps`.
+pub fn yxt_steps(on_cable: bool) -> Vec<Step> {
     vec![Step {
-        request: Request::Dynamic(Box::new(|_| yxt_request())),
+        request: Request::Dynamic(Box::new(|_| yxt_request(0x00))),
         via: Via::Feature,
         report_id: 0x06,
         length: 41,
         wait_ms: Some(120),
         tries: Some(5),
-        parse: Box::new(yxt_battery),
+        parse: Box::new(move |f, _, _| yxt_battery(f, on_cable)),
+        ..Step::default()
+    }]
+}
+
+/// table.js `CY_STEPS`: the CY receiver b832:0011 (issue #640) answers the same question with 10 at byte 2:
+/// an owner's USB capture of FURYCUBE's own app on a G11 (krisgfx9/Wireless-Device-Battery-Monitor issue
+/// #4588, gamebooster.cpp) has 06 00 10 81 01 00 00 00 03 -> 06 00 10 81 01 00 00 00 03 01 1F 08 (linked,
+/// 31 %), read about 310 ms later. (upgrade-electron b1dd8c9)
+pub fn cy_steps() -> Vec<Step> {
+    vec![Step {
+        request: Request::Dynamic(Box::new(|_| yxt_request(0x10))),
+        via: Via::Feature,
+        report_id: 0x06,
+        length: 41,
+        wait_ms: Some(310),
+        tries: Some(3),
+        parse: Box::new(|f, _, _| if f.get(2) == Some(&0x10) { yxt_battery(f, false) } else { None }),
         ..Step::default()
     }]
 }
@@ -1175,8 +1563,8 @@ pub fn yxt_mice() -> Vec<Entry> {
         family: Some(family.to_string()),
         wired,
         channel: Some(vec![Rule::page(0xff01).usage(0x01)]),
-        steps: yxt_steps(),
-        fallback_steps: Some(yxt_steps()),
+        steps: yxt_steps(wired),
+        fallback_steps: Some(yxt_steps(wired)),
         ..Entry::new(name, "mouse", 0xb6a4, &[id])
     };
     YXT_MICE
@@ -1214,7 +1602,104 @@ pub const ASUS_MICE: &[AsusMouseRow] = &[
     (Some(0x1a8d), None, "TX Gaming Mouse", 0, false, false),
     (Some(0x1af5), Some(0x1af3), "TX Gaming Mouse Mini", 0, false, false),
     (Some(0x1c57), Some(0x1c56), "TUF Gaming Mini Miku Edition", 0, false, false),
+    // These count in quarters (G-Helper KerisWireless.cs, PugioII.cs, GladiusIIWireless.cs; three more projects).
+    // (upgrade-electron 45c0635)
+    (Some(0x1960), Some(0x195e), "ROG Keris Wireless", 0, false, true),
+    (Some(0x1a59), Some(0x1a57), "ROG Keris Wireless EVA Edition", 0, false, true),
+    (Some(0x1908), Some(0x1906), "ROG Pugio II", 0, false, true),
+    (Some(0x18a0), None, "ROG Gladius II Wireless", 2, false, true),
 ];
+
+/// table.js `ASUS_NEW_MICE`, `(wireless, cable, name)`: newer mice from ASUS's own web driver (Gear Link, read
+/// 2026-12-22), which has their ids and this layout but not the report id a receiver takes: 0, or 3 as on the
+/// shared receivers. Not confirmed on hardware. (upgrade-electron 45c0635)
+pub const ASUS_NEW_MICE: &[(Option<u16>, u16, &str)] = &[
+    (Some(0x1dbf), 0x1db0, "ROG Gladius IV Ace"),
+    (Some(0x1e4f), 0x1e4e, "ROG Gladius IV Ace Max"),
+    (Some(0x1e32), 0x1e2f, "ROG Harpe II Ace Mini"),
+    (Some(0x1e52), 0x1e51, "ROG Harpe II Ace Mini Demon1 Edition"),
+    (Some(0x1de0), 0x1dde, "ROG Spatha X 65K"),
+    (Some(0x1e4b), 0x1e4a, "ROG Harpe II Ace PBZ Edition"),
+    (Some(0x1dc2), 0x1dc0, "ROG Chakram II"),
+    (None, 0x1d7a, "ROG Harpe II Extreme Edition 20"),
+];
+
+/// One [`ASUS_NEW_KEYBOARDS`] row: `(wireless, cables, name, family)`.
+pub type AsusKeyboardRow = (&'static [u16], &'static [u16], &'static str, Option<&'static str>);
+
+const OMNI_FAMILY: &str = "ASUS ROG OMNI receiver";
+const SPEEDNOVA_FAMILY: &str = "ASUS ROG Harpe II Ace";
+
+/// table.js `ASUS_NEW_KEYBOARDS`: the same for keyboards: 0, or 2 as on the shared receivers. Those with a
+/// family are read through ASUS's shared receivers (rog_omni.rs), so only their cable is here.
+pub const ASUS_NEW_KEYBOARDS: &[AsusKeyboardRow] = &[
+    (&[0x1df1, 0x1e3d], &[0x1def, 0x1e3b], "ROG Falchion Ace HE", None),
+    (&[0x1e05, 0x1e41], &[0x1e03, 0x1e3f], "ROG Falchion Ace TKL HE", None),
+    (&[], &[0x1c2f], "ROG Falcata", Some(SPEEDNOVA_FAMILY)),
+    (&[], &[0x1ce8, 0x1e0a, 0x1e5b], "ROG Strix Morph 96", Some(OMNI_FAMILY)),
+    (&[0x1da0], &[0x1d9e], "ROG Azoth II", None),
+    (&[], &[0x1da2], "ROG Azoth Extreme Edition 20", Some(OMNI_FAMILY)),
+    (&[], &[0x1c10], "ROG Azoth 96 HE", Some(OMNI_FAMILY)),
+    (&[0x1d6a], &[0x1d68], "TX75 Analog", None),
+    (&[], &[0x1d45], "ProArt Keyboard KD300", Some("ASUS ProArt Keyboard KD300")),
+];
+
+/// [`asus_keyboard`] with or without the shared receivers' report id 2 in front.
+fn asus_keyboard_shifted(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
+    asus_keyboard(if f.first() == Some(&0x02) { &f[1..] } else { f }, 5)
+}
+
+/// The part of table.js `asusMice()` made from [`ASUS_NEW_MICE`] and [`ASUS_NEW_KEYBOARDS`], and the ROG Strix
+/// Carry.
+fn asus_new_devices() -> Vec<Entry> {
+    let mut entries = Vec::new();
+    for &(wireless, cable, name) in ASUS_NEW_MICE {
+        let channel = Some(vec![Rule::page(0xff01)]);
+        if let Some(wireless) = wireless {
+            entries.push(Entry {
+                channel: channel.clone(),
+                steps: vec![Step::new(pad(&[0x00, 0x12, 0x07], 64), asus_mouse).with_report_ids(vec![0x00, 0x03])],
+                ..Entry::new(&format!("ASUS {name}"), "mouse", 0x0b05, &[wireless])
+            });
+        }
+        entries.push(Entry {
+            family: wireless.is_none().then(|| SPEEDNOVA_FAMILY.to_string()),
+            wired: true,
+            channel,
+            steps: vec![Step::new(pad(&[0x00, 0x12, 0x07], 64), asus_mouse)],
+            ..Entry::new(&format!("ASUS {name} (cable)"), "mouse", 0x0b05, &[cable])
+        });
+    }
+    for &(wireless, cables, name, family) in ASUS_NEW_KEYBOARDS {
+        let channel = Some(vec![Rule::page(0xff00).usage(0x01)]);
+        if !wireless.is_empty() {
+            entries.push(Entry {
+                channel: channel.clone(),
+                steps: vec![Step::new(pad(&[0x00, 0x12, 0x01], 64), asus_keyboard_shifted).with_report_ids(vec![0x00, 0x02])],
+                ..Entry::new(&format!("ASUS {name}"), "keyboard", 0x0b05, wireless)
+            });
+        }
+        entries.push(Entry {
+            family: family.map(str::to_string),
+            wired: true,
+            channel,
+            steps: vec![Step::new(pad(&[0x00, 0x12, 0x01], 64), asus_keyboard_shifted)],
+            ..Entry::new(&format!("ASUS {name} (cable)"), "keyboard", 0x0b05, cables)
+        });
+    }
+    // ROG Strix Carry (AA cells): level in quarters at byte 6 on interface 1, no charging (G-Helper StrixCarry.cs).
+    entries.push(Entry {
+        channel: Some(vec![Rule::any().interface(1)]),
+        steps: vec![Step::new(pad(&[0x00, 0x12, 0x07], 65), |f, _, _| {
+            if is(f, 0, 0xff) && is(f, 1, 0xaa) {
+                return Some(OFFLINE);
+            }
+            (f.len() >= 7 && f[0] == 0x12 && f[1] == 0x07 && (1..=4).contains(&f[6])).then(|| Part::level(f[6] * 25))
+        })],
+        ..Entry::new("ASUS ROG Strix Carry", "mouse", 0x0b05, &[0x18b4])
+    });
+    entries
+}
 
 /// table.js `asusMice()`: the entries for [`ASUS_MICE`] (wireless, then cable, per row), then the
 /// Harpe II Ace's SPEEDNOVA 8K receiver. On their cable, the mice without a receiver of their own
@@ -1250,6 +1735,7 @@ pub fn asus_mice() -> Vec<Entry> {
             });
         }
     }
+    entries.extend(asus_new_devices());
     // The ROG Strix Impact II Wireless (0x1949, issue #343) answers the same 12 07 with its level in
     // quarters: G-Helper's StrixImpactIIWireless reads packet[5] * 25 (on mi_00). Not confirmed yet.
     entries.push(Entry {
@@ -1267,8 +1753,8 @@ pub fn asus_mice() -> Vec<Entry> {
     // report B0 with 04, on FF03/0001: B0 12 04 00 00 <level> .. <charging at 10>. HaloBattery's Raikiri build
     // (its issue #269) read 65 % on a real dongle while Armoury Crate showed 65 %; the owner's scan here has
     // B0 12 04 00 00 60 .. (96 %, near the 99 % they saw) and B0 FF AA, ROG's "nothing answered". The
-    // charging byte is ASUS GearLink's label, not seen changing on hardware. Not confirmed here yet.
-    // (upgrade-electron 87aa25c)
+    // charging byte is ASUS GearLink's label, seen changing with the cable in HaloBattery's #269. Not confirmed
+    // here yet. 1c91 is the pad on its cable, in the same Gear Link table. (upgrade-electron 87aa25c, 45c0635)
     entries.push(Entry {
         channel: Some(vec![Rule::page(0xff03).usage(0x01)]),
         steps: vec![Step::new(pad(&[0xb0, 0x12, 0x04], 64), |f, _, _| {
@@ -1280,7 +1766,7 @@ pub fn asus_mice() -> Vec<Entry> {
             }
             Some(Part::new(f[5], f[10] == 1))
         })],
-        ..Entry::new("ASUS ROG Raikiri II", "controller", 0x0b05, &[0x1c92])
+        ..Entry::new("ASUS ROG Raikiri II", "controller", 0x0b05, &[0x1c92, 0x1c91])
     });
     entries
 }
@@ -1295,6 +1781,14 @@ pub fn vgn_king() -> Step {
             Some(Part::level(f[17]))
         }
     })
+}
+
+/// table.js `PULSAR_FUSION2_STEPS`: register 81 the level (FF = the dongle has no mouse), 83 charging.
+pub fn pulsar_fusion2_steps() -> Vec<Step> {
+    vec![
+        pulsar_fusion2(0x81, |v| if v == 0xff { Some(OFFLINE) } else { (1..=100).contains(&v).then(|| Part::level(v)) }),
+        pulsar_fusion2(0x83, |v| Some(Part::charging(v == 1))).optional(),
+    ]
 }
 
 /// Pulsar's Sonix "Fusion2" dongles and mice (pulsar-mouse-linux): feature report 0, register
@@ -1757,7 +2251,7 @@ mod tests {
             assert_eq!(find(pid).name, "HECATE G5 Max (cable)");
         }
         assert_eq!(request(&find(0xa23f).steps[0])[0], 0xd0);
-        assert_eq!(hecate_battery(&[0xd0, 0x35, 0xbb, 0x0a, 0x00, 0x01, 101, 0], 0xd0), None, "101 % 101 is no level");
+        assert_eq!(hecate_battery(&[0xd0, 0x35, 0xbb, 0x0a, 0x00, 0x01, 101, 0], 0xd0, true), None, "101 % 101 is no level");
     }
 
     // test/recheck-1201.test.js 'Keychron Nape Pro: the receiver slot holds the pid little-endian (0440)'
@@ -1766,13 +2260,14 @@ mod tests {
     fn nape_linked_finds_a_nape_pro_in_any_slot() {
         let parse = |f: &[u8]| nape_linked(f, 0xd027, &none());
         assert_eq!(parse(&frame(&[0xb2, 0, 0x34, 0x34, 0x40, 0x04, 0x01])), Some(Part::empty()));
-        assert_eq!(parse(&frame(&[0xb2, 0, 0x34, 0x34, 0x40, 0x04, 0x00])), None, "slot not connected");
+        assert_eq!(parse(&frame(&[0xb2, 0, 0x34, 0x34, 0x40, 0x04, 0x00])), Some(OFFLINE), "slot not connected");
+        assert_eq!(parse(&frame(&[0xb2, 0, 0x34, 0x34, 0x60, 0x08, 0x01])), None, "another mouse");
         let mut b2 = vec![0u8; 32];
         b2[0] = 0xb2;
         b2[7..12].copy_from_slice(&[0x34, 0x34, 0x40, 0x04, 1]);
         assert_eq!(parse(&b2), Some(Part::empty()));
         b2[11] = 0;
-        assert_eq!(parse(&b2), None);
+        assert_eq!(parse(&b2), Some(OFFLINE));
         let mut third = vec![0u8; 17];
         third[0] = 0xb2;
         third[12..17].copy_from_slice(&[0x34, 0x34, 0x40, 0x04, 1]);
@@ -1893,8 +2388,10 @@ mod tests {
         reply[3] = 0x01;
         reply[6] = 63;
         reply[63] = 0xa1u8.wrapping_sub(reply[..63].iter().fold(0u8, |a, b| a.wrapping_add(*b)));
-        assert_eq!(nordic_battery(&reply, 0x073c, &none()), Some(Part::level(63)));
+        assert_eq!(nordic_battery(&reply, 0x073c, &none()), Some(Part::new(63, false)));
         reply[63] = reply[63].wrapping_add(1);
+        assert_eq!(nordic_battery(&reply, 0x073c, &none()), Some(Part::new(63, false)));
+        reply[5] = 0x32; // no charge state
         assert_eq!(nordic_battery(&reply, 0x073c, &none()), Some(Part::level(63)));
         // the level at 11 when bytes 6-7 are 15 19
         let mut b = vec![0u8; 64];
@@ -1904,7 +2401,7 @@ mod tests {
         b[7] = 0x19;
         b[11] = 72;
         b[63] = 0xa1u8.wrapping_sub(b[..63].iter().fold(0u8, |a, x| a.wrapping_add(*x)));
-        assert_eq!(nordic_battery(&b, 0x0728, &none()), Some(Part::level(72)));
+        assert_eq!(nordic_battery(&b, 0x0728, &none()), Some(Part::new(72, false)));
         assert_eq!(nordic_battery(&b[..63], 0x0728, &none()), None, "short");
         assert_eq!(nordic_request(0x41, 0xde)[1..5], [0x41, 0x00, 0x81, 0x01]);
     }
@@ -2013,8 +2510,8 @@ mod tests {
         let rules = md200.channel.as_ref().unwrap();
         assert_eq!((rules[0].usage_page, rules[0].interface, rules[1].usage_page, rules[1].interface), (Some(0xff01), Some(2), None, Some(2)));
         // one entry per id, wireless before cable per row, the receiver last
-        assert_eq!(entries.len(), 13 + 17 + 3, "the Strix Impact II, the Harpe II Ace receiver and the Raikiri II (87aa25c)");
-        assert_eq!(entries.last().unwrap().product_ids, [0x1c92]);
+        assert_eq!(entries.len(), 69, "as many as asusMice() in table.js (45c0635)");
+        assert_eq!(entries.last().unwrap().product_ids, [0x1c92, 0x1c91]);
         assert_eq!(entries[entries.len() - 2].product_ids, [0x1ad0]);
         assert!(find(0x1a72).is_none(), "the Gladius III AimPoint's own receiver entry is elsewhere");
     }
