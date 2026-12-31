@@ -121,7 +121,12 @@ gh release view vX.Y.Z-fork.N -R rurute/battery-hub
 
 - Rust 版のアプリは、`scripts/fork-rust-version.js` の `FORK_PUBKEY` と組になる秘密鍵で署名され、署名に同じ版数が入った更新だけを受け取る。
 - 秘密鍵は、GitHub の Secret `FORK_UPDATER_PRIVATE_KEY` と、手元のパスワード管理ツールなどの控えだけに置く。Secret からは取り出せない。
-- なくしたとき、漏れたとき: 鍵を作り直して（`npx --yes @tauri-apps/cli@2.13.0 signer generate --ci -w <ファイル>`）、Secret と `FORK_PUBKEY` を替え、新しいリリースを出す。前の鍵の版には自動更新が届かないので、PC に 1 度手で入れる。
+- なくしたとき、漏れたとき: 鍵を作り直して替える。前の鍵の版には自動更新が届かないので、PC に 1 度手で入れる。
+  1. **リポジトリの外**に作る: `npx --yes @tauri-apps/cli@2.13.0 signer generate --ci -w ~/battery-hub-fork-updater.key`（前の鍵のファイルが残っていれば、先に片付ける）
+  2. Secret を替える: `gh secret set FORK_UPDATER_PRIVATE_KEY -R rurute/battery-hub < ~/battery-hub-fork-updater.key`
+  3. `~/battery-hub-fork-updater.key.pub` の中身（公開鍵）を `FORK_PUBKEY` に入れて PR にする
+  4. 秘密鍵をパスワード管理ツールなどの控えに入れ、控えを開けることを確かめてから、`~/battery-hub-fork-updater.key` を消す
+  5. 次の番号で新しいリリースを出し、PC に手で入れる
 
 ## fork のリリース（Electron 版、Rust 版を公開するまで）
 
