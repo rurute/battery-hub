@@ -173,3 +173,13 @@ test('the command fails on another version', () => {
 ### HUMAN と行うこと（この計画の外）
 
 PR の merge → タグ `v3.0.0-fork.1` の push → 下書きで止まることと 5 つのファイル、`rust-release.yml` の skip を確かめる → PC の切り替え → 公開。自動更新は次の fork のリリースで確かめる。
+
+## レビューの記録
+
+Codex（`codex exec`、read-only、MCP サーバは 0 件、起動ログの確認は 2 回とも clean）による独立レビュー。採用ゲートは 2 回とも満たした。
+
+- 1 回目: 対象 `9f5f28e`、新規、CHANGES_REQUESTED。D を 5 件指摘し、すべて直した。F1: `gh` の手順に `GH_TOKEN` が無い。F2: 期待値をテスト対象の関数から作っていた。F3: 文書の PR がレビューを通らない。F4: 冒頭の指示が spec の進め方と違う。F5: `gh api` に `-R` は付けられない。
+- 2 回目: run `20261231-102645-plan`、対象 `6d39b5b`、比較元 `9f5f28e`、APPROVE。新しい指摘なし、F1〜F5 は解消。
+- S と H: なし。
+- 残る限界: レビュアはビルド、テスト、GitHub 上の状態を確かめていない。
+- 実装への移行は HUMAN の承認ではなく、常設の委任 S1 による（同じ run の `standing-delegation.txt`）。
