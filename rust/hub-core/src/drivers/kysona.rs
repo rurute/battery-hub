@@ -84,10 +84,62 @@ const VGN_COMPX_PIDS: [u16; 16] = [
 ///   (commitblyat/compx-mouse-tool PROTOCOL.md, on the mouse with firmware 2.00; krisgfx9 caught
 ///   08 04 00 00 00 02 5f 00 0f f4 .. e5 at 95 %, 4084 mV). Not confirmed on hardware here.
 ///   (upgrade-electron ac4b0b5)
-const OTHER_BRANDS: [&str; 13] = [
-    "046a:0330", "046a:0332", "3710:5406", "3710:3414", "3710:3510", "3710:3527", "3710:5504", "3710:7507", "33e4:3854", "3367:1961", "14a5:c009",
+/// - Pwnage Symm 3, dongle 3662:2012 (Pwnage's own web hub 3.5.5: Command.BatteryLevel 4, percent at 6, charging
+///   at 7; krisgfx9 caught 08 04 00 00 00 02 28 00 0E CE .. 43 at 40 %) and cable 3662:2011 (the hub's list). Not
+///   confirmed on hardware here. (upgrade-electron 00ad686)
+const OTHER_BRANDS: [&str; 21] = [
+    "046a:0330", "046a:0332", "3662:2012", "3662:2011", "3710:5406", "3710:3414", "3710:3510", "3710:3527", "3710:5504", "3710:7507", "33e4:3854", "3367:1961", "14a5:c009",
     "14a5:c010", "35bb:d3fb",
+    // Corsair SABRE v2 PRO, MG and CF, receivers and cables (Corsair's own web hub; 50 %, 3863 mV on 1b1c:2b2a).
+    // (upgrade-electron 45c0635)
+    "1b1c:2b2a", "1b1c:2b34", "1b1c:2b35", "1b1c:2b28", "1b1c:2b29", "1b1c:2b25",
 ];
+
+/// kysona.js `MORE_COMPX`, added for 3.0 from the makers' own lists (none confirmed on hardware here): Pulsar's
+/// cMouse page (HaloBattery #660 read 5502 and 3524), G-Wolves env-models.json (3619 and 5618 read on hardware),
+/// DAREU's JM list (krisgfx9 read 1074, 1090, 1154, 1196), HATOR's hub, HECATE's Compx mice, Hitscan
+/// Hyperlight's 1K receiver, ENDORFY LIV Plus, Endgame Gear XM2we and OP1we on their cable. (upgrade-electron a0ac74d)
+#[rustfmt::skip]
+const MORE_COMPX: [(u16, &[u16]); 8] = [
+    (0x3710, &[
+        0x5501, 0x5502, 0x5503, 0x5407, 0x5601, 0x5603, 0x3415, 0x3501, 0x3502, 0x3503, 0x3504, 0x3505, 0x3506, 0x3507, 0x3508, 0x3509,
+        0x3511, 0x3512, 0x3513, 0x3514, 0x3515, 0x3516, 0x3517, 0x3518, 0x3519, 0x3520, 0x3521, 0x3522, 0x3523, 0x3524, 0x3525, 0x3526,
+        0x3528, 0x3529, 0x3601, 0x3603, 0x3604, 0x3605, 0x3606, 0x3607, 0x3608, 0x3609, 0x3610, 0x3611, 0x3612, 0x3613, 0x3614, 0x3615,
+        0x3618, 0x3619, 0x7501, 0x7502, 0x7503, 0x7504, 0x7505, 0x7506, 0x7508, 0x7509, 0x7510, 0x7601, 0x7602, 0x7603, 0x7604, 0x7605,
+        0x9502, 0x9503, 0x9601,
+    ]),
+    (0x33e4, &[
+        0x3850, 0x2791, 0x5391, 0x3591, 0x5618, 0x5619, 0x5418, 0x5419, 0x5219, 0x4718, 0x4719, 0x3619, 0x3519, 0x1619, 0x2719, 0x2619,
+        0x4219, 0x2119, 0x1719, 0x9929,
+    ]),
+    (0x260d, &[
+        0x1074, 0x1084, 0x1108, 0x1107, 0x1114, 0x1115, 0x1112, 0x1117, 0x1118, 0x1283, 0x1135, 0x1134, 0x1136, 0x1154, 0x1153, 0x1185,
+        0x1196, 0x1217, 0x1156, 0x1155, 0x1165, 0x1168, 0x1181, 0x1182, 0x1163, 0x1298, 0x1305, 0x1319, 0x1335, 0x1175, 0x1174, 0x1193,
+        0x1244, 0x1271, 0x1219, 0x1218, 0x1220, 0x1233, 0x1235, 0x1287, 0x1304, 0x1328, 0x1227, 0x1226, 0x1238, 0x1237, 0x1295, 0x1316,
+        0x1337, 0x1246, 0x1245, 0x1259, 0x1284, 0x1286, 0x1302, 0x1303, 0x1329, 0x1257, 0x1250, 0x1258, 0x1289, 0x1261, 0x1260, 0x1264,
+        0x1265, 0x1299, 0x1330, 0x1334, 0x1288, 0x1301, 0x1333, 0x1332, 0x1090,
+    ]),
+    (0x379a, &[
+        0x3308, 0x3307, 0x3319, 0x3318, 0x3322, 0x3321, 0x0cf0, 0x0cef, 0x3331, 0x3330, 0x3328, 0x3327, 0x3608, 0x3607, 0x3901, 0x3900,
+        0x3904, 0x3903, 0x3907, 0x3906, 0x3930, 0x3929, 0x0cec, 0x0ceb,
+    ]),
+    (0x35bb, &[
+        0xd3fc, 0xd018, 0xd013, 0xd012, 0xd017, 0xd016, 0xd011, 0xd010, 0xd3fa, 0xd3fd,
+    ]),
+    (0x3770, &[
+        0x0200, 0x0100,
+    ]),
+    (0x3299, &[
+        0x00a7, 0x00a6,
+    ]),
+    (0x3367, &[
+        0x1960, 0x1962,
+    ]),
+];
+
+fn is_other_brand(d: &LogicalDevice) -> bool {
+    OTHER_BRANDS.contains(&d.id_hex().as_str()) || MORE_COMPX.iter().any(|(v, ids)| *v == d.vendor_id && ids.contains(&d.product_id))
+}
 
 /// Receivers whose report 9 level is 0-10 without saying so: VSG Aquila Fly 25a7:fa3f (issue #224,
 /// checked against VSG's own software from 10 to 100%) and 25a7:fa07, the Redragon M913's receiver,
@@ -202,7 +254,7 @@ pub(crate) fn matches(d: &LogicalDevice) -> bool {
     if d.vendor_id == VGN {
         return VGN_COMPX_PIDS.contains(&d.product_id) && d.has_collection(0xff02, 0x0002);
     }
-    if OTHER_BRANDS.contains(&d.id_hex().as_str()) {
+    if is_other_brand(d) {
         return d.has_collection(0xff02, 0x0002);
     }
     if KNOWN_VENDOR_IDS.contains(&d.vendor_id) {
@@ -233,6 +285,8 @@ pub fn parse_frame(arr: &[u8], tenths: bool) -> Option<Reading> {
 /// PageDeviceInfoJm.BatteryCallback) draws a charging bolt for state 2 as well (#392).
 /// (upgrade-electron a89926b)
 const DAREU: u16 = 0x260d;
+/// The SABRE v2 PRO: Corsair's own hub counts state 2 as charging too.
+const CORSAIR: u16 = 0x1b1c;
 
 /// JS `parseFrame(arr, tenths, twoCharges)`: `two_charges` counts state 2 of an 08 04 frame as
 /// charging too (DAREU).
@@ -383,7 +437,7 @@ pub(crate) fn read_mouse(io: &mut impl HidIo, d: &LogicalDevice) -> Res<Reading>
     // so a device report shows where it failed.
     let answers = answer_channel(d);
     let tenths = reads_tenths(d);
-    let two_charges = d.vendor_id == DAREU;
+    let two_charges = d.vendor_id == DAREU || d.vendor_id == CORSAIR;
     let mut failures: Vec<(&Channel, String)> = Vec::new();
     for (i, channel) in channels.iter().enumerate() {
         match read_from(io, channel, if i == 0 { answers } else { None }, tenths, two_charges) {
@@ -915,6 +969,20 @@ mod tests {
         assert_eq!(pulsar_level(Some(3600), false), Some(20));
     }
 
+    // test/devices-30b.test.js 'Corsair SABRE v2 PRO speaks the Compx frame; 2 is charging too'
+    #[test]
+    fn corsair_sabre_v2_pro_speaks_the_compx_frame_2_is_charging_too() {
+        for (state, charging) in [(0, false), (1, true), (2, true)] {
+            let mut fake = Fake::default();
+            let path = ["sabre-0", "sabre-1", "sabre-2"][usize::from(state)];
+            let sabre = device(0x1b1c, 0x2b2a, &[(0xff02, 2, path)]);
+            assert_eq!(detected(&sabre), Some("kysona"));
+            script(&mut fake, path, vec![vec![], status_on(), reply(50, state)]);
+            let reading = read_mouse(&mut fake, &sabre).unwrap();
+            assert_eq!((reading.capacity, reading.charging), (50, Some(charging)));
+        }
+    }
+
     // test/check-1212.test.js 'Redragon King Pro 4K receivers use the voltage table, other 3554 ids keep
     // the mouse's byte (#432)'
     // test/check-1212.test.js 'DAREU Compx receivers: charging state 2 is charging too, other makers only 1
@@ -1418,7 +1486,7 @@ mod tests {
         assert_eq!(detected(&device(0x373b, 0x1085, &[(0xff02, 2, "b1"), (0xff04, 2, "b2")])), Some("kysona"));
         // the chip layout needs both collections, with these usages
         assert!(!matches(&device(0x373b, 0x1085, &[(0xff02, 2, "d1"), (0xff04, 1, "d2")])));
-        assert!(!matches(&device(0x260d, 0x1074, &[(0xff02, 2, "e1")])));
+        assert!(!matches(&device(0x260d, 0x1075, &[(0xff02, 2, "e1")]))); // 1074 is on DAREU's own list since 3.0
     }
 
     #[test]

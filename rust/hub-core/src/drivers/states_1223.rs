@@ -197,7 +197,7 @@ fn steelseries_mice_only_the_answer_to_our_own_question_counts() {
 
 #[test]
 fn corsair_a_charging_answer_meant_for_icue_is_no_level() {
-    let last = entry(0x1b1c, 0x2a02).steps.len() - 1;
+    let last = entry(0x1b1c, 0x2a02).steps.len() - 2; // before the charging question
     assert_eq!(step(0x1b1c, 0x2a02, last, &[0x01, 0x01, 0x02, 0x00, 0x02, 0x00]), None);
     assert_eq!(step(0x1b1c, 0x2a02, last, &[0x01, 0x01, 0x02, 0x00, 0x70, 0x03]), level(88));
     assert_eq!(step(0x1b1c, 0x2b42, 0, &[0x01, 0, 0x01, 0x02, 0, 0x02, 0]), None);
@@ -256,9 +256,9 @@ fn sonix_keyboards_charging_state_2_is_charging_too() {
 fn waizowl_ogm_8k_an_answer_whose_bytes_do_not_add_up_is_still_the_level() {
     let mut f = pad(&[0x41, 0x00, 0x8c, 0x01, 0, 0, 0x1d, 0, 0x01, 0x03, 0x06], 64);
     f[63] = 0x2c;
-    assert_eq!(step(0x1915, 0x0728, 0, &f), level(29));
+    assert_eq!(step(0x1915, 0x0728, 0, &f), both(29, false));
     f[3] = 0x03;
-    assert_eq!(step(0x1915, 0x0728, 0, &f), level(29));
+    assert_eq!(step(0x1915, 0x0728, 0, &f), both(29, false));
     let own = entry(0x1915, 0x0728).steps[0].request.build(&Partial::default()).unwrap();
     assert_eq!(step(0x1915, 0x0728, 0, &own[1..]), None, "our own question");
 }
@@ -285,6 +285,9 @@ fn a_step_that_may_stay_unanswered_or_be_refused_does_not_lose_the_level() {
     assert!(run(vec![level(half()), silent()]).unwrap_err().contains("timeout"));
     assert_eq!(run(vec![level(None).optional()]), Err("waiting for device to report".to_string()));
     assert_eq!(run(vec![level(Some(OFFLINE)).optional(), level(half())]), Err("headset is off".to_string()));
+    // test/check-1223.test.js 'an "off" from an optional question after the level keeps the level; before it, it is off'
+    assert_eq!(run(vec![level(half()), level(Some(OFFLINE)).optional()]), Ok((50, None)));
+    assert_eq!(run(vec![level(half()), level(Some(OFFLINE))]), Err("headset is off".to_string()));
 }
 
 // ---- brand drivers (test/states-1223-brands.test.js, upgrade-electron 12ef53d) ----

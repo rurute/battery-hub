@@ -6,6 +6,7 @@
 //! - `mod.rs` (this file): the data model shared by everything below, `find`, `devices()`.
 //! - `helpers.rs`: table.js lines 1-470 (OFFLINE, evisionPower, hidppVoltageStep, bragiStep, ...).
 //!   Its top has the guide for writing entries.
+//! - `table_more.rs`, `table_audio.rs`: table-more.js and table-audio.js, the last entries of `DEVICES`.
 //! - `devices1.rs` .. `devices4.rs`: the `DEVICES` entries, in table.js order, split in four
 //!   consecutive runs. `devices()` concatenates them in that order; order matters because
 //!   `find` returns the first match (entries with a `product` pattern come before same-id ones).
@@ -30,6 +31,8 @@ mod devices1;
 mod devices2;
 mod devices3;
 mod devices4;
+mod table_audio;
+mod table_more;
 
 /// What the JS parse returned: `{ offline: true }`, or fields to merge (`{}` = `Fields::default()`),
 /// or `Fail` for a parse that threw: the answer is understood and the read fails with that message
@@ -209,6 +212,9 @@ pub enum Via {
     Feature,
     /// `via: 'feature-input'`: send the request as a feature report, then read input reports.
     FeatureInput,
+    /// `via: 'listen'`: ask nothing: the newest report the device sent by itself since the last read,
+    /// else one that comes within `timeout_ms`.
+    Listen,
 }
 
 pub struct Step {
@@ -230,9 +236,16 @@ pub struct Step {
     pub tries: Option<u32>,
     /// `timeoutMs` (default 1500).
     pub timeout_ms: Option<u64>,
+    /// `againMs`: ask again that often while waiting, for a device that misses most questions.
+    pub again_ms: Option<u64>,
     /// `optional: true`: the step may stay unanswered or be refused; what the other steps read still
-    /// counts.
+    /// counts, and an "off" it answers after the level is known doesn't undo that level.
     pub optional: bool,
+    /// `silentIsOff: true`: no answer means the device is off, so no other collection is asked for it.
+    pub silent_is_off: bool,
+    /// A `_` key an earlier step may have left: the device is off, said only now (JS: a request function that
+    /// throws "<kind> is off").
+    pub off_if: Option<&'static str>,
 }
 
 impl Default for Step {
@@ -250,7 +263,10 @@ impl Default for Step {
             wait_ms: None,
             tries: None,
             timeout_ms: None,
+            again_ms: None,
             optional: false,
+            silent_is_off: false,
+            off_if: None,
         }
     }
 }
@@ -269,7 +285,10 @@ impl Step {
             wait_ms: None,
             tries: None,
             timeout_ms: None,
+            again_ms: None,
             optional: false,
+            silent_is_off: false,
+            off_if: None,
         }
     }
 
@@ -302,6 +321,11 @@ impl Step {
         Step { request: Request::Bytes(request), no_reply: true, wait_ms: Some(wait_ms), ..Step::default() }
     }
 
+    /// `{ via: 'listen', parse }`: a device that only sends its level by itself.
+    pub fn listen(parse: impl Fn(&[u8], u16, &Partial) -> Option<Part> + Send + Sync + 'static) -> Self {
+        Step { via: Via::Listen, parse: Box::new(parse), ..Step::default() }
+    }
+
     /// Sets a fixed `request`.
     pub fn with_request(mut self, request: Vec<u8>) -> Self {
         self.request = Request::Bytes(request);
@@ -329,6 +353,18 @@ impl Step {
     /// Sets `timeoutMs`.
     pub fn with_timeout(mut self, timeout_ms: u64) -> Self {
         self.timeout_ms = Some(timeout_ms);
+        self
+    }
+
+    /// Sets `againMs`.
+    pub fn with_again(mut self, again_ms: u64) -> Self {
+        self.again_ms = Some(again_ms);
+        self
+    }
+
+    /// `silentIsOff: true`.
+    pub fn silent_is_off(mut self) -> Self {
+        self.silent_is_off = true;
         self
     }
 
@@ -433,12 +469,17 @@ pub struct Entry {
     pub product: Option<Regex>,
     /// Reached over its cable: silence does not mean off.
     pub wired: bool,
+    /// `manyModels`: a cable id many keyboards share, wired-only ones too (see cable.rs).
+    pub many_models: bool,
     /// `channel`: a rule or a list of rules, tried rule by rule. `None` = every collection with
     /// usage page >= 0xFF00.
     pub channel: Option<Vec<Rule>>,
     pub steps: Vec<Step>,
     pub fallback_steps: Option<Vec<Step>>,
     pub fallback_on_refusal: bool,
+    /// `stepsOn`: (usage page, steps) for a collection the maker reads another way, in place of `steps`
+    /// and `fallback_steps`.
+    pub steps_on: Vec<(u16, Vec<Step>)>,
     pub wake: Option<Wake>,
 }
 
@@ -452,10 +493,12 @@ impl Default for Entry {
             product_ids: Vec::new(),
             product: None,
             wired: false,
+            many_models: false,
             channel: None,
             steps: Vec::new(),
             fallback_steps: None,
             fallback_on_refusal: false,
+            steps_on: Vec::new(),
             wake: None,
         }
     }
@@ -480,6 +523,8 @@ static DEVICES: std::sync::LazyLock<Vec<Entry>> = std::sync::LazyLock::new(|| {
     all.extend(devices2::entries());
     all.extend(devices3::entries());
     all.extend(devices4::entries());
+    all.extend(table_more::entries());
+    all.extend(table_audio::entries());
     all
 });
 
@@ -531,7 +576,7 @@ mod tests {
         let one = |r: &Rule| {
             let usage = match r.usage {
                 UsageRule::Any => json!("any"),
-                UsageRule::Absent => json!("none"),
+                UsageRule::Absent | UsageRule::Is(0) => json!("none"),
                 UsageRule::Is(u) => json!(u),
             };
             json!({ "page": r.usage_page, "usage": usage, "interface": r.interface, "path": r.path.as_ref().map(Regex::as_str) })
@@ -553,11 +598,12 @@ mod tests {
                 Via::Exchange => "exchange",
                 Via::Feature => "feature",
                 Via::FeatureInput => "feature-input",
+                Via::Listen => "listen",
             };
             json!({
                 "via": via, "request": request, "noReply": s.no_reply, "reportId": s.report_id, "reportIds": s.report_ids, "length": s.length,
                 "wait": s.wait_ms.unwrap_or(50), "tries": s.tries.filter(|t| *t != 0).unwrap_or(4), "timeout": s.timeout_ms.filter(|t| *t != 0).unwrap_or(1500),
-                "optional": s.optional,
+                "optional": s.optional, "again": s.again_ms, "silentIsOff": s.silent_is_off,
             })
         };
         steps.iter().map(one).collect()
@@ -573,9 +619,10 @@ mod tests {
         for (i, (js, e)) in theirs.iter().zip(devices()).enumerate() {
             let ours = json!({
                 "name": e.name, "family": e.family, "kind": e.kind, "vendorId": e.vendor_id, "productIds": e.product_ids,
-                "product": e.product.as_ref().map(Regex::as_str), "wired": e.wired, "channel": e.channel.as_deref().map(rules_json),
+                "product": e.product.as_ref().map(Regex::as_str), "wired": e.wired, "manyModels": e.many_models, "channel": e.channel.as_deref().map(rules_json),
                 "steps": steps_json(&e.steps), "fallbackSteps": e.fallback_steps.as_deref().map(steps_json),
                 "fallbackOnRefusal": e.fallback_on_refusal,
+                "stepsOn": e.steps_on.iter().map(|(page, steps)| json!({ "page": page, "steps": steps_json(steps) })).collect::<Vec<_>>(),
                 "wake": e.wake.as_ref().map(|w| json!({ "channel": rules_json(&w.channel), "request": w.request, "wait": w.wait_ms.unwrap_or(200) })),
             });
             for (key, js) in js.as_object().unwrap() {

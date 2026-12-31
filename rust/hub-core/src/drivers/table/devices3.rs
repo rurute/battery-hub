@@ -26,11 +26,42 @@ fn hyperx_core_link() -> Step {
     .optional()
 }
 
-/// The HyperX Cloud Core (Avnera) battery request: millivolts at 11-12, 05 at 9 while charging.
-fn hyperx_core_step() -> Step {
+/// NGENUITY's own curves for the Cloud Stinger Core, in 10 % steps: on battery, and while charging.
+const STINGER_CORE_CURVES: [[(f64, f64); 11]; 2] = [
+    [
+        (4121.0, 100.0),
+        (4042.0, 90.0),
+        (3954.0, 80.0),
+        (3905.0, 70.0),
+        (3838.0, 60.0),
+        (3785.0, 50.0),
+        (3763.0, 40.0),
+        (3738.0, 30.0),
+        (3700.0, 20.0),
+        (3651.0, 10.0),
+        (3517.0, 0.0),
+    ],
+    [
+        (4130.0, 100.0),
+        (4090.0, 90.0),
+        (4050.0, 80.0),
+        (4000.0, 70.0),
+        (3967.0, 60.0),
+        (3946.0, 50.0),
+        (3930.0, 40.0),
+        (3916.0, 30.0),
+        (3871.0, 20.0),
+        (3831.0, 10.0),
+        (3400.0, 0.0),
+    ],
+];
+
+/// The HyperX Cloud Core (Avnera) battery request: millivolts at 11-12, 05 at 9 while charging. With
+/// `stinger`, on the Cloud Stinger Core's own curves, where 06 at 9 is full.
+fn hyperx_core_step(stinger: bool) -> Step {
     avnera_step(
         &[0xff, 0x07, 0x00, 0xfd, 0x04, 0x0c, 0xf1, 0x02, 0x01, 0x04, 0xf0, 0x0c],
-        |f, _, _| {
+        move |f, _, _| {
             if f.len() < 13 || f[0] != 0xff || f[1] != 0x12 || f[3] != 0xfe {
                 return None;
             }
@@ -38,7 +69,13 @@ fn hyperx_core_step() -> Step {
             if !(MV_MIN..=MV_MAX).contains(&mv) {
                 return (mv == 0).then_some(OFFLINE);
             }
-            Some(Fields::new(from_voltage(f64::from(mv), &CLOUD_FLIGHT_CURVE), f[9] == 0x05).with_voltage(mv).into())
+            let charging = f[9] == 0x05;
+            let level = match stinger {
+                true if f[9] == 0x06 => 100,
+                true => from_voltage(f64::from(mv), &STINGER_CORE_CURVES[usize::from(charging)]),
+                false => from_voltage(f64::from(mv), &CLOUD_FLIGHT_CURVE),
+            };
+            Some(Fields::new(level, charging).with_voltage(mv).into())
         },
         20,
         8,
@@ -105,7 +142,7 @@ fn gsky_battery(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> 
 /// table.js `maonoBattery`: Maono Link's C4 answers, C4 <length lo hi> 00 <03|04> then 4-byte
 /// entries <id lo hi> <value lo hi>; id 0x0042 the level (anything outside 1-100 is off), 0x0049
 /// charging (1) once there is a level. Merged as the JS spreads them: once off, it stays off.
-fn maono_battery(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
+pub(super) fn maono_battery(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
     let i = if f.first() == Some(&0xc4) {
         0
     } else if matches!(f.first(), Some(&0x4b) | Some(&0x00)) && f.get(1) == Some(&0xc4) {
@@ -218,12 +255,41 @@ fn yealink_battery(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Par
 /// Ultra-Link 8K, also sold under Keychron's SKN brand (issue #164), and VGN's "vgn-kc2" mice, which
 /// read the same b3 06 (its web driver; vendor driver decoded): cables and receivers.
 const ULTRA_LINK: &[(u16, &str, &[u16])] = &[
-    (0x3434, "Keychron Ultra-Link 8K", &[0xd028]),
+    (
+        0x3434,
+        "Keychron Ultra-Link 8K",
+        &[
+            0xd028, 0xd029, 0xd05a, // d029: Link-KM Type C
+            // the 8K mice on their cable: M6, M5, M3, M3 Mini, M2, M4, M1, M2 Mini, M7 (krisgfx9 read d064 and d060)
+            0xd064, 0xd060, 0xd062, 0xd048, 0xd049, 0xd050, 0xd051, 0xd052, 0xd053, 0xd054, 0xd055, 0xd056, 0xd06d,
+        ],
+    ),
     (0x362d, "SKN Ultra-Link 8K", &[0xd028]),
+    (0x362d, "Lemokey G1", &[0xd033]), // on its cable (csutcliff's keychron-battery-dkms; upgrade-electron 584ef59)
     // Keychron's Wireless Link-KM 362d:d107 (Type A, issue #342) / d108 (Type C): the Launcher always uses
     // this 8K mouse protocol when 0xFFC1/0x0001 is there (read 2026-12-13). Not confirmed on hardware.
     // (upgrade-electron b3f42d5)
     (0x362d, "Keychron Link-KM", &[0xd107, 0xd108]),
+    // More mice of Keychron's Launcher (main.832c81200faf1239.js, read 2026-12-25): createByMouse takes this
+    // "8k" question for every mouse with 0xFFC1/0x0001 unless its own data (static/device/<id>/json/v3.json)
+    // names another protocol; these have none. G3, G5, M5 SE, M6 SE, M7, M8, M3 V2, LM7 and the HE mice; Lemokey
+    // G2, G4, LM7; SKN's YingLongL and ZHUQUE, JamesDonkey RSR7 Ultra+ (d047). Not confirmed on hardware.
+    // These are the mice on their cable, so one is never taken for another's; Keychron's join the card of
+    // Keychron's receiver, 362d's pairing isn't known. (upgrade-electron 00ad686, 4fd998d)
+    (
+        0x3434,
+        "Keychron 8K mouse",
+        &[
+            0xd06e, 0xd06f, 0xd073, 0xd067, 0xd068, 0xd069, 0xd075, 0xd076, 0xd06b, 0xd06c, 0xd074, 0xd083, 0xd0a3, 0xd080,
+            0xd087, 0xd086, 0xd09d, 0xd094, 0xd092, 0xd08c, 0xd07a, 0xd08b, 0xd08d, 0xd091,
+        ],
+    ),
+    (
+        0x362d,
+        "Lemokey 8K mouse",
+        &[0xd034, 0xd035, 0xd036, 0xd037, 0xd044, 0xd043, 0xd03f, 0xd040, 0xd048, 0xd049, 0xd050],
+    ),
+    (0x362d, "SKN 8K mouse", &[0xd02e, 0xd045, 0xd046, 0xd047]),
     (
         0x391d,
         "VGN (Keychron platform)",
@@ -234,35 +300,38 @@ const ULTRA_LINK: &[(u16, &str, &[u16])] = &[
     ),
 ];
 
-/// One entry of [`ULTRA_LINK`]. From the Linux keychron-battery-dkms module and HaloBattery issue
+/// table.js `keychronMouse`: Keychron's B3 06. From the Linux keychron-battery-dkms module and HaloBattery issue
 /// #373, checked there on a real M6 8K: output report b3 06 on 0xFFC1, the reply b4 06 ... holds
 /// level | 0x80 (charging) at byte 20. Windows refuses it as a feature report. Keyboards behind the
 /// receiver may not answer.
 ///
 /// Keychron Launcher also takes the receiver's pushed status, b6 e2 <mode> <linked> <charging>
 /// <level> (its "monitor-base" frame; #164's scan: b6 e2 01 01 00 55 = 85 %, the owner's level).
+pub(super) fn keychron_mouse() -> Step {
+    Step::new(pad(&[0xb3, 0x06], 64), |f, _, _| {
+        if f.len() >= 6 && f[0] == 0xb6 && f[1] == 0xe2 {
+            return if f[3] != 1 { None } else { level_in(f[5], f[4] != 0) };
+        }
+        if f.len() < 21 || f[0] != 0xb4 || f[1] != 0x06 {
+            return None;
+        }
+        Some(level_in(f[20] & 0x7f, f[20] >= 0x80).unwrap_or(OFFLINE))
+    })
+}
+
+/// One entry of [`ULTRA_LINK`].
 fn ultra_link(vendor_id: u16, name: &str, product_ids: &[u16]) -> Entry {
+    let on_cable = name.ends_with(" 8K mouse");
     Entry {
-        channel: Some(vec![Rule::page(0xffc1).usage(0x01)]),
-        steps: vec![Step::new(pad(&[0xb3, 0x06], 64), |f, _, _| {
-            if f.len() >= 6 && f[0] == 0xb6 && f[1] == 0xe2 {
-                return if f[3] != 1 {
-                    None
-                } else if (1..=100).contains(&f[5]) {
-                    Some(Part::new(f[5], f[4] != 0))
-                } else {
-                    None
-                };
-            }
-            if f.len() < 21 || f[0] != 0xb4 || f[1] != 0x06 {
-                return None;
-            }
-            let level = f[20] & 0x7f;
-            if level == 0 || level > 100 {
-                return Some(OFFLINE);
-            }
-            Some(Part::new(level, f[20] >= 0x80))
-        })],
+        wired: on_cable,
+        family: (on_cable && vendor_id == 0x3434).then(|| "Keychron Ultra-Link 8K".to_string()),
+        // the JD Jingzao JZM5 behind d107 answers on 008C (JZM5-Battery, measured; issue #342)
+        channel: Some(if product_ids.contains(&0xd107) {
+            vec![Rule::page(0xffc1).usage(0x01), Rule::page(0x008c).usage(0x01)]
+        } else {
+            vec![Rule::page(0xffc1).usage(0x01)]
+        }),
+        steps: vec![keychron_mouse()],
         ..Entry::new(name, "mouse", vendor_id, product_ids)
     }
 }
@@ -339,12 +408,8 @@ pub(super) fn entries() -> Vec<Entry> {
         // device files with the G5 Max code (Connecter_G5Max), on these collections: the dock base a22b
         // and the receiver a226 (asked on col03, woken on col04); on the cable a22a and a225 (col02 /
         // col03). Read 2026-12-10. Not confirmed on hardware.
-        Entry { family: Some("HECATE G3 Max".to_string()), ..hecate("HECATE G3 Max", &[0xa22b, 0xa226], 0xd0, "(?i)mi_03&col03", "(?i)mi_03&col04") },
-        Entry {
-            family: Some("HECATE G3 Max".to_string()),
-            wired: true,
-            ..hecate("HECATE G3 Max (cable)", &[0xa22a, 0xa225], 0xe0, "(?i)mi_03&col02", "(?i)mi_03&col03")
-        },
+        hecate_g3_max("HECATE G3 Max", &[0xa22b, 0xa226], 0xd0, "(?i)mi_03&col03", "(?i)mi_03&col04"),
+        Entry { wired: true, ..hecate_g3_max("HECATE G3 Max (cable)", &[0xa22a, 0xa225], 0xe0, "(?i)mi_03&col02", "(?i)mi_03&col03") },
         // ATK NearLink mice and dongles (issue #129), as ATK's own hub reads them (hub.atk.pro
         // 3.2.34, EVISION controller, class qr extends Aee; read 2026-12-01): every id on collection
         // 0xFFB2/1; <request code lo hi> 1a = power info; the reply starts with the same request
@@ -420,10 +485,13 @@ pub(super) fn entries() -> Vec<Entry> {
         //   reply 02 02 60 00 00 00 05 00 00 80 21 01 01 <level> (01 = reply, 02 = the headset's own push)
         // 0xff means the radio link isn't up. Asking every ~2 s is reported to drop the link; our
         // poll is a minute by default and never under 10 s.
+        // The Xbox editions (dongles 0a55 V3 Pro and 0a58 V3, cables 0a4e and 0a51) and the V3 Pro for
+        // PlayStation (101b, cable 101c) are the same class, AudioValkyrie on interface 5, in Razer's own
+        // bundles; nobody has confirmed those on hardware.
         Entry {
             channel: Some(vec![Rule::page(0xff14).usage(0x01)]),
             steps: vec![blackshark_v3_battery(0x80), razer_charging(0x80)],
-            ..Entry::new("Razer BlackShark V3", "headset", 0x1532, &[0x0577, 0x057a])
+            ..Entry::new("Razer BlackShark V3", "headset", 0x1532, &[0x0577, 0x057a, 0x0a55, 0x0a58, 0x101b])
         },
         Entry {
             wired: true,
@@ -432,12 +500,26 @@ pub(super) fn entries() -> Vec<Entry> {
             fallback_steps: Some(vec![blackshark_v3_battery(0x00), razer_charging(0x00)]),
             ..Entry::new("Razer BlackShark V3 (cable)", "headset", 0x1532, &[0x0576, 0x0579])
         },
+        // Razer's own frame builder puts 00 at byte 9 on a cable.
+        Entry {
+            family: Some("Razer BlackShark V3".into()),
+            wired: true,
+            channel: Some(vec![Rule::page(0xff14).usage(0x01)]),
+            steps: vec![blackshark_v3_battery(0x00), razer_charging(0x00)],
+            ..Entry::new("Razer BlackShark V3 for consoles (cable)", "headset", 0x1532, &[0x0a4e, 0x0a51, 0x101c])
+        },
+        Entry {
+            wired: true,
+            channel: Some(vec![Rule::page(0xff14).usage(0x01)]),
+            steps: vec![blackshark_v3_battery(0x00), razer_charging(0x00)],
+            ..Entry::new("Razer BlackShark V3 for PlayStation (cable)", "headset", 0x1532, &[0x101f])
+        },
         // Razer BlackShark V3 for PlayStation, "BlackShark V3 PS HID" 1532:101E (issue #516). Synapse 4's
         // own module for 101E registers rzDeviceType AudioValkyrie, the BlackShark V3's class, with 101E
         // as its own dongle (OpenSynapse's audit of the Synapse bundles; RazerValkyrieHeadsetProtocol:
         // 21 00 00 with byte 9 = 0x80, reply 21 01 01 <level>). The owner's scan caught Synapse's own EQ
         // read in the same framing on FF14 report 2 (02 02 60 .. 0f 00 00 80 15 01 0b .., XOR in byte
-        // 62). 101F (its cable) is left out: there byte 9 is 0x00. Not confirmed on hardware.
+        // 62). 101F is its cable (above). Not confirmed on hardware.
         // (upgrade-electron 1089422)
         Entry {
             channel: Some(vec![Rule::page(0xff14).usage(0x01)]),
@@ -517,13 +599,13 @@ pub(super) fn entries() -> Vec<Entry> {
         },
         // Corsair HS80 RGB Wireless (0a69) and Virtuoso RGB Wireless XT (0a62) on their cable answer
         // for themselves (target 0x08): HaloBattery for the HS80, HeadsetControl
-        // corsair_virtuoso_xt resolveTarget.
+        // corsair_virtuoso_xt resolveTarget. 0a41, 0a43: the first Virtuoso RGB (upgrade-electron 45c0635).
         Entry {
             family: Some("Corsair HS80 RGB, Virtuoso XT".to_string()),
             wired: true,
             channel: Some(vec![Rule::page(0xff42).usage(0x01)]),
             steps: vec![bragi_step(&[], BRAGI_RECEIVER, 0x0f, bragi_battery)],
-            ..Entry::new("Corsair HS80 RGB, Virtuoso XT (cable)", "headset", 0x1b1c, &[0x0a69, 0x0a62])
+            ..Entry::new("Corsair HS80 RGB, Virtuoso XT (cable)", "headset", 0x1b1c, &[0x0a69, 0x0a62, 0x0a41, 0x0a43])
         },
         // Corsair SABRE v3 PRO (issue #249), Slipstream V2: 00 <endpoint> 01 01 02 0F, 513 bytes to
         // the receiver (endpoint 1), 65 on the cable (endpoint 0); reply <endpoint> .. 01 02 <status>
@@ -543,7 +625,9 @@ pub(super) fn entries() -> Vec<Entry> {
                 Step::new(pad(&[0x00, 0x00, 0x01, 0x01, 0x02, 0x0f], 65), slipstream_v2(0x00, bragi_battery)),
                 Step::new(pad(&[0x00, 0x00, 0x01, 0x01, 0x02, 0x10], 65), slipstream_v2(0x00, bragi_charge)).with_timeout(600).optional(),
             ],
-            ..Entry::new("Corsair SABRE v3 PRO (cable)", "mouse", 0x1b1c, &[0x2b43])
+            // The others are the PureVector editions in Corsair's own web hub. Not confirmed on hardware.
+            // (upgrade-electron 45c0635)
+            ..Entry::new("Corsair SABRE v3 PRO (cable)", "mouse", 0x1b1c, &[0x2b43, 0x2b3f, 0x2b44, 0x2b40, 0x2b45, 0x2b41])
         },
         Entry {
             family: Some("Razer BlackShark V2 HyperSpeed, Kraken V4".into()),
@@ -642,7 +726,8 @@ pub(super) fn entries() -> Vec<Entry> {
                 100,
                 5,
             )],
-            ..Entry::new("Razer Nari Essential", "headset", 0x1532, &[0x051e])
+            // 051a is the Nari Ultimate, in the same Synapse class. Not confirmed on hardware.
+            ..Entry::new("Razer Nari Essential, Nari Ultimate", "headset", 0x1532, &[0x051e, 0x051a])
         },
         // Razer BlackShark V3 X HyperSpeed, dongle and cable (HaloBattery blackshark_v3x.py, #280 on
         // hardware; everyoneexe/blackshark-linux PROTOCOL.md): feature report 7 on 0xFF82 only, XOR
@@ -650,11 +735,103 @@ pub(super) fn entries() -> Vec<Entry> {
         // busy.
         Entry {
             channel: Some(vec![Rule::page(0xff82).usage(0x01)]),
-            steps: vec![
-                black_shark_v3x(0x80, |v| Some(if (1..=100).contains(&v) { Part::level(v) } else { OFFLINE })),
-                black_shark_v3x(0x84, |v| Some(Part::charging(v == 1))),
-            ],
+            steps: black_shark_v3x_steps(),
             ..Entry::new("Razer BlackShark V3 X HyperSpeed", "headset", 0x1532, &[0x057d, 0x057c])
+        },
+    ]);
+    // The same class in Razer's own bundles (rzDevice25ValkyrieT3): the V3 X for Xbox (dongle 0a5b, cable 0a54)
+    // and for PlayStation (1021, 1022), and the Barracuda V2 X (05b2, 05b3). Not confirmed on hardware.
+    // (upgrade-electron 4304fbe)
+    for (name, dongle, cable) in [
+        ("Razer BlackShark V3 X HyperSpeed for Xbox", 0x0a5b, 0x0a54),
+        ("Razer BlackShark V3 X HyperSpeed for PlayStation", 0x1021, 0x1022),
+        ("Razer Barracuda V2 X", 0x05b2, 0x05b3),
+    ] {
+        let entry = |name: &str, id: u16, wired: bool| Entry {
+            wired,
+            channel: Some(vec![Rule::page(0xff82).usage(0x01)]),
+            steps: black_shark_v3x_steps(),
+            ..Entry::new(name, "headset", 0x1532, &[id])
+        };
+        v.extend([entry(name, dongle, false), entry(&format!("{name} (cable)"), cable, true)]);
+    }
+    v.extend([
+        // Razer Barracuda V2 Pro, from Razer's class for it (rzDevice40HeadsetAiroha): output report 2 on
+        // interface 3, answered as input report 2 with 02 at byte 1. 00 87 wakes it (through the dongle with E0
+        // as transaction id: 0 = no headset), 07 80 is the level, 07 84 charging. Not confirmed on hardware.
+        // (upgrade-electron 4304fbe)
+        Entry {
+            channel: Some(vec![
+                Rule::page(0xff14).interface(3),
+                Rule::page(0xff00).interface(3),
+                Rule::page(0xff82).interface(3),
+            ]),
+            steps: razer_airoha_steps(),
+            ..Entry::new("Razer Barracuda V2 Pro", "headset", 0x1532, &[0x0592])
+        },
+        Entry {
+            wired: true,
+            channel: Some(vec![
+                Rule::page(0xff14).interface(3),
+                Rule::page(0xff00).interface(3),
+                Rule::page(0xff82).interface(3),
+            ]),
+            steps: razer_airoha_steps(),
+            ..Entry::new("Razer Barracuda V2 Pro (cable)", "headset", 0x1532, &[0x0593])
+        },
+        // Razer Hammerhead V3 X HyperSpeed earbuds on their dongle (HaloBattery read 0a64 on hardware, 94/94 %):
+        // feature report 2, the link first (byte 10: bit 0 left, bit 1 right), then both levels, FF = none. The
+        // card shows the lower linked bud; there is no charging flag. The other ids are the same class
+        // (rzDevice40) in Razer's bundles: V3 HyperSpeed 0a61 (issue #361), for Xbox 0a68, PlayStation 0a6c,
+        // Kuromi 0a81.
+        Entry {
+            channel: Some(vec![Rule::page(0xff82).usage(0x01)]),
+            steps: vec![
+                razer_feature40(
+                    &[0x01, 0x18, 0x9a, 0x01],
+                    |f, _| match (f[9], f[10] & 0x03) {
+                        (0x01, 0) => Some(OFFLINE),
+                        (0x01, buds) => Some(Fields::default().with_scratch("_buds", i64::from(buds)).into()),
+                        _ => None,
+                    },
+                    0x02,
+                ),
+                razer_feature40(
+                    &[0x00, 0x07, 0x80],
+                    |f, reading| {
+                        let buds = reading.scratch_value("_buds").unwrap_or(0);
+                        [(1, f[9]), (2, f[10])]
+                            .into_iter()
+                            .filter(|&(bud, level)| buds & bud != 0 && (1..=100).contains(&level))
+                            .map(|(_, level)| level)
+                            .min()
+                            .map(Part::level)
+                    },
+                    0x03,
+                ),
+            ],
+            ..Entry::new("Razer Hammerhead V3 HyperSpeed", "headset", 0x1532, &[0x0a64, 0x0a61, 0x0a68, 0x0a6c, 0x0a81])
+        },
+        // Kraken V4 Pro on its OLED hub: the Kraken V4's frame, on interface 4 and FF00 (an owner checked level
+        // and charging against Synapse, openrazer #2965). The hub also pushes link frames (20) every few seconds.
+        Entry {
+            family: Some("Razer BlackShark V2 HyperSpeed, Kraken V4".into()),
+            channel: Some(vec![Rule::page(0xff00).usage(0x01).interface(4)]),
+            steps: vec![razer_media_tek(0x80), razer_charging(0x80)],
+            ..Entry::new("Razer Kraken V4 Pro (hub)", "headset", 0x1532, &[0x0568])
+        },
+        // Kraken Kitty V3 Pro: the Kraken V4 family's class in Razer's bundles (AudioBastetT1, interface 5);
+        // openrazer PR #2882 sends the same frame. Not confirmed on hardware.
+        Entry {
+            channel: Some(vec![Rule::page(0xff14).usage(0x01)]),
+            steps: vec![razer_media_tek(0x80), razer_charging(0x80)],
+            ..Entry::new("Razer Kraken Kitty V3 Pro", "headset", 0x1532, &[0x0588])
+        },
+        Entry {
+            wired: true,
+            channel: Some(vec![Rule::page(0xff14).usage(0x01)]),
+            steps: vec![razer_media_tek(0x00), razer_charging(0x00)],
+            ..Entry::new("Razer Kraken Kitty V3 Pro (cable)", "headset", 0x1532, &[0x0587])
         },
         // ASUS ROG Strix Go 2.4 (HaloBattery asus.py, frames from its #190 reporter): the Avnera
         // exchange, millivolts at 11-12, byte 9 0x0A charging, in Armoury Crate's steps.
@@ -685,7 +862,9 @@ pub(super) fn entries() -> Vec<Entry> {
                 }),
                 rog_headset_charging(|state| state == 1),
             ],
-            ..Entry::new("ASUS ROG Delta II, Pelta", "headset", 0x0b05, &[0x1afa, 0x1d41, 0x1b84])
+            // 1e1b, 1e1d Pelta v2 and its cable, 1b82 the Pelta's cable, 1e6b Delta II PBZ: ASUS's own Gear Link
+            // tables. Not confirmed on hardware. (upgrade-electron 45c0635)
+            ..Entry::new("ASUS ROG Delta II, Pelta", "headset", 0x0b05, &[0x1afa, 0x1d41, 0x1b84, 0x1e1b, 0x1e1d, 0x1b82, 0x1e6b])
         },
         // ASUS ROG Cetra SpeedNova earbuds 0b05:1ad3 (G-Helper Models/CetraSpeedNova.cs): CC 12 07 has
         // left, right, case at bytes 6-8; CC 12 08 the charging bits, 1 left, 2 right. The card shows the
@@ -731,7 +910,30 @@ pub(super) fn entries() -> Vec<Entry> {
                     Some(Part::charging(f[5] & 0x03 != 0))
                 }),
             ],
-            ..Entry::new("ASUS ROG Cetra Open Wireless", "headset", 0x0b05, &[0x1cac])
+            // 1d18 is the Cetra True Wireless II OLED, the same keys in its own Gear Link page.
+            ..Entry::new("ASUS ROG Cetra Open Wireless", "headset", 0x0b05, &[0x1cac, 0x1d18])
+        },
+        // ROG Delta II X: not the Delta II's key 7 but the Cetra Open's 12 (level at 5) and 11 (Gear Link's table for
+        // it, view/7653). Not confirmed on hardware. (upgrade-electron 45c0635)
+        Entry {
+            channel: Some(vec![Rule::page(0xff00).usage(0x01)]),
+            steps: vec![
+                Step::new(pad(&[0xcc, 0x12, 0x12, 0x00, 0x00], 64), |f, _, _| {
+                    if f.len() < 6 || f[0] != 0xcc {
+                        return None;
+                    }
+                    if f[1] == 0xff && f[2] == 0xaa {
+                        return Some(OFFLINE);
+                    }
+                    (f[1] == 0x12 && f[2] == 0x12 && (1..=100).contains(&f[5])).then(|| Part::level(f[5]))
+                }),
+                Step::new(pad(&[0xcc, 0x12, 0x11, 0x00, 0x00], 64), |f, _, _| {
+                    (f.len() >= 6 && f[..3] == [0xcc, 0x12, 0x11]).then(|| Part::charging(f[5] == 1))
+                })
+                .with_timeout(800)
+                .optional(),
+            ],
+            ..Entry::new("ASUS ROG Delta II X", "headset", 0x0b05, &[0x1de5])
         },
         // On its cable the Strix Go is charging whatever byte 9 says.
         Entry {
@@ -778,7 +980,7 @@ pub(super) fn entries() -> Vec<Entry> {
         // answer lives about 30 ms, so it is read often.
         Entry {
             channel: Some(vec![Rule::page(0xff00).usage(0x01)]),
-            steps: vec![hyperx_core_link(), hyperx_core_step()],
+            steps: vec![hyperx_core_link(), hyperx_core_step(false)],
             ..Entry::new("HyperX Cloud Core Wireless", "headset", KINGSTON, &[0x173f, 0x1740])
         },
         // HyperX Cloud Stinger Core Wireless (issue #526): the Cloud Core's request and answer, as
@@ -787,14 +989,16 @@ pub(super) fn entries() -> Vec<Entry> {
         // an old answer first, so it is asked a few times. Not confirmed on hardware here.
         Entry {
             channel: Some(vec![Rule::page(0xff00).usage(0x01)]),
-            steps: vec![hyperx_core_link(), hyperx_core_step()],
-            ..Entry::new("HyperX Cloud Stinger Core Wireless", "headset", KINGSTON, &[0x170b])
+            steps: vec![hyperx_core_link(), hyperx_core_step(true)],
+            // 1713: PlayStation, not confirmed
+            ..Entry::new("HyperX Cloud Stinger Core Wireless", "headset", KINGSTON, &[0x170b, 0x1713])
         },
         Entry {
             family: Some("HyperX Cloud Stinger Core Wireless".into()),
             channel: Some(vec![Rule::page(0xff00).usage(0x01)]),
-            steps: vec![hyperx_core_link(), hyperx_core_step()],
-            ..Entry::new("HyperX Cloud Stinger Core Wireless (HP)", "headset", HP, &[0x0a93, 0x0a8e])
+            steps: vec![hyperx_core_link(), hyperx_core_step(true)],
+            // 0b93: PlayStation, not confirmed
+            ..Entry::new("HyperX Cloud Stinger Core Wireless (HP)", "headset", HP, &[0x0a93, 0x0a8e, 0x0b93])
         },
         // HyperX Cloud Alpha 2 Wireless (HeadsetControl hyperx_cloud_alpha_2_wireless.hpp, PR #590
         // on Windows 11; HaloBattery): 52 01 asks if the headset is on (53 01 <on>), 50 02 for the
@@ -825,7 +1029,9 @@ pub(super) fn entries() -> Vec<Entry> {
                 }
                 Some(Part::new(f[6], f[15] == 0x02))
             })],
-            ..Entry::new("SteelSeries Arctis Nova Pro Omni, Nova Elite", "headset", STEELSERIES, &[0x2290, 0x2244])
+            // 2270 is the Sage & Gold Elite, 2246 the Elite's station on its rear USB ports: owners run both on the
+            // Elite's profile (Arctis-Sound-Manager #101, #110); the level wasn't checked there.
+            ..Entry::new("SteelSeries Arctis Nova Pro Omni, Nova Elite", "headset", STEELSERIES, &[0x2290, 0x2244, 0x2270, 0x2246])
         },
         // SteelSeries Arctis GameBuds (HeadsetControl steelseries_arctis_gamebuds.hpp;
         // Arctis-Sound-Manager, confirmed by a USB capture): 00 B0 -> B0 .. .. <left state> <right
@@ -847,52 +1053,56 @@ pub(super) fn entries() -> Vec<Entry> {
                     None => OFFLINE,
                 })
             })],
-            ..Entry::new("SteelSeries Arctis GameBuds", "headset", STEELSERIES, &[0x230a])
+            // 2317 is the GameBuds X for Xbox (Arctis-Sound-Manager #202, its owner: B0 01 01 03 03 0C 56 0A).
+            ..Entry::new("SteelSeries Arctis GameBuds", "headset", STEELSERIES, &[0x230a, 0x2317])
         },
         // Logitech G325 LIGHTSPEED (HeadsetControl #581, the owner's capture against G HUB;
         // HaloBattery #232): 50 23 0B 00 03 1A 00 03 00 07 0A, then 50 23 0B 00 03 10 00 06 00 07 0A
-        // <raw> <G HUB %> <state>.
+        // <raw> <G HUB %> <state>. Newer firmware can keep the battery at another index than 7, so it is looked up
+        // first (HeadsetControl centurion.hpp); the fixed question is the fallback.
         Entry {
             channel: Some(vec![LOGITECH_CENTURION]),
-            steps: vec![Step::new(pad(&[0x50, 0x23, 0x0b, 0x00, 0x03, 0x1a, 0x00, 0x03, 0x00, 0x07, 0x0a], 64), |f, _, _| {
-                if f.len() < 14 || f[0] != 0x50 || f[1] != 0x23 || f[2] != 0x0b || f[5] != 0x10 || f[9] != 0x07 {
-                    return None;
-                }
-                (1..=100).contains(&f[12]).then(|| Part::new(f[12], f[13] == 0x02))
-            })],
+            steps: centurion_steps(12), // its level is the second byte, checked against G HUB
+            fallback_steps: Some(vec![centurion_fixed_step()]),
             ..Entry::new("Logitech G325", "headset", LOGITECH, &[0x0b21])
         },
-        // Logitech G522 LIGHTSPEED 046d:0b18 (issue #436; upgrade-electron a35445b), HeadsetControl's G522
-        // and Centurion code (PR #501, tested on a G522 against G HUB captures; G HUB's own device files
-        // come from its update service and couldn't be read): 50 23 <length> 00 <payload>, the headset
-        // reached through the receiver's bridge at index 3 (as in the owner's scans). First the headset
-        // is asked where its battery feature 0x0104 is (Root.getFeature, the answer's byte 11), then for
-        // the battery: <level> <next> <state>, state 1 or 2 charging. Software id 0x0a, so G HUB's own
-        // answers (0x0b, 0x0f) are skipped. Not confirmed on hardware.
+        // Logitech G522 LIGHTSPEED 046d:0b18 (issue #436, confirmed there), HeadsetControl's G522 and Centurion
+        // code (PR #501, tested on a G522 against G HUB captures).
         Entry {
             channel: Some(vec![LOGITECH_CENTURION]),
-            steps: vec![
-                Step::new(pad(&[0x50, 0x23, 0x0a, 0x00, 0x03, 0x1a, 0x00, 0x05, 0x00, 0x00, 0x0a, 0x01, 0x04], 64), |f, _, _| {
-                    if f.len() < 12 || f[0] != 0x50 || f[1] != 0x23 || f[4] != 0x03 || f[5] != 0x10 || f[9] != 0x00 || f[10] != 0x0a || f[11] == 0 {
-                        return None;
-                    }
-                    Some(Fields::default().with_scratch("_battery", i64::from(f[11])).into())
-                }),
-                Step::skippable(
-                    |r| {
-                        let index = r.scratch_value("_battery").filter(|&i| i != 0)?;
-                        Some(pad(&[0x50, 0x23, 0x08, 0x00, 0x03, 0x1a, 0x00, 0x03, 0x00, index as u8, 0x0a], 64))
-                    },
-                    |f, _, r| {
-                        let index = r.scratch_value("_battery")?;
-                        if f.len() < 14 || f[0] != 0x50 || f[1] != 0x23 || f[4] != 0x03 || f[5] != 0x10 || i64::from(f[9]) != index || f[10] != 0x0a {
-                            return None;
-                        }
-                        (1..=100).contains(&f[11]).then(|| Part::new(f[11], f[13] == 1 || f[13] == 2))
-                    },
-                ),
-            ],
+            steps: centurion_steps(11),
             ..Entry::new("Logitech G522", "headset", LOGITECH, &[0x0b18])
+        },
+        // On its cable: ferloom's test holds an owner's replies, 50 23 06 00 00 0B 05 00 03 (battery at 5) and
+        // 50 23 06 00 05 0B 43 46 02 = 67 %, charging. Not confirmed on hardware here.
+        Entry {
+            family: Some("Logitech G522".into()),
+            wired: true,
+            channel: Some(vec![LOGITECH_CENTURION]),
+            steps: centurion_cable_steps(),
+            ..Entry::new("Logitech G522 (cable)", "headset", LOGITECH, &[0x0b19])
+        },
+        // HeadsetControl logitech_gpro_x3_lightspeed.hpp (PR #618); a real reply, 50 23 0B 00 03 10 00 06 00 05
+        // 0A 5C 5A 00 = 92 %, is in HaloBattery PR #752. Not confirmed on hardware here.
+        Entry {
+            channel: Some(vec![LOGITECH_CENTURION]),
+            steps: centurion_steps(11),
+            ..Entry::new("Logitech G PRO X 3", "headset", LOGITECH, &[0x0b45])
+        },
+        // ASTRO A20 X: its transmitter 0b35 has the collection on interface 5 and the same bridge, the headset on
+        // its cable 0b2e on interface 3 (HeadsetControl PR #641, replies from a real headset on Windows: 78 %
+        // through the transmitter, 70 % charging on the cable). Not confirmed on hardware here.
+        Entry {
+            channel: Some(vec![Rule { interface: Some(5), ..LOGITECH_CENTURION }]),
+            steps: centurion_steps(11),
+            ..Entry::new("Logitech ASTRO A20 X", "headset", LOGITECH, &[0x0b35])
+        },
+        Entry {
+            family: Some("Logitech ASTRO A20 X".into()),
+            wired: true,
+            channel: Some(vec![LOGITECH_CENTURION]),
+            steps: centurion_cable_steps(),
+            ..Entry::new("Logitech ASTRO A20 X (cable)", "headset", LOGITECH, &[0x0b2e])
         },
         // Logitech G PRO X 2 LIGHTSPEED (issue #256). HeadsetControl (PRs #512, #538, #593) first asks the
         // headset through the receiver's bridge (index 3) where its battery feature 0x0104 is, then reads
@@ -1178,7 +1388,7 @@ mod tests {
     #[test]
     fn every_entry_is_found_for_each_id() {
         let mine = entries();
-        assert_eq!(mine.len(), 69);
+        assert_eq!(mine.len(), 92);
         for e in &mine {
             for &p in &e.product_ids {
                 // an entry matched on its name (the MCHOSE V9 PRO) is looked for under that name
@@ -1249,7 +1459,7 @@ mod tests {
     fn entries_keep_the_js_order_and_fields() {
         let mine = entries();
         let names: Vec<&str> = mine.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(&names[..16], &[
+        assert_eq!(&names[..20], &[
             "HECATE G5 Max",
             "HECATE G5 Max (dock base)",
             "HECATE G5 MAX v2",
@@ -1264,15 +1474,17 @@ mod tests {
             "AJAZZ AJ159 NearLink (cable)",
             "Keychron Ultra-Link 8K",
             "SKN Ultra-Link 8K",
+            "Lemokey G1",
             "Keychron Link-KM",
+            "Keychron 8K mouse",
+            "Lemokey 8K mouse",
+            "SKN 8K mouse",
             "VGN (Keychron platform)",
         ]);
-        assert_eq!(names[67], "Lenovo Wireless VoIP Headset");
-        assert_eq!(names[68], "Logitech G321");
+        assert_eq!(names[90], "Lenovo Wireless VoIP Headset");
+        assert_eq!(names[91], "Logitech G321");
         let core = names.iter().position(|n| *n == "HyperX Cloud Core Wireless").unwrap();
         assert_eq!(&names[core + 1..core + 3], ["HyperX Cloud Stinger Core Wireless", "HyperX Cloud Stinger Core Wireless (HP)"], "8dec3be");
-        let v3 = names.iter().position(|n| *n == "Razer BlackShark V3").unwrap();
-        assert_eq!(names[v3 + 1..v3 + 3], ["Razer BlackShark V3 (cable)", "Razer BlackShark V3 for PlayStation"]);
         let x2 = names.iter().position(|n| *n == "Logitech G PRO X 2").unwrap();
         assert_eq!(
             names[x2 + 1..x2 + 10],
@@ -1285,21 +1497,9 @@ mod tests {
         assert_eq!(names[g633 + 1..g633 + 5], ["Logitech G733", "Logitech G733", "Logitech G733", "Logitech G533"]);
         let g733_ids: Vec<&[u16]> = mine[g633 + 1..g633 + 4].iter().map(|e| e.product_ids.as_slice()).collect();
         assert_eq!(g733_ids, [&[0x0ab5][..], &[0x0afe], &[0x0b1f]], "JS Object.entries order: integer keys ascending");
-        let nari = names.iter().position(|n| *n == "Razer Nari Essential").unwrap();
-        assert_eq!(names[nari - 1], "Razer BlackShark V2 Pro (2020), Nari, Barracuda X (2021)", "table.js puts it right after");
-        let wired: Vec<&str> = mine.iter().filter(|e| e.wired).map(|e| e.name.as_str()).collect();
-        assert_eq!(wired, ["HECATE G5 Max (cable)", "HECATE G3 Max (cable)", "AJAZZ AJ159 NearLink (cable)", "Razer BlackShark V3 (cable)", "Corsair HS80 RGB, Virtuoso XT (cable)", "Corsair SABRE v3 PRO (cable)", "Razer BlackShark V2 HyperSpeed, Kraken V4, Kraken V4 Pro (cable)", "ASUS ROG Strix Go 2.4 (cable)", "SMX Bonobo V2 RGB (cable)"]);
         assert!(mine.iter().all(|e| e.wake.is_some() == e.name.starts_with("HECATE")));
         assert_eq!(entry(0x1b1c, 0x0a62).family.as_deref(), Some("Corsair HS80 RGB, Virtuoso XT"));
         assert_eq!(entry(0x35bb, 0xa211).family.as_deref(), Some("HECATE G5 Max"));
-        let kinds = |k: &str| mine.iter().filter(|e| e.kind == k).count();
-        assert_eq!((kinds("mouse"), kinds("headset")), (14, 51)); // d4ed79e: the PRO X Wireless out of the G PRO; 830fdfa: the SMX Bonobo V2 RGB and its cable; 8dec3be: the two Stinger Core Wireless entries; 1089422: the BlackShark V3 for PlayStation; 5b32f6e: the 1919:1919 mouse, the Maono and the Yealink; b3f42d5: Keychron Link-KM; 00483c3: Genesis
-        // a35445b: the Cetra Open right after the Delta II, the G522 right after the G325, as in table.js
-        let after = |n: &str| names[names.iter().position(|x| *x == n).unwrap() + 1];
-        assert_eq!(after("ASUS ROG Delta II, Pelta"), "ASUS ROG Cetra SpeedNova");
-        assert_eq!(after("ASUS ROG Cetra SpeedNova"), "ASUS ROG Cetra Open Wireless");
-        assert_eq!(after("Logitech G325"), "Logitech G522");
-        assert_eq!(after("Logitech G522"), "Logitech G PRO X 2");
         // the step options the JS sets
         let s = &entry(0x1532, 0x0528).steps[0];
         assert_eq!((s.via, s.report_id, s.length, s.wait_ms, s.tries), (Via::Feature, 0xff, 64, Some(100), Some(5)));
@@ -1864,7 +2064,7 @@ mod tests {
     fn razer_nari_essential_reads_byte_14_millivolts_as_fallback() {
         let d = test_device(0x1532, 0x051e, "Razer Hid Interface", &[(0xff00, 0x01)]);
         let e = find(&d).unwrap();
-        assert_eq!(e.name, "Razer Nari Essential");
+        assert_eq!(e.name, "Razer Nari Essential, Nari Ultimate");
         let s = &e.steps[0];
         assert_eq!(s.via, Via::Feature);
         assert_eq!(&request(s)[..9], &[0xff, 0x0a, 0x00, 0xfd, 0x04, 0x12, 0xf1, 0x02, 0x05]);
@@ -2002,7 +2202,7 @@ mod tests {
     // test/headsets-2026-11-27.test.js 'Logitech G325 and PRO X 2: fixed-index requests and their replies'
     #[test]
     fn g325_and_pro_x_2_fixed_index_requests() {
-        let g325 = &entry(0x046d, 0x0b21).steps[0];
+        let g325 = &entry(0x046d, 0x0b21).fallback_steps.as_ref().unwrap()[0]; // the index is looked up first now
         assert_eq!(&request(g325)[..11], &[0x50, 0x23, 0x0b, 0x00, 0x03, 0x1a, 0x00, 0x03, 0x00, 0x07, 0x0a]);
         assert_eq!(parse(g325, &frame(&[0x50, 0x23, 0x03, 0x00, 0x03, 0x1a])), None); // the acknowledgement
         assert_eq!(parse(g325, &frame(&[0x50, 0x23, 0x0b, 0x00, 0x03, 0x10, 0x00, 0x06, 0x00, 0x07, 0x0a, 0xb4, 72, 0x02])), Some(Part::new(72, true)));

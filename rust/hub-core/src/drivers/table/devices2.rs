@@ -2,7 +2,9 @@
 //! ASUS ROG Falchion to the MCHOSE K87 V3, in table.js order (`find` takes the first match).
 
 use super::helpers::*;
-use super::{re, Entry, Fields, Part, Partial, Rule, Step, Via};
+use super::devices3::keychron_mouse;
+use super::table_more::level_only;
+use super::{re, Entry, Fields, Part, Partial, Request, Rule, Step, Via};
 
 /// AULA's 20 01 request as the same maker's drivers build it (AULA F108 Pro, AJAZZ AK820 Pro):
 /// output report 0, 20 01 and zeros, the sum of the bytes (0x21) at byte 32, 33 bytes written.
@@ -13,6 +15,19 @@ fn aula_20_01() -> Vec<u8> {
     r[2] = 0x01;
     r[32] = 0x21;
     r
+}
+
+/// MSI's battery query 0F 20: byte 14 of the reply, bit 7 charging, the rest the percent.
+fn msi_0f20() -> Step {
+    Step::new(pad(&[0x00, 0x0f, 0x20], 65), |f, _, _| {
+        if f.len() < 15 || f[0] != 0x0f || f[1] != 0x20 || (f[14] & 0x7f) > 100 {
+            return None;
+        }
+        if f[14] == 0 {
+            return Some(OFFLINE); // level 0 and not charging: asleep or off
+        }
+        Some(Part::new(f[14] & 0x7f, f[14] & 0x80 != 0))
+    })
 }
 
 /// The 20 01 00 <level> answer, a level above 100 counted as 100 (AULA F108 Pro).
@@ -159,6 +174,29 @@ fn bytech_87_level(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Par
     Some(Part::new(f[o + 6], f[o + 7] & 0xf0 != 0))
 }
 
+/// table.js `BYTECH_KEYBOARD`: the battery question of BY Tech's keyboard SDK in its plain form (see the VGN
+/// V98Pro V4 entry).
+pub(super) fn bytech_keyboard() -> Step {
+    Step::new(bytech_87_request(), bytech_87_level)
+}
+
+/// table.js `NUPHY_STEPS`: GetBase (the current mode), then GetFunc for that mode's battery byte.
+fn nuphy_steps() -> Vec<Step> {
+    vec![
+        Step::new(vec![0x00, 0x55, 0x04, 0x00, 0x10, 0x10, 0x00, 0x00, 0x00], |f, p, _| {
+            if nuphy_refused(f, 0x04, p) {
+                Some(Part::fail(NUPHY_NO_LEVEL))
+            } else if f.len() < 9 || f[0] != 0xaa || f[1] != 0x04 || f[5] != 0 || f[6] != 0 {
+                None
+            } else {
+                let mode = f[8] ^ f[2];
+                Some(Fields::default().with_scratch(NUPHY_MODE, i64::from(if mode <= 7 { mode } else { 0 })).into())
+            }
+        }),
+        Step::dynamic(|r| nuphy_func_request(nuphy_offset(r)), |f, p, r| nuphy_battery(f, nuphy_offset(r), p)),
+    ]
+}
+
 /// GET_DEVICE_INFO 55 10 reply, first packet (address 0): level info[17] (byte 25), charging
 /// info[18] (byte 26) 1 or 2. AULA MINI60 HE and the SONiX 0c45:fefc receiver.
 fn device_info_first(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<Part> {
@@ -170,13 +208,50 @@ fn device_info_first(f: &[u8], _product_id: u16, _reading: &Partial) -> Option<P
 /// sister driver sites): the first 24-byte packet holds the level at info[17] (byte 25) and charging
 /// at info[18] (byte 26); the second packet is asked as AJAZZ's driver asks for it too, and nothing
 /// in it is needed.
-fn sonix_info_steps() -> Vec<Step> {
+pub(super) fn sonix_info_steps() -> Vec<Step> {
     vec![
         Step::new(ajazz_info_request(0, false), device_info_first),
         Step::new(ajazz_info_request(24, true), |f, _, _| {
             (f.first() == Some(&0x55) && f.get(1) == Some(&0x10) && f.get(3) == Some(&24)).then(Part::empty)
         }),
     ]
+}
+
+/// JS `SONIX_LONG_STEPS`: the makers' sites ask in one 48-byte packet where the reports are 64 bytes long; Windows
+/// refuses it on 32-byte ones, which take the two short packets. (upgrade-electron 91ad1cf)
+fn sonix_long_steps() -> Vec<Step> {
+    let long = Step::new(pad(&[0x00, 0xaa, 0x10, 0x30, 0, 0, 0, 0x01], 65), device_info_first).with_timeout(500).optional();
+    let short = sonix_info_steps().into_iter().map(|step| {
+        let bytes = step.request.build(&Partial::default()).unwrap_or_default();
+        let request = move |reading: &Partial| reading.capacity.is_none().then(|| bytes.clone());
+        Step { request: Request::Skippable(Box::new(request)), ..step }
+    });
+    std::iter::once(long).chain(short).collect()
+}
+
+/// table.js `era75`: AULA Era75 (hub.aulacn.com, doReadBattery): a fixed frame with its CRC; level at 8,
+/// 9 = 1 or 2 charging.
+fn era75(frame: [u8; 8]) -> Step {
+    let request = pad(&[&[0x00], &frame[..]].concat(), 33);
+    Step::new(request, move |f, _, _| {
+        if f.len() < 10 || f[0] != frame[0] || f[1] != 0x16 || f[2] != 0 || f[5] < 1 {
+            None
+        } else {
+            level_in(f[8], f[9] == 1 || f[9] == 2)
+        }
+    })
+    .with_timeout(1000)
+}
+
+fn era75_entry(name: &str, vendor_id: u16, wired: bool) -> Entry {
+    Entry {
+        family: Some("AULA Era75".into()),
+        wired,
+        channel: Some(vec![Rule::page(0xff60).usage(0x61)]),
+        steps: vec![era75([0x51, 0x16, 0, 0, 0, 0, 0xb5, 0x38])],
+        fallback_steps: Some(vec![era75([0x11, 0x16, 0, 0, 0, 0, 0xc2, 0x1b])]),
+        ..Entry::new(name, "keyboard", vendor_id, &[0x0784])
+    }
 }
 
 /// JS `f[0] === 0x00 && f[1] === 0x55 ? 1 : 0`: hidapi may keep the zero report id.
@@ -287,30 +362,98 @@ pub(super) fn entries() -> Vec<Entry> {
         // 41 80 is never sent.
         Entry {
             channel: Some(vec![Rule::page(0xff0d).usage(0xb0)]),
-            steps: vec![Step::new(pad(&[0x00, 0x0f, 0x20], 65), |f, _, _| {
-                if f.len() < 15 || f[0] != 0x0f || f[1] != 0x20 || (f[14] & 0x7f) > 100 {
+            steps: vec![msi_0f20()],
+            ..Entry::new("MSI VERSA 300 Elite Wireless", "mouse", 0x0db0, &[0x9e22])
+        },
+        // MSI Clutch GM31 Lightweight Wireless, receiver and cable: the same question on FF00 (krisgfx9 msi.cpp, on
+        // hardware: 0F 20 00 00 23 05 7A 91 00 00 00 00 05 80 56 = 86 %, as MSI Center). Not confirmed here.
+        // (this entry to the Gigabyte one: upgrade-electron 45c0635)
+        Entry {
+            channel: Some(vec![Rule::page(0xff00).usage(0x01)]),
+            steps: vec![msi_0f20()],
+            ..Entry::new("MSI Clutch GM31 Lightweight Wireless", "mouse", 0x0db0, &[0x0d3c, 0x0d3b])
+        },
+        // MSI FORGE GK600 TKL WIRELESS and FORGE TKL WIRELESS Frieren: the SONiX question 20 01 with its sum in the
+        // last byte (krisgfx9 sonix.cpp, untested there too). No charging state.
+        Entry {
+            channel: Some(vec![Rule::page(0xff60).usage(0x61)]),
+            steps: vec![Step::new(aula_20_01(), |f, _, _| {
+                if f.len() < 4 || f[..3] != [0x20, 0x01, 0x00] || f[3] > 100 {
                     return None;
                 }
-                if f[14] == 0 {
-                    return Some(OFFLINE); // level 0 and not charging: asleep or off
-                }
-                Some(Part::new(f[14] & 0x7f, f[14] & 0x80 != 0))
+                Some(if f[3] == 0 { OFFLINE } else { Part::level(f[3]) })
             })],
-            ..Entry::new("MSI VERSA 300 Elite Wireless", "mouse", 0x0db0, &[0x9e22])
+            ..Entry::new("MSI FORGE GK600 TKL Wireless", "keyboard", 0x0db0, &[0x8a8f, 0x0ca0])
+        },
+        // Alienware AW620M, AW720M and AW610M: C0 0A on FF00/0001, each with its own offsets. AW620M (gokceonur/
+        // aw620m-macos): C0 0A 09 00 00 46 .. 46 00 = 70 % at byte 10, 11 the charge state. AW720M (USER-TOURNE/
+        // Tourne-Style): 5 and 4. AW610M (ferloom #1069, checked against AWCC): 10 and 6. All read on hardware there,
+        // not confirmed here.
+        Entry {
+            channel: Some(vec![Rule::page(0xff00).usage(0x01)]),
+            steps: vec![alienware_mouse(|f| level_in(f[10], (1..=3).contains(&f[11])), true)],
+            ..Entry::new("Alienware AW620M", "mouse", 0x413c, &[0x302d, 0x302e])
+        },
+        Entry {
+            channel: Some(vec![Rule::page(0xff00).usage(0x01)]),
+            steps: vec![alienware_mouse(|f| if f[2] < 4 { None } else { level_in(f[5], f[4] == 2) }, true)],
+            ..Entry::new("Alienware AW720M", "mouse", 0x413c, &[0x3029])
+        },
+        Entry {
+            channel: Some(vec![Rule::page(0xff00).usage(0x01)]),
+            steps: vec![alienware_mouse(|f| level_in(f[10], f[6] == 1), false)],
+            fallback_steps: Some(vec![alienware_mouse(|f| level_in(f[10], f[6] == 1), false)]), // "try again" while it wakes
+            ..Entry::new("Alienware AW610M", "mouse", 0x0461, &[0x4ec0, 0x4e9d])
+        },
+        // Gigabyte AORUS M10 INFINITY and ICE, receivers and cables, as Gigabyte's own web app reads them (gimateweb.
+        // gigabyte.com, read 2026-12-22): feature report 0 with command 30, answered 30 <percent> <1 = on battery>
+        // <1 = full>. Not confirmed on hardware.
+        Entry {
+            channel: Some(vec![Rule::page(0xff90), Rule::page(0xffa0)]),
+            steps: vec![Step::feature(0x00, 65, |f, _, _| {
+                let o = f.iter().take(2).position(|&b| b == 0x30)?; // with or without the id in front
+                if f.len() < o + 4 {
+                    return None;
+                }
+                level_in(f[o + 1], f[o + 2] != 1 && f[o + 3] != 1)
+            })
+            .with_request(pad(&[0x00, 0x30], 65))
+            .with_wait(30)
+            .with_tries(5)],
+            ..Entry::new("Gigabyte AORUS M10", "mouse", 0x0414, &[0x7a68, 0x7a75, 0x7a67, 0x7a73])
         },
         // Waizowl OGM 8K receiver (issue #169): the Nordic framing of Darmoshark's N5, whose requests
         // sum to 0xA1; the frame the scan caught, 1f 00 81 01, does too. 41 00 81 01 asks for the base
         // info; the level is at byte 6, or at 11 when bytes 6-7 are 15 19.
-        // 1915:0723 is the Darmoshark N5 receiver, the same frames (HaloBattery #430, 63 %).
+        // 1915:0727 is the 1K receiver (Waizowl's own hub).
         // The JS request is the literal [0,65,0,129,1,0,...,0,222] (65 bytes), which is
         // nordicRequest(0x41, 222); the parse is nordicBattery's (both checked in the tests).
         Entry {
             channel: Some(vec![Rule::page(0xff0a).usage(0x01)]),
             steps: vec![Step::new(nordic_request(0x41, 222), nordic_battery)],
-            // 0725 is the Darmoshark M5 Pro's "MOJI 8K NRF Dongle" (issue #483): Darmoshark's own web driver
-            // (darmoshark.cc, read 2026-12-13) lists it and reads it with this same getPower frame
-            // (upgrade-electron 5b32f6e).
-            ..Entry::new("Waizowl OGM 8K", "mouse", 0x1915, &[0x0728, 0x0723, 0x0725])
+            ..Entry::new("Waizowl OGM 8K", "mouse", 0x1915, &[0x0728, 0x0727])
+        },
+        // The cable gives the level as 100 while the mouse charges, so only the charging is taken (as cable.rs
+        // does).
+        Entry {
+            family: Some("Waizowl OGM 8K".into()),
+            wired: true,
+            channel: Some(vec![Rule::page(0xff0a).usage(0x01)]),
+            steps: vec![Step::new(nordic_request(0x01, 0x1e), |f, p, r| match nordic_battery(f, p, r)? {
+                Part::Fields(level) if level.capacity.is_some_and(|c| c < 100) => Some(level.into()),
+                _ => Some(Part::charging(true)),
+            })],
+            ..Entry::new("Waizowl OGM (cable)", "mouse", 0x1915, &[0x0726, 0x07a0, 0x07a2, 0x072c, 0x07a1, 0x07a3])
+        },
+        // 1915:0723 is the Darmoshark N5 receiver, the same frames (HaloBattery #430, 63 %). 0725 is the
+        // Darmoshark M5 Pro's "MOJI 8K NRF Dongle" (issue #483): Darmoshark's own web driver (darmoshark.cc,
+        // read 2026-12-13) lists it and reads it with this same getPower frame (upgrade-electron 5b32f6e). 0734
+        // is its 8K NRF receiver, in the same list.
+        Entry {
+            family: Some("Darmoshark".into()),
+            channel: Some(vec![Rule::page(0xff0a).usage(0x01)]),
+            steps: vec![Step::new(nordic_request(0x41, 0xde), nordic_battery)],
+            ..Entry::new("Darmoshark receiver", "mouse", 0x1915, &[0x0723, 0x0725, 0x0734])
         },
         // Corsair Void Wireless v2 on its cable (1b1c:2a09, issue #106): wired Bragi devices answer as
         // the receiver target (OpenLinkHub, hs80rgbWU).
@@ -380,9 +523,12 @@ pub(super) fn entries() -> Vec<Entry> {
         // 20 01 00 <percent>. AULA's own web hub (aula.driveall.cn, re-checked 2026-12-01) reads the fefe
         // dongles it lists (its HE boards) with GET_DEVICE_INFO instead: AA 10 18 on this collection, the
         // level at byte 25 of the 55 10 reply; that is tried when 20 01 gets no answer (same parse as the
-        // GANSS GS3075T entry).
+        // GANSS GS3075T entry). The F108 Pro V2, F87 Pro V2D and V2Z dongles have FF68/61 instead, asked only
+        // with GET_DEVICE_INFO (hub.aulacn.com).
         Entry {
-            channel: Some(vec![Rule::page(0xff60).usage(0x61)]),
+            family: Some("AULA keyboards (SONiX)".into()),
+            channel: Some(vec![Rule::page(0xff60).usage(0x61), Rule::page(0xff68).usage(0x61)]),
+            steps_on: vec![(0xff68, sonix_long_steps())],
             steps: vec![Step::new(aula_20_01(), |f, _, _| {
                 (f.len() >= 4 && f[0] == 0x20 && f[1] == 0x01 && f[2] == 0x00 && (1..=100).contains(&f[3])).then(|| Part::level(f[3]))
             })],
@@ -443,7 +589,7 @@ pub(super) fn entries() -> Vec<Entry> {
         // packets) instead. Not confirmed on hardware.
         Entry {
             channel: Some(vec![Rule::page(0xff60).usage(0x61)]),
-            steps: vec![Step::new(bytech_87_request(), bytech_87_level)],
+            steps: vec![bytech_keyboard()],
             ..Entry::new("VGN V98Pro V4 (2.4G dongle)", "keyboard", 0x391d, &[0x2a03, 0x2a04, 0x2a0a])
         },
         // AJAZZ AF82 on its 2.4G dongle (05ac:024f, product "2.4G", maker DaKai; issue #81): as AJAZZ's
@@ -478,11 +624,19 @@ pub(super) fn entries() -> Vec<Entry> {
         // as its screens show them. The AK820 MAX's scan (#287) shows the protocol on that collection:
         // the dongle's 55 FC 04 "2.4G disconnected" notice. HaloBattery and
         // Wireless-Device-Battery-Monitor read the same byte but sent 00 for the length. Not yet
-        // confirmed on hardware.
+        // confirmed on hardware. AULA's hub opens the NOVA87, NOVA75 Pro, F75 V2, F87 Pro V2C and F108 Pro V2C
+        // dongles on FF68/61 (never FF67) and the NOVA98's on FF80/71; fefd is AJAZZ's AK820 MAX on FF60/61
+        // (AULA's and EWEADN's driveall lists).
         Entry {
-            channel: Some(vec![Rule::page(0xff80).usage(0x01)]),
+            family: Some("AULA keyboards (SONiX)".into()),
+            channel: Some(vec![
+                Rule::page(0xff80).usage(0x01),
+                Rule::page(0xff68).usage(0x61),
+                Rule::page(0xff80).usage(0x71),
+                Rule::page(0xff60).usage(0x61),
+            ]),
             steps: sonix_info_steps(),
-            ..Entry::new("AJAZZ AK820 MAX, AULA F87 Pro (SONiX 2.4G receiver)", "keyboard", 0x0c45, &[0xfefc])
+            ..Entry::new("AJAZZ AK820 MAX, AULA F87 Pro (SONiX 2.4G receiver)", "keyboard", 0x0c45, &[0xfefc, 0xfefd])
         },
         // Weikav NUT75, NUT65 V2 and MOX65 on the SONiX receiver 0c45:fef9 (issue #364): Weikav's own
         // web driver (weikav.driveall.cn, layout-classic bundle, read 2026-12-04) lists fef9 for these
@@ -495,6 +649,49 @@ pub(super) fn entries() -> Vec<Entry> {
             steps: sonix_info_steps(),
             ..Entry::new("Weikav NUT75, NUT65 V2, MOX65 (SONiX 2.4G receiver)", "keyboard", 0x0c45, &[0xfef9])
         },
+        // The receiver 0c45:fefa (AJAZZ AK820 / AK980 / SK98, Epomaker EK65 and TH65, GANSS GS3108T, AULA
+        // NOVA87, Langtu T87) in AJAZZ's, Epomaker's and GANSS's driveall drivers: the same read, on the first
+        // of these pages. Not confirmed on hardware.
+        Entry {
+            family: Some("AULA keyboards (SONiX)".into()),
+            channel: Some(vec![
+                Rule::page(0xff68).usage(0x61),
+                Rule::page(0xff80).usage(0x01),
+                Rule::page(0xff60),
+                Rule::page(0xff00),
+                Rule::page(0xff01),
+            ]),
+            steps: sonix_long_steps(),
+            ..Entry::new("AJAZZ, Epomaker, GANSS keyboards (SONiX 2.4G receiver)", "keyboard", 0x0c45, &[0xfefa])
+        },
+        // AULA's keyboards on their cable (hub.aulacn.com): F87 Pro V2, F108 Pro V2, F75 V2, F75 Master, NOVA75
+        // Pro, NOVA87, NOVA98, F87S 8K, MG75, F75 HE. The hub always shows the cable as charging. Not confirmed
+        // on hardware.
+        Entry {
+            family: Some("AULA keyboards (SONiX)".into()),
+            wired: true,
+            many_models: true,
+            channel: Some(vec![Rule::page(0xff68).usage(0x61)]),
+            steps: vec![Step::new(pad(&[0x00, 0xaa, 0x10, 0x30, 0x00, 0x00, 0x00, 0x01, 0x00], 65), |f, _, _| {
+                if f.len() > 26 && f[0] == 0x55 && f[1] == 0x10 && f[3] == 0 && f[4] == 0 {
+                    level_in(f[25], f[25] < 100)
+                } else {
+                    None
+                }
+            })],
+            ..Entry::new(
+                "AULA keyboards (cable)",
+                "keyboard",
+                0x38a6,
+                &[
+                    0x2710, 0x2711, 0x2712, 0x2736, 0x2737, 0x2738, 0x2746, 0x2747, 0x2748, 0x271a, 0x2739, 0x273a, 0x2749, 0x273f, 0x2768,
+                    0x2758, 0x275c, 0x275a, 0x275e, 0x273b, 0x275d, 0x2908, 0x276d, 0x2729, 0x2742,
+                ],
+            )
+        },
+        // AULA Era75 (see era75). Not confirmed on hardware.
+        era75_entry("AULA Era75 (dongle)", 0x6d66, false),
+        era75_entry("AULA Era75 (cable)", 0x6d67, true),
         // NuPhy keyboards as NuPhy IO reads them (its web app, drive.nuphy.io, re-checked 2026-12-01), on
         // the collection with no usage (unnumbered 64-byte reports): 55 <cmd> 00 <sum> <len> <off lo>
         // <off hi> 00, the sum the low byte of bytes 4-63; replies start AA <cmd>, data from byte 8.
@@ -510,19 +707,7 @@ pub(super) fn entries() -> Vec<Entry> {
         // 2026-12-04; issue #291) are keyboards to NuPhy IO, read the same way. Not yet confirmed.
         Entry {
             channel: Some(vec![Rule::page(0x01).no_usage()]),
-            steps: vec![
-                Step::new(vec![0x00, 0x55, 0x04, 0x00, 0x10, 0x10, 0x00, 0x00, 0x00], |f, p, _| {
-                    if nuphy_refused(f, 0x04, p) {
-                        Some(Part::fail(NUPHY_NO_LEVEL))
-                    } else if f.len() < 9 || f[0] != 0xaa || f[1] != 0x04 || f[5] != 0 || f[6] != 0 {
-                        None
-                    } else {
-                        let mode = if f[8] <= 7 { f[8] } else { 0 };
-                        Some(Fields::default().with_scratch(NUPHY_MODE, i64::from(mode)).into())
-                    }
-                }),
-                Step::dynamic(|r| nuphy_func_request(nuphy_offset(r)), |f, p, r| nuphy_battery(f, nuphy_offset(r), p)),
-            ],
+            steps: nuphy_steps(),
             // The runner calls parse(frame, productId, reading): the offset is fixed here, not taken from
             // it (PR #450; this port read 0x20 here already).
             fallback_steps: Some(vec![Step::new(nuphy_func_request(0x20), |f, p, _| nuphy_battery(f, 0x20, p))]),
@@ -530,8 +715,31 @@ pub(super) fn entries() -> Vec<Entry> {
                 "NuPhy keyboards (NuPhy IO)",
                 "keyboard",
                 0x19f5,
-                &[0xa011, 0x8f01, 0x2620, 0x1030, 0x1031, 0x1032, 0x1033, 0x1034, 0x1035, 0x1036, 0x1037, 0x1038, 0x103a, 0x103b, 0x103c],
+                &[0xa011, 0x2620, 0x1030, 0x1031, 0x1032, 0x1033, 0x1034, 0x1035, 0x1036, 0x1037, 0x1038, 0x103a, 0x103b, 0x103c],
             )
+        },
+        // The WH80's dongle: when GetBase gets no answer, the block an owner measured (krisgfx9 docs/nuphy.md):
+        // 36 bytes from offset 40, the level at byte 40 of the answer. It says 100 while the cable is in, with no
+        // charging flag. (this entry and the next: upgrade-electron 584ef59)
+        Entry {
+            channel: Some(vec![Rule::page(0x01).no_usage()]),
+            steps: nuphy_steps(),
+            fallback_steps: Some(vec![Step::new(vec![0x00, 0x55, 0x05, 0x00, 0x76, 0x36, 0x40, 0x00, 0x00], |f, _, _| {
+                if f.len() < 64 || f[0] != 0xaa || f[1] != 0x05 || f[4] != 0x36 || f[5] != 0x40 || f[6] != 0 || !nuphy_sum(f) {
+                    None
+                } else {
+                    level_only((f[40] ^ f[2]) & 0x7f)
+                }
+            })]),
+            ..Entry::new("NuPhy WH80 (2.4G dongle)", "keyboard", 0x19f5, &[0x8f01])
+        },
+        // Royal Kludge keyboards (K99, R87 Pro V2, R98 Pro GT, R99, T87, T98) on their 19f5 dongles: Royal Kludge's
+        // web driver (drive.rkgaming.com) lists them on this same collection, and MyFinder reads the 8f0b (an RK
+        // T98) with NuPhy's frames, the data XORed with byte 2. Not confirmed on hardware here.
+        Entry {
+            channel: Some(vec![Rule::page(0x01).no_usage()]),
+            steps: nuphy_steps(),
+            ..Entry::new("Royal Kludge keyboard (2.4G dongle)", "keyboard", 0x19f5, &[0x8f0b, 0x8f1f, 0x8f21, 0x8f22])
         },
         // AJAZZ AJ200 / AJ200P "NL AI" mice on their receivers (vendor 0x363c, issue #293), from OpenMouse
         // mouse-protocol (docs/ajazz-aj200p.md, checked on the ED1C receiver) as
@@ -596,8 +804,10 @@ pub(super) fn entries() -> Vec<Entry> {
         // and A7 31, passed to the trackball, answers A7 31 <level> <charging>. A7 31 is only sent once a
         // Nape Pro is linked. d027 (issue #292) is a keyboard-and-mouse receiver like the Link-KM, so it
         // is asked too.
+        // With no Nape Pro linked, a mouse on the same receiver (krisgfx9 read an M6 and a BM25 on d026).
         Entry {
-            channel: Some(vec![Rule::page(0xff60).usage(0x61)]),
+            channel: Some(vec![Rule::page(0xff60).usage(0x61), Rule::page(0xffc1).usage(0x01)]),
+            steps_on: vec![(0xffc1, vec![keychron_mouse()])],
             steps: vec![
                 Step::new(vec![0x00, 0xb2], |f, product_id, r| {
                     if product_id == 0x0440 {
@@ -612,7 +822,8 @@ pub(super) fn entries() -> Vec<Entry> {
                     } else {
                         Some(Part::new(f[2], f[3] == 1))
                     }
-                }),
+                })
+                .silent_is_off(),
             ],
             ..Entry::new("Keychron Nape Pro", "mouse", 0x3434, &[0xd026, 0xd027, 0x0440])
         },
@@ -639,6 +850,55 @@ pub(super) fn entries() -> Vec<Entry> {
             })],
             ..Entry::new("GameSir Nova 2 Lite", "controller", 0x3537, &[0x1098, 0x100f])
         },
+        // GameSir Nova Vision (receiver 10bd, an owner's capture: byte 18 5E = 94 %; cable 1141) and T3XS (cable 105a,
+        // receiver 10be): the same question. Byte 18 has the charging flag on top (GameSir's own app); FF, as on the
+        // Nova 2 Lite, is charging without a level (the owner's note). Not confirmed on hardware here.
+        // (this entry to the LeadJoy one: upgrade-electron 45c0635)
+        Entry {
+            channel: Some(vec![Rule::page(0xff7a)]),
+            steps: vec![Step::new(vec![0x00, 0x01, 0x01], |f, _, _| {
+                if f.len() < 19 || f[0] == 0xf4 {
+                    None
+                } else if f[18] == 0xff {
+                    Some(Part::charging(true))
+                } else {
+                    level_in(f[18] & 0x7f, f[18] & 0x80 != 0)
+                }
+            })],
+            ..Entry::new("GameSir Nova Vision, T3XS", "controller", 0x3537, &[0x10bd, 0x1141, 0x105a, 0x10be])
+        },
+        // GameSir Cyclone 3 and Nova 3 S, from GameSir's own app as krisgfx9's issue #2787 writes it down: 20 00 04 24,
+        // answered 20 00 23 .. with the percent at 21 and 1 at 22 on USB or the dock. Not confirmed on hardware.
+        Entry {
+            channel: Some(vec![Rule::page(0xff7a)]),
+            steps: vec![Step::new(pad(&[0x00, 0x20, 0x00, 0x04, 0x24], 64), |f, _, _| {
+                if f.len() < 23 || f[..3] != [0x20, 0x00, 0x23] {
+                    return None;
+                }
+                level_in(f[21], f[22] == 1)
+            })],
+            ..Entry::new("GameSir Cyclone 3, Nova 3 S", "controller", 0x3537, &[0x10ed, 0x10ef, 0x10e8, 0x10e9])
+        },
+        // BIGBIG WON Rainbow 2 Pro and Black Shark (413d:2104, 79 % on hardware) and MOJHON Gale 2 (e2b7:122c, as the
+        // maker's app): 00 A5 04 04 AD -> A5 06 04 <level> <1 charging> <sum> (ferloom bigbigwon.rs, padtune,
+        // vigil-watt). Not confirmed on hardware here.
+        Entry {
+            channel: Some(vec![Rule::page(0xff7a).usage(0x01)]),
+            steps: vec![mojhon_step()],
+            ..Entry::new("BIGBIG WON Rainbow 2 Pro", "controller", 0x413d, &[0x2104])
+        },
+        Entry {
+            channel: Some(vec![Rule::page(0xffab).usage(0x01)]),
+            steps: vec![mojhon_step()],
+            ..Entry::new("MOJHON Gale 2", "controller", 0xe2b7, &[0x122c])
+        },
+        // LeadJoy Saber Plus and its siblings on 4131:3519 (HaloBattery #728, 26 % and charging on hardware): A5 framing
+        // around MessagePack, {c:14} asks. The pad's own number jumps up while it charges. Not confirmed here.
+        Entry {
+            channel: Some(vec![Rule::page(0xff80).usage(0x01)]),
+            steps: vec![Step::new(pad(&[0x00, 0xa5, 0x08, 0xcc, 0x81, 0xa1, 0x63, 0x0e, 0x0c], 65), leadjoy_battery)],
+            ..Entry::new("LeadJoy controller", "controller", 0x4131, &[0x3519])
+        },
         // GameSir Super Nova on its receiver 3537:103E ("Controller (GameSir-Dongle)", issue #430). Its
         // vendor collection 0xFFA0/0x0001 takes output report 07 (32 bytes) and answers on input report
         // 06 (64 bytes):
@@ -651,7 +911,7 @@ pub(super) fn entries() -> Vec<Entry> {
         Entry {
             channel: Some(vec![Rule::page(0xffa0).usage(0x01)]),
             steps: vec![Step::new(pad(&[0x07, 0x03, 0x0a, 0x01], 32), gamesir_super_nova)],
-            ..Entry::new("GameSir Super Nova", "controller", 0x3537, &[0x103e])
+            ..Entry::new("GameSir Super Nova", "controller", 0x3537, &[0x103e, 0x1050, 0x100e]) // 1050 Tarantula Pro, 100e NovaPro on its cable
         },
         // BEITONG BTP-KP70A on its XInput dongle 20bc:5130 (issue #458; upgrade-electron e3ecfb6), as BEITONG's
         // own iControl 1.0.6 reads it (kp70.js, read 2026-12-12): the 0x00FF/0x0003 collection, 64-byte
@@ -670,6 +930,42 @@ pub(super) fn entries() -> Vec<Entry> {
             })
             .with_timeout(2000)],
             ..Entry::new("BEITONG BTP-KP70A", "controller", 0x20bc, &[0x5130])
+        },
+        // The rest of the KP and C family has the same frame in the table in BEITONG's app (vigil-watt's reading of
+        // it; KP20D and KP20EB read on hardware elsewhere). Cables and receivers: KP20D, KP20DL, KP20EB, KP40D, KP40
+        // Wuthering Waves, KP40E, KP50B-E, KP70A-C, C1-C4. (upgrade-electron 45c0635)
+        Entry {
+            channel: Some(vec![Rule::page(0x00ff).usage(0x03)]),
+            steps: vec![beitong_step(0x15)],
+            ..Entry::new(
+                "BEITONG KP and C controllers",
+                "controller",
+                0x20bc,
+                &[
+                    0x5158, 0x5159, 0x516f, 0x5170, 0x5190, 0x5191, 0x515b, 0x515c, 0x5163, 0x5164, 0x5165, 0x5166, 0x5194, 0x5195, 0x5133,
+                    0x5134, 0x5149, 0x514a, 0x5150, 0x5151, 0x5152, 0x5153, 0x512f, 0x515f, 0x5160, 0x516d, 0x516e, 0x5173, 0x5174, 0x518a,
+                    0x518b, 0x518c, 0x518d, 0x519b, 0x519c, 0x519d, 0x519e, 0x5350,
+                ],
+            )
+        },
+        // The Pangu is on page FF80 on its receiver 5162.
+        Entry {
+            channel: Some(vec![Rule::page(0x00ff), Rule::page(0xff80)]),
+            steps: vec![beitong_step(0x15)],
+            ..Entry::new("BEITONG Pangu", "controller", 0x20bc, &[0x5161, 0x5162])
+        },
+        // The scrambled frame: KP20A, KP40A/B, KP40F and one sold as KP40D (5128 and 5146 read on hardware elsewhere).
+        // 5125 and 5127 were made with both kinds. An awake pad answers only some of the questions.
+        Entry {
+            channel: Some(vec![Rule::page(0x00ff).usage(0x03)]),
+            steps: vec![beitong_step(0xad)],
+            fallback_steps: Some(vec![beitong_step(0x15)]),
+            ..Entry::new(
+                "BEITONG KP20A, KP40",
+                "controller",
+                0x20bc,
+                &[0x5126, 0x5128, 0x5145, 0x5146, 0x5154, 0x5155, 0x515d, 0x515e, 0x5169, 0x516a, 0x5125, 0x5127],
+            )
         },
         // MCHOSE K87 V3 / G87 V3 on the 2.4G receiver 3837:1015 (issue #305), as MCHOSE's own M HUB reads
         // it (CZ SDK QhwSDK.getBattery, command 2308 = 0x0904, filter 0xFF80/0x0001; re-checked
@@ -758,7 +1054,15 @@ mod tests {
                 "ASUS ROG Gladius III AimPoint",
                 "HUAWEI CD28-S (NearLink receiver)",
                 "MSI VERSA 300 Elite Wireless",
+                "MSI Clutch GM31 Lightweight Wireless",
+                "MSI FORGE GK600 TKL Wireless",
+                "Alienware AW620M",
+                "Alienware AW720M",
+                "Alienware AW610M",
+                "Gigabyte AORUS M10",
                 "Waizowl OGM 8K",
+                "Waizowl OGM (cable)",
+                "Darmoshark receiver",
                 "Corsair Void Wireless v2 (cable)",
                 "AULA F108 Pro (dongle)",
                 "AULA S75 Pro (dongle)",
@@ -770,14 +1074,28 @@ mod tests {
                 "AULA MINI60 HE",
                 "AJAZZ AK820 MAX, AULA F87 Pro (SONiX 2.4G receiver)",
                 "Weikav NUT75, NUT65 V2, MOX65 (SONiX 2.4G receiver)",
+                "AJAZZ, Epomaker, GANSS keyboards (SONiX 2.4G receiver)",
+                "AULA keyboards (cable)",
+                "AULA Era75 (dongle)",
+                "AULA Era75 (cable)",
                 "NuPhy keyboards (NuPhy IO)",
+                "NuPhy WH80 (2.4G dongle)",
+                "Royal Kludge keyboard (2.4G dongle)",
                 "AJAZZ AJ200 (NL AI)",
                 "AJAZZ AJ179 V2",
                 "AJAZZ AJ179 V2 (cable)",
                 "Keychron Nape Pro",
                 "GameSir Nova 2 Lite",
+                "GameSir Nova Vision, T3XS",
+                "GameSir Cyclone 3, Nova 3 S",
+                "BIGBIG WON Rainbow 2 Pro",
+                "MOJHON Gale 2",
+                "LeadJoy controller",
                 "GameSir Super Nova",
                 "BEITONG BTP-KP70A",
+                "BEITONG KP and C controllers",
+                "BEITONG Pangu",
+                "BEITONG KP20A, KP40",
                 "MCHOSE K87 V3, G87 V3 (2.4G)",
             ]
         );
@@ -993,18 +1311,18 @@ mod tests {
         reply[3] = 0x01;
         reply[6] = 72;
         reply[63] = 0xa1u8.wrapping_sub(reply[..63].iter().fold(0u8, |a, b| a.wrapping_add(*b)));
-        assert_eq!((ogm.parse)(&reply, 0x0728, &p()), Some(Part::level(72)));
+        assert_eq!((ogm.parse)(&reply, 0x0728, &p()), Some(Part::new(72, false)));
         reply[6] = 0x15;
         reply[7] = 0x19;
         reply[11] = 40;
         reply[63] = 0;
         reply[63] = 0xa1u8.wrapping_sub(reply[..63].iter().fold(0u8, |a, b| a.wrapping_add(*b)));
-        assert_eq!((ogm.parse)(&reply, 0x0728, &p()), Some(Part::level(40)), "15 19: the level at byte 11");
+        assert_eq!((ogm.parse)(&reply, 0x0728, &p()), Some(Part::new(40, false)), "15 19: the level at byte 11");
         reply[63] = reply[63].wrapping_add(1);
         // an answer's bytes needn't add up (HaloBattery PR #613)
-        assert_eq!((ogm.parse)(&reply, 0x0728, &p()), Some(Part::level(40)));
-        // test/mice-2026-11-27: the Darmoshark N5 receiver shares the entry
-        assert_eq!(get(0x1915, 0x0723, "").name, "Waizowl OGM 8K");
+        assert_eq!((ogm.parse)(&reply, 0x0728, &p()), Some(Part::new(40, false)));
+        // test/mice-2026-11-27: the Darmoshark N5 receiver
+        assert_eq!(get(0x1915, 0x0723, "").name, "Darmoshark receiver");
 
         // test/review-fixes 'F4: the Corsair Void Wireless v2 on its cable is wired'
         let void = get(0x1b1c, 0x2a09, "");
@@ -1449,14 +1767,14 @@ mod tests {
         b2[7..12].copy_from_slice(&[0x34, 0x34, 0x40, 0x04, 1]);
         assert_eq!((nape.steps[0].parse)(&b2, 0xd026, &p()), Some(Part::empty()));
         b2[11] = 0;
-        assert_eq!((nape.steps[0].parse)(&b2, 0xd026, &p()), None);
+        assert_eq!((nape.steps[0].parse)(&b2, 0xd026, &p()), Some(OFFLINE));
         assert_eq!((nape.steps[0].parse)(&[], 0x0440, &p()), Some(Part::empty()), "on its own cable nothing is asked");
         assert_eq!((nape.steps[1].parse)(&[0xa7, 0x31, 64, 1], 0xd026, &p()), Some(Part::new(64, true)));
         assert_eq!((nape.steps[1].parse)(&[0xa7, 0x31, 0, 0], 0xd026, &p()), None);
         // test/recheck-1201 'Keychron Nape Pro: the receiver slot holds the pid little-endian (0440), charging only on 1'
         let nape = get(0x3434, 0xd027, "");
         assert_eq!((nape.steps[0].parse)(&frame(&[0xb2, 0, 0x34, 0x34, 0x40, 0x04, 0x01]), 0xd027, &p()), Some(Part::empty()));
-        assert_eq!((nape.steps[0].parse)(&frame(&[0xb2, 0, 0x34, 0x34, 0x40, 0x04, 0x00]), 0xd027, &p()), None, "slot not connected");
+        assert_eq!((nape.steps[0].parse)(&frame(&[0xb2, 0, 0x34, 0x34, 0x40, 0x04, 0x00]), 0xd027, &p()), Some(OFFLINE), "slot not connected");
         assert_eq!((nape.steps[1].parse)(&frame(&[0xa7, 0x31, 66, 1]), 0xd027, &p()), Some(Part::new(66, true)));
         assert_eq!((nape.steps[1].parse)(&frame(&[0xa7, 0x31, 66, 2]), 0xd027, &p()), Some(Part::new(66, false)));
 

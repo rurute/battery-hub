@@ -23,13 +23,15 @@ const LOGITECH: u16 = 0x046d;
 /// the low nibble> <wpid lo> <wpid hi> <serial ..>`, and the name at 0x60+slot, asked with 01: `<sub> 01
 /// <length> <ASCII...>`. Bolt is not confirmed on hardware yet. (upgrade-electron 778b37d)
 pub const BOLT: u16 = 0xc548;
-/// Receivers split into one card per paired device (the G913 TKL / G502 X receiver, #210; Bolt).
-pub const RECEIVER_PIDS: [u16; 2] = [0xc547, BOLT];
+/// Receivers split into one card per paired device (the G913 TKL / G502 X receiver, #210; Bolt). c54d (PRO X
+/// SUPERLIGHT 2, 2 DEX, 2c) and c545 (G915 TKL) hold two devices each (Solaar's receiver dumps).
+pub const RECEIVER_PIDS: [u16; 4] = [0xc547, 0xc54d, 0xc545, BOLT];
 /// Lightspeed receivers that hold one device (Linux's hid-logitech-dj lists c539 and c53f as its
 /// gaming receivers). They aren't split: the receiver's card is that one device, so it can ask the
 /// device which unit it is (see hidpp identify), and its cable card joins it (issue #243, G903).
-/// c543: the G PRO 2 LIGHTSPEED's receiver (Linux hid-logitech-dj, #489; upgrade-electron 5b32f6e).
-pub const SINGLE_RECEIVER_PIDS: [u16; 3] = [0xc539, 0xc53f, 0xc543];
+/// c543: the G PRO 2 LIGHTSPEED's receiver (Linux hid-logitech-dj, #489; upgrade-electron 5b32f6e);
+/// c541 the G915's, c53d the G613's (Solaar).
+pub const SINGLE_RECEIVER_PIDS: [u16; 5] = [0xc539, 0xc53f, 0xc543, 0xc541, 0xc53d];
 
 /// lightspeed.js `isSingleReceiver`.
 pub fn is_single_receiver(device: &LogicalDevice) -> bool {
@@ -630,6 +632,41 @@ mod tests {
         assert_eq!(ids(&third), ["1133:50503:", "1133:50503::4093"]);
         assert_eq!(*asked.borrow(), 3);
         assert_eq!(interface_of(&std::ffi::CString::new(p("AbCd", 2, 1)).unwrap()), "8&abcd&0");
+    }
+
+    // test/lightspeed.test.js 'a mouse on a c54d receiver and on its own cable becomes one card (#619)': its unit id,
+    // asked in its slot, is the one the cable gives. The wireless PID is made up.
+    #[test]
+    fn a_mouse_on_a_c54d_receiver_and_on_its_own_cable_becomes_one_card() {
+        use crate::identity::{identity_of_card, plan_merges, plan_receiver_moves};
+        let receiver = LogicalDevice { id: "1133:50509:365E39523036".into(), product_id: 0xc54d, serial: "365E39523036".into(), ..receiver() };
+        let calls = RefCell::new(Vec::new());
+        let superstrike = Paired { pairing: hex("20 07 08 40 b1 11 00 02 b3"), name: named(0x40, "PRO X2 SUPE") };
+        let live = expand(&mut HashMap::new(), vec![receiver.clone()], false, &mut answering(&[Some(superstrike)], &calls));
+        let child = "1133:50509:365E39523036:40b1";
+        assert_eq!(ids(&live), [receiver.id.as_str(), child]);
+
+        let card = |id: &str, product: &str, identity: Option<String>| {
+            let mut c = crate::card::Card::new(id);
+            c.driver_id = Some("hidpp".into());
+            c.product = Some(product.into());
+            c.identity = identity;
+            c
+        };
+        let cable = "1133:49320:49A0F6C0";
+        let cards = [card(&receiver.id, "USB Receiver", Some("mac:365e39523036".into())), card(cable, "PRO X2 SUPERSTRIKE", None)];
+        let moves = plan_receiver_moves(&cards, &live);
+        assert_eq!(moves.iter().map(|(from, to)| (from.as_str(), to.id.as_str())).collect::<Vec<_>>(), [(receiver.id.as_str(), child)]);
+
+        assert_eq!(identity_of_card(&card(child, "PRO X2 SUPE", None)), None, "the receiver's serial doesn't stand for the mouse");
+        let identity = crate::drivers::hidpp::identity_from_info(&hex("03 49 a0 f6 c0 00 06 40 b1 c0 a8 00 00 01"));
+        assert!(identity.is_some());
+        let plans = plan_merges(&[card(child, "PRO X2 SUPE", identity.clone()), card(cable, "PRO X2 SUPERSTRIKE", identity)]);
+        assert_eq!(plans.len(), 1);
+        let mut merged = plans[0].1.clone();
+        merged.push(plans[0].0.clone());
+        merged.sort();
+        assert_eq!(merged, [cable, child]);
     }
 
     #[test]
